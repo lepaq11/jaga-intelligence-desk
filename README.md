@@ -48,6 +48,8 @@ jaga-intelligence-desk/
     parse_vtt.py          # parsowanie VTT do tabeli transcript_cues
     segment_transcript.py # segmentacja cue + watch_terms scoring
     extract_claims.py     # ekstrakcja claims (mock + Gemini provider)
+    show_claims.py        # podgląd claims w terminalu
+    export_claims.py      # eksport claims do CSV / Markdown
 ```
 
 ## Wymagania
@@ -342,6 +344,36 @@ Zapytania kontrolne:
 sqlite3 data/jaga.sqlite "SELECT segment_id, claims_status FROM transcript_segments WHERE is_jaga_related = 1 LIMIT 10;"
 sqlite3 data/jaga.sqlite "SELECT topic, claim, importance_score, action, tweet_draft FROM transcript_claims LIMIT 10;"
 ```
+
+## Review/export claims
+
+Przegląd i eksport claims bez ręcznych zapytań SQLite. Skrypty czytają z
+`transcript_claims` z JOIN do `videos` (kanał, tytuł, URL).
+
+**`show_claims.py`** — czytelny podgląd w terminalu (stdout to zwykły tekst,
+nie JSON):
+
+```bash
+python scripts/show_claims.py --limit 20
+python scripts/show_claims.py --min-score 5
+python scripts/show_claims.py --action tweet
+python scripts/show_claims.py --status new --video-id BYlDLrRrUV0
+```
+
+Filtry: `--limit` (domyślnie 20), `--min-score` (domyślnie 1),
+`--action all|tweet|article|monitor|ignore`, `--status all|new|reviewed|ignored|used_tweet|used_article|needs_verification`,
+opcjonalnie `--video-id`. Sortowanie: `importance_score DESC`, `claim_id DESC`.
+
+**`export_claims.py`** — eksport do CSV lub Markdown (folder `exports/` tworzony
+automatycznie; pliki `.csv` / `.md` są w `.gitignore`):
+
+```bash
+python scripts/export_claims.py --format markdown --output exports/claims.md
+python scripts/export_claims.py --format csv --output exports/claims.csv
+python scripts/export_claims.py --format csv --output exports/claims.csv --min-score 5 --action article
+```
+
+Te same filtry co w `show_claims.py` plus `--format csv|markdown` i `--output`.
 
 ## Uruchomienie z n8n (Execute Command)
 

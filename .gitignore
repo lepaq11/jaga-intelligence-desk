@@ -10,3 +10,7 @@ logs/*.log
 
 # Downloaded transcripts (keep the folder, ignore contents)
 transcripts/raw/*.vtt
+
+# Exported claims (keep the folder, ignore contents)
+exports/*.csv
+exports/*.md
