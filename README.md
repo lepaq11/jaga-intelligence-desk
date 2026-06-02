@@ -1,0 +1,346 @@
+# Jaga Intelligence Desk
+
+Zaplecze techniczne dla redakcyjnego systemu **JagaUpdates**.
+
+Docelowo system będzie monitorował kanały YouTube o polskiej piłce i Jagiellonii
+Białystok, pobierał nowe materiały, wyciągał transkrypcje, segmentował je
+tematycznie, wykrywał fragmenty o Jagiellonii, budował bazę cytatów/tez/opinii
+dziennikarzy oraz generował pomysły na tweety, artykuły i komendy `yt-dlp` do
+pobierania krótkich klipów.
+
+Obecnie zaimplementowane są cztery pierwsze etapy MVP:
+
+- YouTube Discovery,
+- Download Subtitles (VTT),
+- Parse VTT do tabeli `transcript_cues`,
+- Segmentacja transkrypcji do `transcript_segments`.
+
+## Co robi etap 1 (YouTube Discovery)
+
+- Czyta konfigurację kanałów i ich źródeł z `config/channels.yaml`.
+- Dla każdego **aktywnego** kanału pobiera najnowsze materiały z jednego lub wielu
+  źródeł (`/videos`, `/streams`) przez `yt-dlp` w trybie metadanych (bez pobierania wideo).
+- Zapisuje nowe filmy do SQLite (`data/jaga.sqlite`).
+- Pomija filmy, które już są w bazie (po `video_id`).
+- Wypisuje czytelny JSON na stdout, gotowy do użycia w n8n (Execute Command).
+
+## Struktura projektu
+
+```text
+jaga-intelligence-desk/
+  requirements.txt
+  README.md
+  schema.sql
+  config/
+    channels.yaml        # konfiguracja kanałów YouTube
+    watch_terms.yaml     # słowa kluczowe do przyszłej analizy transkrypcji
+  data/
+    jaga.sqlite          # baza SQLite (tworzona przez init_db.py)
+  transcripts/
+    raw/                 # pobrane pliki VTT (napisy/transkrypcje)
+  logs/                  # logi skryptów
+  scripts/
+    common.py            # wspólne helpery: ścieżki, logowanie, config, DB
+    init_db.py           # inicjalizacja bazy i wczytanie kanałów
+    discover_youtube.py  # discovery najnowszych filmów
+    download_subtitles.py # pobieranie napisów/transkrypcji VTT
+    parse_vtt.py          # parsowanie VTT do tabeli transcript_cues
+    segment_transcript.py # segmentacja cue + watch_terms scoring
+```
+
+## Wymagania
+
+- Python 3.9+ (testowane na Ubuntu VM)
+- `yt-dlp` i `pyyaml` (instalowane z `requirements.txt`)
+
+## Instalacja
+
+### 1. Utwórz virtualenv
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+```
+
+### 2. Zainstaluj zależności
+
+```bash
+pip install -r requirements.txt
+```
+
+### 3. Zainicjalizuj bazę
+
+Tworzy folder `data/`, bazę `data/jaga.sqlite`, wykonuje `schema.sql`
+i wczytuje kanały z `config/channels.yaml`. Można uruchamiać wielokrotnie –
+kanały nie są duplikowane.
+
+```bash
+python scripts/init_db.py
+```
+
+### 4. Uruchom discovery
+
+```bash
+python scripts/discover_youtube.py
+```
+
+Przykładowy output (stdout):
+
+```json
+{
+  "new_videos_count": 2,
+  "skipped_existing_count": 5,
+  "channels_checked": 2,
+  "sources_checked": 4,
+  "new_videos": [
+    {
+      "video_id": "abc123",
+      "title": "Tytuł filmu",
+      "url": "https://www.youtube.com/watch?v=abc123",
+      "channel_id": "kanal_sportowy",
+      "channel_name": "Kanał Sportowy",
+      "source_kind": "streams",
+      "source_url": "https://www.youtube.com/@Kanal_Sportowy/streams",
+      "upload_date": null,
+      "duration": 7200
+    }
+  ]
+}
+```
+
+Logi trafiają na stderr oraz do `logs/discover_youtube.log`, więc stdout
+zawiera wyłącznie czysty JSON.
+
+### 5. Pobierz napisy / transkrypcje (VTT)
+
+Drugi krok pipeline'u. Bierze z bazy filmy z `transcript_status = 'not_started'`,
+uruchamia `yt-dlp` w trybie pobierania **samych napisów** (bez wideo) i zapisuje
+pliki VTT do `transcripts/raw/`. Następnie aktualizuje bazę:
+
+- `transcript_status = 'downloaded'` + `transcript_path` — gdy znaleziono plik VTT,
+- `transcript_status = 'no_transcript'` — gdy film nie ma napisów,
+- `transcript_status = 'error'` — gdy wystąpił inny błąd.
+
+```bash
+python scripts/download_subtitles.py --limit 3
+```
+
+- `--limit N` — ile filmów przetworzyć w jednym uruchomieniu (domyślnie 5).
+- Przy kilku plikach VTT dla jednego filmu priorytet językowy:
+  polski `.pl.vtt` → inne warianty polskie → angielski `.en.vtt` → jakikolwiek `.vtt`.
+
+Przykładowy output (stdout):
+
+```json
+{
+  "checked_videos_count": 3,
+  "downloaded_count": 2,
+  "no_transcript_count": 1,
+  "error_count": 0,
+  "results": [
+    {
+      "video_id": "abc123",
+      "title": "Tytuł filmu",
+      "url": "https://www.youtube.com/watch?v=abc123",
+      "channel_name": "Meczyki",
+      "transcript_status": "downloaded",
+      "transcript_path": "transcripts/raw/abc123.pl.vtt"
+    }
+  ]
+}
+```
+
+Logi trafiają na stderr oraz do `logs/download_subtitles.log`.
+
+Sprawdzenie stanu bazy:
+
+```bash
+sqlite3 data/jaga.sqlite "SELECT video_id, title, transcript_status, transcript_path FROM videos;"
+```
+
+### 6. Parsuj pliki VTT do cue
+
+Trzeci krok pipeline'u. Skrypt pobiera z bazy filmy z
+`transcript_status = 'downloaded'`, czyta plik z `transcript_path`, parsuje
+cue z timestampami i zapisuje je do tabeli `transcript_cues`.
+
+Następnie:
+
+- usuwa stare cue dla filmu (`DELETE FROM transcript_cues WHERE video_id = ?`),
+- ustawia `transcript_status = 'parsed'` przy poprawnym parsowaniu,
+- ustawia `transcript_status = 'parse_error'` gdy plik nie istnieje albo nie ma cue.
+
+```bash
+python scripts/parse_vtt.py --limit 3
+```
+
+- `--limit N` — ile filmów sparsować w jednym uruchomieniu (domyślnie 5).
+- stdout zawiera tylko JSON; logi idą na stderr i do `logs/parse_vtt.log`.
+
+Przykładowy output (stdout):
+
+```json
+{
+  "checked_videos_count": 3,
+  "parsed_count": 3,
+  "parse_error_count": 0,
+  "results": [
+    {
+      "video_id": "abc123",
+      "title": "Tytuł filmu",
+      "transcript_path": "transcripts/raw/abc123.pl.vtt",
+      "transcript_status": "parsed",
+      "cue_count": 421
+    }
+  ]
+}
+```
+
+Sprawdzenie cue w bazie:
+
+```bash
+sqlite3 data/jaga.sqlite "SELECT video_id, start_time, end_time, text FROM transcript_cues LIMIT 10;"
+```
+
+### 7. Segmentuj transkrypcję
+
+Czwarty krok pipeline'u. Skrypt pobiera filmy z `transcript_status = 'parsed'`,
+łączy cue w segmenty ok. 60–120 sekund, usuwa powtórzenia rolling captions,
+opcjonalnie skraca bloki sponsorowe na początku segmentu, ocenia segmenty
+wobec `config/watch_terms.yaml` i zapisuje wynik do `transcript_segments`.
+
+```bash
+python scripts/segment_transcript.py --limit 3
+python scripts/segment_transcript.py --limit 3 --preview 10
+```
+
+Opcjonalne parametry długości segmentów:
+
+```bash
+python scripts/segment_transcript.py --limit 3 --target-seconds 90 --min-seconds 45 --max-seconds 120 --max-chars 1800 --min-chars 250 --preview 10
+```
+
+- `--limit N` — ile filmów przetworzyć (domyślnie 5).
+- `--min-chars N` — minimalna długość segmentu do zapisania (domyślnie 250; segmenty z watch terms mogą być krótsze).
+- `--preview N` — wypisuje N przykładowych oczyszczonych segmentów na stderr (stdout pozostaje czystym JSON-em).
+- stdout zawiera tylko JSON; logi idą na stderr i do `logs/segment_transcript.log`.
+
+Przykładowy output (stdout):
+
+```json
+{
+  "checked_videos_count": 3,
+  "segmented_count": 3,
+  "segment_error_count": 0,
+  "segments_created_count": 27,
+  "jaga_related_segments_count": 4,
+  "results": [
+    {
+      "video_id": "abc123",
+      "title": "Tytuł filmu",
+      "transcript_status": "segmented",
+      "segments_created": 9,
+      "jaga_related_segments": 2
+    }
+  ]
+}
+```
+
+Sprawdzenie segmentów w bazie:
+
+```bash
+sqlite3 data/jaga.sqlite "SELECT video_id, transcript_status FROM videos;"
+sqlite3 data/jaga.sqlite "SELECT video_id, start_time, end_time, is_jaga_related, relevance_score, text FROM transcript_segments LIMIT 10;"
+sqlite3 data/jaga.sqlite "SELECT COUNT(*) FROM transcript_segments;"
+sqlite3 data/jaga.sqlite "SELECT COUNT(*) FROM transcript_segments WHERE is_jaga_related = 1;"
+```
+
+## Uruchomienie z n8n (Execute Command)
+
+W node **Execute Command** ustaw komendę (dostosuj ścieżkę do swojej VM):
+
+```bash
+cd /home/bartek_lepak1234/jaga-intelligence-desk && source .venv/bin/activate && python scripts/discover_youtube.py
+```
+
+n8n odbierze stdout jako JSON i może go dalej przetwarzać (np. node
+**Code** / **Set** / **IF**).
+
+### Krok 2 w n8n: pobieranie napisów (SSH node)
+
+Po kroku discovery odpal pobieranie napisów (dostosuj ścieżkę do swojej VM):
+
+```bash
+bash -lc 'cd /home/bartek_lepak1234/jaga-intelligence-desk && source .venv/bin/activate && python scripts/download_subtitles.py --limit 3'
+```
+
+### Krok 3 w n8n: parsowanie VTT (SSH node)
+
+Po kroku pobierania napisów odpal parser:
+
+```bash
+bash -lc 'cd /home/bartek_lepak1234/jaga-intelligence-desk && source .venv/bin/activate && python scripts/parse_vtt.py --limit 3'
+```
+
+### Krok 4 w n8n: segmentacja transkrypcji (SSH node)
+
+Po parsowaniu VTT odpal segmentację:
+
+```bash
+bash -lc 'cd /home/bartek_lepak1234/jaga-intelligence-desk && source .venv/bin/activate && python scripts/segment_transcript.py --limit 3'
+```
+
+## Konfiguracja kanałów
+
+Edytuj `config/channels.yaml`.
+
+Nowy (zalecany) format:
+
+```yaml
+channels:
+  - id: kanal_sportowy
+    name: Kanał Sportowy
+    type: general
+    active: true
+    priority: 9
+    sources:
+      - kind: videos
+        url: "https://www.youtube.com/@Kanal_Sportowy/videos"
+        max_latest: 3
+      - kind: streams
+        url: "https://www.youtube.com/@Kanal_Sportowy/streams"
+        max_latest: 3
+```
+
+Wsteczna kompatybilność jest zachowana: nadal działa stary format z pojedynczym
+`url` i `max_latest`.
+
+Najważniejsze pola:
+
+- `id`, `name`, `type`, `active` — metadane kanału.
+- `sources[]` — lista źródeł do sprawdzenia (`videos`, `streams`, ...).
+- `sources[].url` — konkretny URL feedu YouTube.
+- `sources[].max_latest` — ile najnowszych pozycji pobrać z danego źródła.
+
+Dla kanałów podcastowych/live warto monitorować zarówno `/videos`, jak i
+`/streams`, bo część ważnych materiałów trafia tylko do sekcji live.
+
+Po zmianie kanałów uruchom ponownie `python scripts/init_db.py`, aby
+zsynchronizować je z bazą.
+
+## Kryteria sukcesu etapu 1
+
+- Pierwsze uruchomienie `discover_youtube.py` dodaje 2–3 filmy do SQLite.
+- Drugie uruchomienie nie dodaje duplikatów i pokazuje `new_videos_count: 0`.
+- Output jest poprawnym JSON-em do dalszego przetwarzania w n8n.
+
+## Next steps (kolejne etapy – jeszcze NIE zaimplementowane)
+
+- Transkrypcja audio (gdy brak napisów).
+- Ekstrakcja claims / tez / opinii (LLM).
+- Baza cytatów / tez / opinii dziennikarzy (claims).
+- Integracja z Gemini / OpenAI.
+- Generowanie pomysłów na tweety i artykuły.
+- RAG + Qdrant / embeddingi.
+- Generowanie komend `yt-dlp` do pobierania krótkich klipów.
+- Rozpoznawanie speakerów.

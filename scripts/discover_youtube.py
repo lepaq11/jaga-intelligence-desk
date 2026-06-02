@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Discover the latest YouTube videos for each active channel.
+
+For every active channel it runs yt-dlp in metadata-only mode
+(``--flat-playlist --playlist-end N -J``), stores any previously unseen
+videos in the ``videos`` table and prints a JSON summary to stdout that is
+easy to consume from n8n's Execute Command node.
+
+Only stdout carries the JSON result. All logs go to stderr / the log file so
+the JSON stays clean and parseable.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from datetime import datetime, timezone
+from typing import Any
+
+from common import (
+    CHANNELS_CONFIG_PATH,
+    connect_db,
+    load_yaml,
+    setup_logging,
+)
+
+logger = setup_logging("discover_youtube")
+
+# How long to wait for a single yt-dlp metadata call before giving up.
+YT_DLP_TIMEOUT_SECONDS = 120
+
+
+def get_active_channels(conn) -> list[dict[str, Any]]:
+    """Return active channels from YAML, fallback to DB for legacy setups."""
+    config = load_yaml(CHANNELS_CONFIG_PATH)
+    channels = [
+        ch for ch in config.get("channels", []) if ch.get("active", True)
+    ]
+    if channels:
+        logger.info("Loaded %d active channel(s) from YAML", len(channels))
+        return channels
+
+    logger.warning("No active channels in YAML, falling back to database")
+    try:
+        cur = conn.execute(
+            "SELECT id, name, url, type, active, max_latest "
+            "FROM channels WHERE active = 1"
+        )
+        db_channels = [dict(row) for row in cur.fetchall()]
+        logger.info("Loaded %d active channel(s) from database", len(db_channels))
+        return db_channels
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not read channels from DB (%s)", exc)
+        return []
+
+
+def infer_source_kind(url: str) -> str:
+    lowered = (url or "").lower()
+    if lowered.endswith("/streams"):
+        return "streams"
+    if lowered.endswith("/videos"):
+        return "videos"
+    return "videos"
+
+
+def get_channel_sources(channel: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return normalized source list for a channel (new + legacy format)."""
+    raw_sources = channel.get("sources")
+    normalized: list[dict[str, Any]] = []
+
+    if isinstance(raw_sources, list) and raw_sources:
+        for src in raw_sources:
+            url = src.get("url")
+            if not url:
+                continue
+            normalized.append(
+                {
+                    "kind": src.get("kind") or infer_source_kind(url),
+                    "url": url,
+                    "max_latest": int(src.get("max_latest", channel.get("max_latest", 3))),
+                }
+            )
+        if normalized:
+            return normalized
+
+    legacy_url = channel.get("url")
+    if legacy_url:
+        normalized.append(
+            {
+                "kind": infer_source_kind(legacy_url),
+                "url": legacy_url,
+                "max_latest": int(channel.get("max_latest", 3)),
+            }
+        )
+    return normalized
+
+
+def fetch_channel_entries(url: str, max_latest: int) -> list[dict[str, Any]]:
+    """Run yt-dlp in flat metadata mode and return the playlist entries."""
+    cmd = [
+        "yt-dlp",
+        "--flat-playlist",
+        "--playlist-end",
+        str(max_latest),
+        "-J",
+        url,
+    ]
+    logger.info("Running: %s", " ".join(cmd))
+
+    result = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=YT_DLP_TIMEOUT_SECONDS,
+        check=True,
+    )
+    payload = json.loads(result.stdout)
+    entries = payload.get("entries") or []
+    logger.info("yt-dlp returned %d entr(ies) for %s", len(entries), url)
+    return entries
+
+
+def normalize_entry(
+    entry: dict[str, Any], channel: dict[str, Any], source: dict[str, Any]
+) -> dict[str, Any]:
+    """Map a raw yt-dlp entry to our video record shape."""
+    video_id = entry.get("id")
+    url = entry.get("url") or (
+        f"https://www.youtube.com/watch?v={video_id}" if video_id else None
+    )
+    duration = entry.get("duration")
+    return {
+        "video_id": video_id,
+        "title": entry.get("title"),
+        "url": url,
+        "upload_date": entry.get("upload_date"),
+        "duration": int(duration) if duration is not None else None,
+        "channel_id": channel["id"],
+        "channel_name": channel["name"],
+        "source_kind": source.get("kind"),
+        "source_url": source.get("url"),
+    }
+
+
+def video_exists(conn, video_id: str) -> bool:
+    """Check whether a video_id is already stored."""
+    cur = conn.execute("SELECT 1 FROM videos WHERE video_id = ?", (video_id,))
+    return cur.fetchone() is not None
+
+
+def insert_video(conn, video: dict[str, Any]) -> None:
+    """Insert a newly discovered video with status 'discovered'."""
+    discovered_at = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        """
+        INSERT INTO videos (
+            video_id, channel_id, channel_name, source_kind, source_url, title, url,
+            upload_date, duration, discovered_at, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'discovered')
+        """,
+        (
+            video["video_id"],
+            video["channel_id"],
+            video["channel_name"],
+            video["source_kind"],
+            video["source_url"],
+            video["title"],
+            video["url"],
+            video["upload_date"],
+            video["duration"],
+            discovered_at,
+        ),
+    )
+
+
+def discover(conn) -> dict[str, Any]:
+    """Run discovery across all active channels and return a summary dict."""
+    channels = get_active_channels(conn)
+
+    new_videos: list[dict[str, Any]] = []
+    skipped_existing = 0
+    channels_checked = 0
+    sources_checked = 0
+
+    for channel in channels:
+        channels_checked += 1
+        sources = get_channel_sources(channel)
+        if not sources:
+            logger.warning("Skipping channel %s: no sources/url configured", channel["id"])
+            continue
+
+        for source in sources:
+            sources_checked += 1
+            try:
+                entries = fetch_channel_entries(source["url"], source["max_latest"])
+            except subprocess.TimeoutExpired:
+                logger.error(
+                    "yt-dlp timed out for channel %s source %s",
+                    channel["id"],
+                    source["url"],
+                )
+                continue
+            except subprocess.CalledProcessError as exc:
+                logger.error(
+                    "yt-dlp failed for channel %s source %s: %s",
+                    channel["id"],
+                    source["url"],
+                    exc.stderr,
+                )
+                continue
+            except json.JSONDecodeError as exc:
+                logger.error(
+                    "Could not parse yt-dlp output for %s source %s: %s",
+                    channel["id"],
+                    source["url"],
+                    exc,
+                )
+                continue
+
+            for entry in entries:
+                video = normalize_entry(entry, channel, source)
+                if not video["video_id"]:
+                    logger.warning(
+                        "Skipping entry without video_id on %s source %s",
+                        channel["id"],
+                        source["url"],
+                    )
+                    continue
+
+                if video_exists(conn, video["video_id"]):
+                    skipped_existing += 1
+                    logger.info("Skipping existing video %s", video["video_id"])
+                    continue
+
+                insert_video(conn, video)
+                new_videos.append(video)
+                logger.info(
+                    "Discovered new video %s (%s) from %s",
+                    video["video_id"],
+                    video["title"],
+                    source["kind"],
+                )
+
+        conn.commit()
+
+    return {
+        "new_videos_count": len(new_videos),
+        "skipped_existing_count": skipped_existing,
+        "channels_checked": channels_checked,
+        "sources_checked": sources_checked,
+        "new_videos": new_videos,
+    }
+
+
+def main() -> int:
+    try:
+        conn = connect_db()
+        try:
+            summary = discover(conn)
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 - top-level guard for a CLI script
+        logger.exception("Discovery failed: %s", exc)
+        error_payload = {
+            "new_videos_count": 0,
+            "skipped_existing_count": 0,
+            "channels_checked": 0,
+            "sources_checked": 0,
+            "new_videos": [],
+            "error": str(exc),
+        }
+        print(json.dumps(error_payload, ensure_ascii=False, indent=2))
+        return 1
+
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    logger.info(
+        "Done: %d new, %d skipped, %d channel(s) checked, %d source(s) checked",
+        summary["new_videos_count"],
+        summary["skipped_existing_count"],
+        summary["channels_checked"],
+        summary["sources_checked"],
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

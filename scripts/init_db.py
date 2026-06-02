@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Initialize the SQLite database and load channels from channels.yaml.
+
+Safe to run multiple times: schema uses IF NOT EXISTS and channels are
+upserted, so re-running does not create duplicates.
+"""
+from __future__ import annotations
+
+import sqlite3
+import sys
+
+from common import (
+    CHANNELS_CONFIG_PATH,
+    DATA_DIR,
+    DB_PATH,
+    SCHEMA_PATH,
+    connect_db,
+    load_yaml,
+    setup_logging,
+)
+
+logger = setup_logging("init_db")
+
+
+def apply_schema(conn: sqlite3.Connection) -> None:
+    """Execute the SQL schema file against the connection."""
+    if not SCHEMA_PATH.exists():
+        raise FileNotFoundError(f"Schema file not found: {SCHEMA_PATH}")
+    sql = SCHEMA_PATH.read_text(encoding="utf-8")
+    conn.executescript(sql)
+    conn.commit()
+    logger.info("Schema applied from %s", SCHEMA_PATH)
+
+
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    cur = conn.execute(f"PRAGMA table_info({table_name})")
+    return {row[1] for row in cur.fetchall()}
+
+
+def migrate_videos_columns(conn: sqlite3.Connection) -> None:
+    """Ensure optional source columns exist on already-created databases."""
+    columns = _table_columns(conn, "videos")
+    if "source_kind" not in columns:
+        conn.execute("ALTER TABLE videos ADD COLUMN source_kind TEXT")
+        logger.info("Migration applied: added videos.source_kind")
+    if "source_url" not in columns:
+        conn.execute("ALTER TABLE videos ADD COLUMN source_url TEXT")
+        logger.info("Migration applied: added videos.source_url")
+    conn.commit()
+
+
+def load_channels(conn: sqlite3.Connection) -> int:
+    """Insert/update channels from channels.yaml. Returns count processed."""
+    config = load_yaml(CHANNELS_CONFIG_PATH)
+    channels = config.get("channels", [])
+    if not channels:
+        logger.warning("No channels found in %s", CHANNELS_CONFIG_PATH)
+        return 0
+
+    rows = []
+    for ch in channels:
+        sources = ch.get("sources") or []
+        default_url = ch.get("url")
+        if not default_url and isinstance(sources, list) and sources:
+            default_url = sources[0].get("url")
+        if not default_url:
+            logger.warning("Skipping channel %s: missing both url and sources", ch.get("id"))
+            continue
+
+        rows.append(
+            (
+                ch["id"],
+                ch["name"],
+                default_url,
+                ch.get("type"),
+                1 if ch.get("active", True) else 0,
+                int(ch.get("max_latest", 3)),
+            )
+        )
+
+    # Upsert so re-running keeps a single row per channel id.
+    conn.executemany(
+        """
+        INSERT INTO channels (id, name, url, type, active, max_latest)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            url = excluded.url,
+            type = excluded.type,
+            active = excluded.active,
+            max_latest = excluded.max_latest
+        """,
+        rows,
+    )
+    conn.commit()
+    logger.info("Loaded %d channel(s) into the database", len(rows))
+    return len(rows)
+
+
+def main() -> int:
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        logger.info("Using database at %s", DB_PATH)
+
+        conn = connect_db()
+        try:
+            apply_schema(conn)
+            migrate_videos_columns(conn)
+            load_channels(conn)
+        finally:
+            conn.close()
+
+        logger.info("Database initialization complete")
+        return 0
+    except Exception as exc:  # noqa: BLE001 - top-level guard for a CLI script
+        logger.exception("Database initialization failed: %s", exc)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

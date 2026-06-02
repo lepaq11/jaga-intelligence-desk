@@ -1,0 +1,12 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Data & logs (keep the folders, ignore contents)
+data/*.sqlite
+data/*.sqlite-journal
+logs/*.log
+
+# Downloaded transcripts (keep the folder, ignore contents)
+transcripts/raw/*.vtt
