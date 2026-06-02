@@ -49,6 +49,17 @@ def migrate_videos_columns(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def migrate_segments_columns(conn: sqlite3.Connection) -> None:
+    """Ensure claims_status exists on already-created transcript_segments tables."""
+    columns = _table_columns(conn, "transcript_segments")
+    if columns and "claims_status" not in columns:
+        conn.execute(
+            "ALTER TABLE transcript_segments ADD COLUMN claims_status TEXT DEFAULT 'pending'"
+        )
+        logger.info("Migration applied: added transcript_segments.claims_status")
+    conn.commit()
+
+
 def load_channels(conn: sqlite3.Connection) -> int:
     """Insert/update channels from channels.yaml. Returns count processed."""
     config = load_yaml(CHANNELS_CONFIG_PATH)
@@ -106,6 +117,7 @@ def main() -> int:
         try:
             apply_schema(conn)
             migrate_videos_columns(conn)
+            migrate_segments_columns(conn)
             load_channels(conn)
         finally:
             conn.close()

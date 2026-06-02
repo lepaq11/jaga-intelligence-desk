@@ -8,12 +8,13 @@ tematycznie, wykrywał fragmenty o Jagiellonii, budował bazę cytatów/tez/opin
 dziennikarzy oraz generował pomysły na tweety, artykuły i komendy `yt-dlp` do
 pobierania krótkich klipów.
 
-Obecnie zaimplementowane są cztery pierwsze etapy MVP:
+Obecnie zaimplementowane są pierwsze etapy MVP:
 
 - YouTube Discovery,
 - Download Subtitles (VTT),
 - Parse VTT do tabeli `transcript_cues`,
-- Segmentacja transkrypcji do `transcript_segments`.
+- Segmentacja transkrypcji do `transcript_segments`,
+- Ekstrakcja claims do `transcript_claims` (na razie tylko szkielet + tryb `--mock`, bez prawdziwego API LLM).
 
 ## Co robi etap 1 (YouTube Discovery)
 
@@ -46,6 +47,7 @@ jaga-intelligence-desk/
     download_subtitles.py # pobieranie napisów/transkrypcji VTT
     parse_vtt.py          # parsowanie VTT do tabeli transcript_cues
     segment_transcript.py # segmentacja cue + watch_terms scoring
+    extract_claims.py     # ekstrakcja claims (szkielet + tryb mock, bez API)
 ```
 
 ## Wymagania
@@ -255,6 +257,63 @@ sqlite3 data/jaga.sqlite "SELECT COUNT(*) FROM transcript_segments;"
 sqlite3 data/jaga.sqlite "SELECT COUNT(*) FROM transcript_segments WHERE is_jaga_related = 1;"
 ```
 
+### 8. Ekstrakcja claims (etap 5 — szkielet, bez API)
+
+Piąty krok pipeline'u. **Na tym etapie nie ma jeszcze prawdziwego Gemini /
+OpenAI API** — nie ma kluczy API, pliku `.env` ani zewnętrznych requestów do
+modelu. Skrypt przygotowuje całą infrastrukturę: wybór najlepszych segmentów,
+prompt template dla przyszłego LLM, parser/walidator odpowiedzi JSON oraz zapis
+do tabeli `transcript_claims`. Do testowania pipeline'u bez API służy `--mock`.
+
+Skrypt wybiera tylko segmenty `is_jaga_related = 1` oraz `relevance_score >= min-score`
+(domyślnie 5), których `claims_status` to `pending` lub `claim_error`.
+
+```bash
+python scripts/extract_claims.py --limit 5 --dry-run
+python scripts/extract_claims.py --limit 5 --mock
+```
+
+Parametry:
+
+- `--limit N` — ile segmentów przetworzyć (domyślnie 5).
+- `--min-score N` — minimalny `relevance_score` segmentu (domyślnie 5).
+- `--dry-run` — wybiera segmenty i buduje prompty, ale **nic nie zapisuje** do bazy.
+- `--mock` — generuje prostą przykładową odpowiedź JSON na bazie segmentu i zapisuje claims (do testów).
+- `--preview-prompts N` — wypisuje N zbudowanych promptów na stderr (stdout pozostaje czystym JSON-em).
+
+Statusy segmentu (`transcript_segments.claims_status`): `pending`, `processed`,
+`no_claims`, `claim_error`. Komenda `yt-dlp` do klipu (`clip_command`) jest
+generowana tylko dla claimów z `importance_score >= 7`.
+
+Przykładowy output (stdout):
+
+```json
+{
+  "checked_segments_count": 5,
+  "processed_segments_count": 4,
+  "no_claims_segments_count": 1,
+  "claim_error_count": 0,
+  "claims_created_count": 7,
+  "results": [
+    {
+      "segment_id": 123,
+      "video_id": "abc123",
+      "start_time": "01:29:39.800",
+      "end_time": "01:30:49.119",
+      "claims_created": 2,
+      "claims_status": "processed"
+    }
+  ]
+}
+```
+
+Zapytania kontrolne:
+
+```bash
+sqlite3 data/jaga.sqlite "SELECT segment_id, claims_status FROM transcript_segments WHERE is_jaga_related = 1 LIMIT 10;"
+sqlite3 data/jaga.sqlite "SELECT topic, claim, importance_score, action, tweet_draft FROM transcript_claims LIMIT 10;"
+```
+
 ## Uruchomienie z n8n (Execute Command)
 
 W node **Execute Command** ustaw komendę (dostosuj ścieżkę do swojej VM):
@@ -288,6 +347,15 @@ Po parsowaniu VTT odpal segmentację:
 
 ```bash
 bash -lc 'cd /home/bartek_lepak1234/jaga-intelligence-desk && source .venv/bin/activate && python scripts/segment_transcript.py --limit 3'
+```
+
+### Krok 5 w n8n: ekstrakcja claims (SSH node, na przyszłość)
+
+Po segmentacji odpal ekstrakcję claims (na razie w trybie `--mock`, docelowo
+z prawdziwym LLM):
+
+```bash
+bash -lc 'cd /home/bartek_lepak1234/jaga-intelligence-desk && ./.venv/bin/python scripts/extract_claims.py --limit 5 --mock'
 ```
 
 ## Konfiguracja kanałów

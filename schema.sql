@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS transcript_segments (
     is_jaga_related   INTEGER DEFAULT 0,
     relevance_score   INTEGER DEFAULT 0,
     matched_terms     TEXT,
+    claims_status     TEXT DEFAULT 'pending',
     created_at        TEXT NOT NULL,
     UNIQUE(video_id, start_time, end_time, text),
     FOREIGN KEY (video_id) REFERENCES videos(video_id)
@@ -76,3 +77,55 @@ ON transcript_segments(start_seconds);
 
 CREATE INDEX IF NOT EXISTS idx_transcript_segments_is_jaga_related
 ON transcript_segments(is_jaga_related);
+
+CREATE TABLE IF NOT EXISTS transcript_claims (
+    claim_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    segment_id        INTEGER NOT NULL,
+    video_id          TEXT NOT NULL,
+
+    channel_name      TEXT,
+    video_title       TEXT,
+    video_url         TEXT,
+
+    start_time        TEXT NOT NULL,
+    end_time          TEXT NOT NULL,
+    start_seconds     REAL NOT NULL,
+    end_seconds       REAL NOT NULL,
+
+    topic             TEXT,
+    claim             TEXT NOT NULL,
+    claim_type        TEXT,
+    quote             TEXT,
+
+    entities          TEXT,
+    people            TEXT,
+    clubs             TEXT,
+
+    tone              TEXT,
+    confidence        TEXT,
+    importance_score  INTEGER,
+    action            TEXT,
+
+    tweet_draft       TEXT,
+    article_angle     TEXT,
+    clip_command      TEXT,
+
+    source_model      TEXT DEFAULT 'mock',
+    status            TEXT DEFAULT 'new',
+    created_at        TEXT NOT NULL,
+
+    FOREIGN KEY (segment_id) REFERENCES transcript_segments(segment_id),
+    FOREIGN KEY (video_id) REFERENCES videos(video_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_transcript_claims_segment_id
+ON transcript_claims(segment_id);
+
+CREATE INDEX IF NOT EXISTS idx_transcript_claims_video_id
+ON transcript_claims(video_id);
+
+CREATE INDEX IF NOT EXISTS idx_transcript_claims_importance_score
+ON transcript_claims(importance_score);
+
+CREATE INDEX IF NOT EXISTS idx_transcript_claims_status
+ON transcript_claims(status);
