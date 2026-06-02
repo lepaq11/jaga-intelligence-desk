@@ -1,20 +1,14 @@
 #!/usr/bin/env python3
 """Extract editorial claims from jaga-related transcript segments.
 
-Stage 5 scaffolding. This script does NOT call any real LLM yet. It prepares:
-- segment selection,
-- a prompt template for a future LLM,
-- a JSON response parser / validator,
-- a mock response generator (``--mock``) to exercise the DB pipeline,
-- claim persistence and segment ``claims_status`` bookkeeping.
-
-Only stdout carries the JSON result. All logs go to stderr / the log file so
-the JSON stays clean and parseable by n8n.
+Supports dry-run preview, mock responses, and Gemini provider (``--provider gemini``).
+Only stdout carries the JSON result. All logs go to stderr / the log file.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -25,15 +19,19 @@ from common import DB_PATH, connect_db, setup_logging
 
 logger = setup_logging("extract_claims")
 
-# Flip to True once a real LLM provider is wired in.
-LLM_PROVIDER_IMPLEMENTED = False
 LLM_NOT_IMPLEMENTED_MSG = (
-    "Real LLM provider is not implemented yet. Use --mock or --dry-run."
+    "Real LLM provider is not implemented yet. Use --mock, --dry-run, or --provider gemini."
+)
+GEMINI_API_KEY_MISSING_MSG = (
+    "GEMINI_API_KEY is not set. Export it before using --provider gemini."
 )
 
 DEFAULT_LIMIT = 5
 DEFAULT_MIN_SCORE = 5
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_TEMPERATURE = 0.2
 MAX_CLAIMS_PER_SEGMENT = 3
+MAX_QUOTE_CHARS = 220
 CLIP_BUFFER_SECONDS = 5
 CLIP_IMPORTANCE_THRESHOLD = 7
 
@@ -73,9 +71,31 @@ Wyciągnij z fragmentu maksymalnie 3 wartościowe redakcyjnie claims dotyczące 
 Nie wymyślaj faktów.
 Nie przypisuj wypowiedzi konkretnej osobie, jeśli segment tego nie potwierdza.
 Nie traktuj opinii jako faktu.
+Nie wzmacniaj niepewnych informacji — nie podnoś spekulacji do rangi faktów.
 Nie cytuj dosłownie fragmentu, jeśli brzmi uszkodzony przez automatyczne napisy.
 Jeżeli cytat jest niepewny, ustaw confidence = "low".
 Jeśli fragment nie zawiera nic wartościowego, zwróć pustą listę claims.
+
+JĘZYK I STYL:
+- Wszystkie pola tekstowe (topic, claim, quote, tweet_draft, article_angle) MUSZĄ być po polsku.
+- Nie używaj angielskich nagłówków typu "Transfer Rumor" — pisz po polsku, np. "Plotka transferowa".
+- W segmentach z rozmową publicystyczną, gdy brak twardego faktu, stosuj ostrożne formuły w polu claim
+  i tweet_draft, np.: "w rozmowie zasugerowano", "padła hipoteza", "rozmówcy spekulowali",
+  "według rozmowy w programie".
+- Jeśli claim_type to rumor, prediction lub opinion, pola claim i tweet_draft MUSZĄ zawierać
+  wyraźny sygnał niepewności (np. "spekulacja", "hipoteza", "możliwe", "według rozmowy").
+
+SKALA importance_score (i spójność z action):
+- 1–2 → action: ignore
+- 3–4 → action: monitor
+- 5–6 → action: tweet
+- 7–10 → action: article
+Pole action MUSI być spójne z importance_score według powyższej skali.
+
+TWEET I CYTAT:
+- tweet_draft nie może być clickbaitowy ani alarmistyczny, chyba że wypowiedź w transkrypcji
+  rzeczywiście brzmi alarmistycznie — wtedy zachowaj neutralny, redakcyjny ton.
+- quote: możliwie krótki cytat lub paraafraza, maksymalnie 220 znaków.
 
 ISTOTNY FRAGMENT WOKÓŁ DOPASOWANYCH TERMINÓW:
 {relevant_excerpt}
@@ -116,10 +136,27 @@ def connect_readonly():
 
 def validate_run_mode(args: argparse.Namespace) -> None:
     """Ensure we have a supported execution mode before touching segment state."""
-    if args.dry_run or args.mock:
+    if args.dry_run:
         return
-    if not LLM_PROVIDER_IMPLEMENTED:
-        raise RuntimeError(LLM_NOT_IMPLEMENTED_MSG)
+    if args.provider == "mock":
+        return
+    if args.provider == "gemini":
+        if not os.environ.get("GEMINI_API_KEY"):
+            raise RuntimeError(GEMINI_API_KEY_MISSING_MSG)
+        return
+    raise RuntimeError(LLM_NOT_IMPLEMENTED_MSG)
+
+
+def resolve_provider(args: argparse.Namespace) -> None:
+    """Normalize --mock / --dry-run / --provider into args.provider."""
+    if args.mock:
+        if args.provider and args.provider != "mock":
+            raise RuntimeError("Use either --mock or --provider, not both with conflicting values.")
+        args.provider = "mock"
+    elif args.dry_run:
+        args.provider = "dry-run"
+    elif args.provider is None:
+        args.provider = None
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -134,7 +171,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--mock",
         action="store_true",
-        help="Generate a simple example response instead of calling an LLM.",
+        help="Alias for --provider mock (test response, writes to DB).",
+    )
+    parser.add_argument(
+        "--provider",
+        choices=("mock", "gemini"),
+        default=None,
+        help="LLM provider: mock (test) or gemini (real API).",
+    )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_GEMINI_MODEL,
+        help=f"Gemini model name (default: {DEFAULT_GEMINI_MODEL}).",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=DEFAULT_GEMINI_TEMPERATURE,
+        help=f"Gemini sampling temperature (default: {DEFAULT_GEMINI_TEMPERATURE}).",
     )
     parser.add_argument(
         "--preview-prompts",
@@ -142,7 +196,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0,
         help="Print N built prompts to stderr (stdout stays clean JSON).",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    resolve_provider(args)
+    return args
 
 
 def get_candidate_segments(conn, min_score: int, limit: int) -> list[dict[str, Any]]:
@@ -352,13 +408,49 @@ def generate_mock_response(segment: dict[str, Any]) -> str:
     return json.dumps({"claims": [claim]}, ensure_ascii=False)
 
 
+def get_model_response_gemini(prompt: str, model: str, temperature: float) -> str:
+    """Call Gemini and return raw JSON text from the model response."""
+    if not os.environ.get("GEMINI_API_KEY"):
+        raise RuntimeError(GEMINI_API_KEY_MISSING_MSG)
+
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client()
+    response = client.models.generate_content(
+        model=model,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            temperature=temperature,
+            response_mime_type="application/json",
+        ),
+    )
+
+    text = getattr(response, "text", None)
+    if not text:
+        raise ValueError("Empty response from Gemini")
+    return text
+
+
+def get_model_response(segment: dict[str, Any], opts: argparse.Namespace) -> tuple[str, str]:
+    """Return (raw_response, source_model) for a segment."""
+    if opts.provider == "mock":
+        return generate_mock_response(segment), "mock"
+
+    if opts.provider == "gemini":
+        prompt = build_claims_prompt(segment)
+        raw = get_model_response_gemini(prompt, opts.model, opts.temperature)
+        return raw, opts.model
+
+    raise RuntimeError(LLM_NOT_IMPLEMENTED_MSG)
+
+
 def parse_model_response(text: str) -> dict[str, Any]:
     """Parse and validate the raw model response into a dict with 'claims'."""
     if text is None:
         raise ValueError("Empty model response")
 
     cleaned = text.strip()
-    # Strip markdown code fences such as ```json ... ``` if present.
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
     cleaned = re.sub(r"\s*```$", "", cleaned)
     cleaned = cleaned.strip()
@@ -402,18 +494,39 @@ def _coerce_importance(value: Any) -> int:
 
 def normalize_claim(raw_claim: dict[str, Any]) -> dict[str, Any]:
     """Normalize one raw claim dict into a DB-ready record."""
+    claim_type = _clamp_choice(raw_claim.get("claim_type"), VALID_CLAIM_TYPES, "analysis")
+    action = _clamp_choice(raw_claim.get("action"), VALID_ACTIONS, "monitor")
+    importance = _coerce_importance(raw_claim.get("importance_score"))
+
+    # Demote article when score is too low (before enforcing article minimum).
+    if action == "article" and importance <= 4:
+        action = "monitor"
+
+    if action == "article":
+        importance = max(importance, 7)
+    elif action == "tweet":
+        importance = max(importance, 5)
+
+    topic = (raw_claim.get("topic") or "").strip() or None
+    # TODO: add language validator for topic/claim/tweet_draft (e.g. flag English headings);
+    # English possessives like "Smith's" may pass through for now.
+
+    quote = (raw_claim.get("quote") or "").strip() or None
+    if quote and len(quote) > MAX_QUOTE_CHARS:
+        quote = quote[: MAX_QUOTE_CHARS - 3].rstrip() + "..."
+
     return {
-        "topic": (raw_claim.get("topic") or "").strip() or None,
+        "topic": topic,
         "claim": (raw_claim.get("claim") or "").strip(),
-        "claim_type": _clamp_choice(raw_claim.get("claim_type"), VALID_CLAIM_TYPES, "analysis"),
-        "quote": (raw_claim.get("quote") or "").strip() or None,
+        "claim_type": claim_type,
+        "quote": quote,
         "entities": json.dumps(_coerce_str_list(raw_claim.get("entities")), ensure_ascii=False),
         "people": json.dumps(_coerce_str_list(raw_claim.get("people")), ensure_ascii=False),
         "clubs": json.dumps(_coerce_str_list(raw_claim.get("clubs")), ensure_ascii=False),
         "tone": _clamp_choice(raw_claim.get("tone"), VALID_TONES, "neutral"),
         "confidence": _clamp_choice(raw_claim.get("confidence"), VALID_CONFIDENCE, "low"),
-        "importance_score": _coerce_importance(raw_claim.get("importance_score")),
-        "action": _clamp_choice(raw_claim.get("action"), VALID_ACTIONS, "monitor"),
+        "importance_score": importance,
+        "action": action,
         "tweet_draft": (raw_claim.get("tweet_draft") or "").strip() or None,
         "article_angle": (raw_claim.get("article_angle") or "").strip() or None,
     }
@@ -495,13 +608,6 @@ def insert_claims(
     return inserted
 
 
-def get_model_response(segment: dict[str, Any], opts: argparse.Namespace) -> tuple[str, str]:
-    """Return (raw_response, source_model) for a segment."""
-    if opts.mock:
-        return generate_mock_response(segment), "mock"
-    raise RuntimeError(LLM_NOT_IMPLEMENTED_MSG)
-
-
 def process_segment(
     conn,
     segment: dict[str, Any],
@@ -531,7 +637,7 @@ def process_segment(
             "Segment %s -> %s (%d claim(s))", segment_id, claims_status, claims_created
         )
     except Exception as exc:  # noqa: BLE001 - keep processing other segments
-        logger.exception("Claim extraction failed for segment %s: %s", segment_id, exc)
+        logger.error("Claim extraction failed for segment %s: %s", segment_id, exc)
         claims_status = "claim_error"
         try:
             update_segment_claims_status(conn, segment_id, "claim_error")
@@ -574,8 +680,8 @@ def print_prompt_previews(segments: list[dict[str, Any]], count: int) -> None:
         )
 
 
-def build_summary(results: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
+def build_summary(results: list[dict[str, Any]], args: argparse.Namespace) -> dict[str, Any]:
+    summary: dict[str, Any] = {
         "checked_segments_count": len(results),
         "processed_segments_count": sum(r["claims_status"] == "processed" for r in results),
         "no_claims_segments_count": sum(r["claims_status"] == "no_claims" for r in results),
@@ -583,6 +689,29 @@ def build_summary(results: list[dict[str, Any]]) -> dict[str, Any]:
         "claims_created_count": sum(r["claims_created"] for r in results),
         "results": results,
     }
+    if args.dry_run:
+        summary["provider"] = "dry-run"
+    elif args.provider:
+        summary["provider"] = args.provider
+        if args.provider == "gemini":
+            summary["model"] = args.model
+    return summary
+
+
+def error_payload(args: argparse.Namespace, message: str) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "checked_segments_count": 0,
+        "processed_segments_count": 0,
+        "no_claims_segments_count": 0,
+        "claim_error_count": 0,
+        "claims_created_count": 0,
+        "results": [],
+        "error": message,
+    }
+    if args.provider == "gemini":
+        payload["provider"] = "gemini"
+        payload["model"] = args.model
+    return payload
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -613,25 +742,11 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             conn.close()
     except Exception as exc:  # noqa: BLE001 - top-level guard for a CLI script
-        logger.exception("Claim extraction failed: %s", exc)
-        print(
-            json.dumps(
-                {
-                    "checked_segments_count": 0,
-                    "processed_segments_count": 0,
-                    "no_claims_segments_count": 0,
-                    "claim_error_count": 0,
-                    "claims_created_count": 0,
-                    "results": [],
-                    "error": str(exc),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        logger.error("Claim extraction failed: %s", exc)
+        print(json.dumps(error_payload(args, str(exc)), ensure_ascii=False, indent=2))
         return 1
 
-    summary = build_summary(results)
+    summary = build_summary(results, args)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     logger.info(
         "Done: %d checked, %d processed, %d no_claims, %d errors, %d claims",

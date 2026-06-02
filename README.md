@@ -14,7 +14,7 @@ Obecnie zaimplementowane są pierwsze etapy MVP:
 - Download Subtitles (VTT),
 - Parse VTT do tabeli `transcript_cues`,
 - Segmentacja transkrypcji do `transcript_segments`,
-- Ekstrakcja claims do `transcript_claims` (na razie tylko szkielet + tryb `--mock`, bez prawdziwego API LLM).
+- Ekstrakcja claims do `transcript_claims` (tryby `--mock`, `--dry-run`, `--provider gemini`).
 
 ## Co robi etap 1 (YouTube Discovery)
 
@@ -47,7 +47,7 @@ jaga-intelligence-desk/
     download_subtitles.py # pobieranie napisów/transkrypcji VTT
     parse_vtt.py          # parsowanie VTT do tabeli transcript_cues
     segment_transcript.py # segmentacja cue + watch_terms scoring
-    extract_claims.py     # ekstrakcja claims (szkielet + tryb mock, bez API)
+    extract_claims.py     # ekstrakcja claims (mock + Gemini provider)
 ```
 
 ## Wymagania
@@ -214,6 +214,7 @@ wobec `config/watch_terms.yaml` i zapisuje wynik do `transcript_segments`.
 ```bash
 python scripts/segment_transcript.py --limit 3
 python scripts/segment_transcript.py --limit 3 --preview 10
+python scripts/segment_transcript.py --video-id u_KhMlaT6Ok --preview 10
 ```
 
 Opcjonalne parametry długości segmentów:
@@ -223,6 +224,7 @@ python scripts/segment_transcript.py --limit 3 --target-seconds 90 --min-seconds
 ```
 
 - `--limit N` — ile filmów przetworzyć (domyślnie 5).
+- `--video-id ID` — segmentuj wyłącznie wskazany film (ignoruje `--limit`).
 - `--min-chars N` — minimalna długość segmentu do zapisania (domyślnie 250; segmenty z watch terms mogą być krótsze).
 - `--preview N` — wypisuje N przykładowych oczyszczonych segmentów na stderr (stdout pozostaje czystym JSON-em).
 - stdout zawiera tylko JSON; logi idą na stderr i do `logs/segment_transcript.log`.
@@ -257,50 +259,77 @@ sqlite3 data/jaga.sqlite "SELECT COUNT(*) FROM transcript_segments;"
 sqlite3 data/jaga.sqlite "SELECT COUNT(*) FROM transcript_segments WHERE is_jaga_related = 1;"
 ```
 
-### 8. Ekstrakcja claims (etap 5 — szkielet, bez API)
+### 8. Ekstrakcja claims (etap 5)
 
-Piąty krok pipeline'u. **Na tym etapie nie ma jeszcze prawdziwego Gemini /
-OpenAI API** — nie ma kluczy API, pliku `.env` ani zewnętrznych requestów do
-modelu. Skrypt przygotowuje całą infrastrukturę: wybór najlepszych segmentów,
-prompt template dla przyszłego LLM, parser/walidator odpowiedzi JSON oraz zapis
-do tabeli `transcript_claims`. Do testowania pipeline'u bez API służy `--mock`.
+Piąty krok pipeline'u. Skrypt wybiera segmenty `is_jaga_related = 1` oraz
+`relevance_score >= min-score` (domyślnie 5), buduje prompt z `relevant_excerpt`,
+parsuje odpowiedź JSON modelu i zapisuje claims do `transcript_claims`.
 
-Skrypt wybiera tylko segmenty `is_jaga_related = 1` oraz `relevance_score >= min-score`
-(domyślnie 5), których `claims_status` to `pending` lub `claim_error`.
+**Zalecana kolejność testów:**
+
+```bash
+python scripts/extract_claims.py --limit 5 --dry-run --preview-prompts 2
+python scripts/extract_claims.py --limit 3 --provider gemini
+sqlite3 data/jaga.sqlite "SELECT topic, claim, importance_score, action, tweet_draft FROM transcript_claims LIMIT 10;"
+```
+
+Tryby:
 
 ```bash
 python scripts/extract_claims.py --limit 5 --dry-run
 python scripts/extract_claims.py --limit 5 --mock
+python scripts/extract_claims.py --limit 3 --provider gemini
+python scripts/extract_claims.py --limit 3 --provider gemini --model gemini-2.5-flash
 ```
 
 Parametry:
 
-- `--limit N` — ile segmentów przetworzyć (domyślnie 5).
+- `--limit N` — ile segmentów przetworzyć (domyślnie 5; dla Gemini zalecane `--limit 3` lub `--limit 1` na start).
 - `--min-score N` — minimalny `relevance_score` segmentu (domyślnie 5).
-- `--dry-run` — wybiera segmenty i buduje prompty, ale **nic nie zapisuje** do bazy.
-- `--mock` — generuje prostą przykładową odpowiedź JSON na bazie segmentu i zapisuje claims (do testów).
-- `--preview-prompts N` — wypisuje N zbudowanych promptów na stderr (stdout pozostaje czystym JSON-em).
+- `--dry-run` — wybiera segmenty i buduje prompty, **nic nie zapisuje** do bazy.
+- `--mock` — alias `--provider mock`; testowy zapis claims bez API.
+- `--provider mock|gemini` — mock lub realny Gemini.
+- `--model` — model Gemini (domyślnie `gemini-2.5-flash`).
+- `--temperature` — temperatura Gemini (domyślnie `0.2`).
+- `--preview-prompts N` — wypisuje N promptów na stderr (stdout = czysty JSON).
+
+#### Gemini provider
+
+Klucz API czytany ze zmiennej środowiskowej `GEMINI_API_KEY` (nie commituj `.env` ani kluczy):
+
+```bash
+export GEMINI_API_KEY="..."
+python scripts/extract_claims.py --limit 3 --provider gemini
+```
+
+Ostrzeżenia:
+
+- Nie commituj `.env` ani kluczy API.
+- Najpierw użyj `--dry-run --preview-prompts 2`, potem testuj na `--limit 1` lub `--limit 3`.
+- Bez `GEMINI_API_KEY` skrypt kończy się błędem **przed** przetwarzaniem segmentów; baza pozostaje nietknięta.
 
 Statusy segmentu (`transcript_segments.claims_status`): `pending`, `processed`,
 `no_claims`, `claim_error`. Komenda `yt-dlp` do klipu (`clip_command`) jest
 generowana tylko dla claimów z `importance_score >= 7`.
 
-Przykładowy output (stdout):
+Przykładowy output Gemini (stdout):
 
 ```json
 {
-  "checked_segments_count": 5,
-  "processed_segments_count": 4,
+  "checked_segments_count": 3,
+  "processed_segments_count": 2,
   "no_claims_segments_count": 1,
   "claim_error_count": 0,
-  "claims_created_count": 7,
+  "claims_created_count": 4,
+  "provider": "gemini",
+  "model": "gemini-2.5-flash",
   "results": [
     {
-      "segment_id": 123,
-      "video_id": "abc123",
-      "start_time": "01:29:39.800",
-      "end_time": "01:30:49.119",
-      "claims_created": 2,
+      "segment_id": 103,
+      "video_id": "BYlDLrRrUV0",
+      "start_time": "01:27:14.030",
+      "end_time": "01:28:45.870",
+      "claims_created": 1,
       "claims_status": "processed"
     }
   ]
@@ -349,13 +378,12 @@ Po parsowaniu VTT odpal segmentację:
 bash -lc 'cd /home/bartek_lepak1234/jaga-intelligence-desk && source .venv/bin/activate && python scripts/segment_transcript.py --limit 3'
 ```
 
-### Krok 5 w n8n: ekstrakcja claims (SSH node, na przyszłość)
+### Krok 5 w n8n: ekstrakcja claims (SSH node)
 
-Po segmentacji odpal ekstrakcję claims (na razie w trybie `--mock`, docelowo
-z prawdziwym LLM):
+Po segmentacji odpal ekstrakcję claims (mock do testów, docelowo Gemini):
 
 ```bash
-bash -lc 'cd /home/bartek_lepak1234/jaga-intelligence-desk && ./.venv/bin/python scripts/extract_claims.py --limit 5 --mock'
+bash -lc 'cd /home/bartek_lepak1234/jaga-intelligence-desk && ./.venv/bin/python scripts/extract_claims.py --limit 3 --provider gemini'
 ```
 
 ## Konfiguracja kanałów
@@ -406,8 +434,7 @@ zsynchronizować je z bazą.
 
 - Transkrypcja audio (gdy brak napisów).
 - Ekstrakcja claims / tez / opinii (LLM).
-- Baza cytatów / tez / opinii dziennikarzy (claims).
-- Integracja z Gemini / OpenAI.
+- Baza cytatów / tez / opinii dziennikarzy (claims) — w toku (mock + Gemini).
 - Generowanie pomysłów na tweety i artykuły.
 - RAG + Qdrant / embeddingi.
 - Generowanie komend `yt-dlp` do pobierania krótkich klipów.

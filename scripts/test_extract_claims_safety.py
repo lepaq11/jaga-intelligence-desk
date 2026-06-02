@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Safety checks for extract_claims dry-run and missing LLM provider."""
+"""Safety checks for extract_claims dry-run, mock, and Gemini guard."""
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -23,7 +24,7 @@ def seed_segment(conn: sqlite3.Connection) -> tuple[int, str]:
         "INSERT INTO videos(video_id, channel_name, title, url, transcript_status) "
         "VALUES ('drytest', 'Kanał', 'Tytuł', 'https://youtube.com/watch?v=drytest', 'segmented')"
     )
-    cur = conn.execute(
+    conn.execute(
         """
         INSERT INTO transcript_segments(
             video_id, start_time, end_time, start_seconds, end_seconds, text,
@@ -54,19 +55,28 @@ def seed_segment(conn: sqlite3.Connection) -> tuple[int, str]:
     return row[0], row[1]
 
 
+def run_script(extra_args: list[str], env: dict | None = None) -> subprocess.CompletedProcess:
+    cmd = [sys.executable, str(SCRIPT), *extra_args]
+    run_env = os.environ.copy()
+    if env:
+        run_env.update(env)
+    return subprocess.run(
+        cmd,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=run_env,
+    )
+
+
 def main() -> int:
     conn = sqlite3.connect(DB)
     segment_id, status_before = seed_segment(conn)
     claims_before = conn.execute("SELECT COUNT(*) FROM transcript_claims").fetchone()[0]
     conn.close()
 
-    dry = subprocess.run(
-        [sys.executable, str(SCRIPT), "--limit", "5", "--dry-run"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    dry = run_script(["--limit", "5", "--dry-run"])
     if dry.returncode != 0:
         print("dry-run failed:", dry.stderr, file=sys.stderr)
         return 1
@@ -91,20 +101,51 @@ def main() -> int:
         print(f"transcript_claims not empty: before={claims_before} after={claims_after}", file=sys.stderr)
         return 1
 
-    no_provider = subprocess.run(
-        [sys.executable, str(SCRIPT), "--limit", "1"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    no_provider = run_script(["--limit", "1"])
     if no_provider.returncode != 1:
-        print("expected exit code 1 without --mock/--dry-run", file=sys.stderr)
+        print("expected exit code 1 without --mock/--dry-run/--provider", file=sys.stderr)
         return 1
 
     err_payload = json.loads(no_provider.stdout)
     if "Real LLM provider is not implemented yet" not in err_payload.get("error", ""):
         print("missing provider error message", file=sys.stderr)
+        return 1
+
+    gemini_env = {k: v for k, v in os.environ.items() if k != "GEMINI_API_KEY"}
+    gemini_no_key = subprocess.run(
+        [sys.executable, str(SCRIPT), "--limit", "1", "--provider", "gemini"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=gemini_env,
+    )
+    if gemini_no_key.returncode != 1:
+        print("expected exit code 1 for gemini without API key", file=sys.stderr)
+        return 1
+    gemini_err = json.loads(gemini_no_key.stdout)
+    if "GEMINI_API_KEY is not set" not in gemini_err.get("error", ""):
+        print("missing GEMINI_API_KEY error message", file=sys.stderr)
+        return 1
+
+    conn = sqlite3.connect(DB)
+    status_before_mock = conn.execute(
+        "SELECT claims_status FROM transcript_segments WHERE segment_id = ?",
+        (segment_id,),
+    ).fetchone()[0]
+    claims_before_mock = conn.execute("SELECT COUNT(*) FROM transcript_claims").fetchone()[0]
+    conn.close()
+    if status_before_mock != status_before or claims_before_mock != 0:
+        print("DB modified after gemini without API key", file=sys.stderr)
+        return 1
+
+    mock = run_script(["--limit", "1", "--mock"])
+    if mock.returncode != 0:
+        print("mock failed:", mock.stderr, file=sys.stderr)
+        return 1
+    mock_payload = json.loads(mock.stdout)
+    if mock_payload.get("claims_created_count", 0) < 1:
+        print("mock should create at least one claim", file=sys.stderr)
         return 1
 
     conn = sqlite3.connect(DB)
@@ -119,8 +160,11 @@ def main() -> int:
     conn.commit()
     conn.close()
 
-    if status_final != status_before or claims_final != 0:
-        print("DB modified after no-provider run", file=sys.stderr)
+    if status_final not in ("processed", "pending"):
+        print(f"unexpected final status after mock: {status_final}", file=sys.stderr)
+        return 1
+    if claims_final < 1:
+        print("mock should have written claims", file=sys.stderr)
         return 1
 
     print("extract_claims safety tests passed")

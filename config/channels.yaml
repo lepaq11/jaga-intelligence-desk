@@ -5,22 +5,16 @@ channels:
     active: true
     priority: 8
     sources:
-      - kind: videos
-        url: "https://www.youtube.com/@Meczyki1/videos"
-        max_latest: 3
       - kind: streams
         url: "https://www.youtube.com/@Meczyki1/streams"
-        max_latest: 3
+        max_latest: 12
 
   - id: kanal_sportowy
     name: Kanał Sportowy
     type: general
     active: true
-    priority: 9
+    priority: 8
     sources:
-      - kind: videos
-        url: "https://www.youtube.com/@Kanal_Sportowy/videos"
-        max_latest: 3
       - kind: streams
         url: "https://www.youtube.com/@Kanal_Sportowy/streams"
-        max_latest: 3
+        max_latest: 12

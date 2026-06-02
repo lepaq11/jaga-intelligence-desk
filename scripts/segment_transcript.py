@@ -80,6 +80,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_PREVIEW,
         help="Print N cleaned segment previews to stderr (default: 0).",
     )
+    parser.add_argument(
+        "--video-id",
+        type=str,
+        default=None,
+        help="Segment only this video_id (ignores --limit).",
+    )
     return parser.parse_args(argv)
 
 
@@ -370,16 +376,31 @@ def remove_sponsor_blocks(text: str) -> str:
     return clean_segment_text(" ".join(cleaned))
 
 
-def get_parsed_videos(conn, limit: int) -> list[dict[str, Any]]:
-    cur = conn.execute(
-        """
-        SELECT video_id, title, url
-        FROM videos
-        WHERE transcript_status IN ('parsed', 'segmented')
-        LIMIT ?
-        """,
-        (limit,),
-    )
+def get_parsed_videos(
+    conn,
+    limit: int,
+    video_id: str | None = None,
+) -> list[dict[str, Any]]:
+    if video_id:
+        cur = conn.execute(
+            """
+            SELECT video_id, title, url
+            FROM videos
+            WHERE video_id = ?
+              AND transcript_status IN ('parsed', 'segmented')
+            """,
+            (video_id,),
+        )
+    else:
+        cur = conn.execute(
+            """
+            SELECT video_id, title, url
+            FROM videos
+            WHERE transcript_status IN ('parsed', 'segmented')
+            LIMIT ?
+            """,
+            (limit,),
+        )
     return [dict(row) for row in cur.fetchall()]
 
 
@@ -692,11 +713,18 @@ def main(argv: list[str] | None = None) -> int:
         conn = connect_db()
         all_segments: list[dict[str, Any]] = []
         try:
-            videos = get_parsed_videos(conn, args.limit)
-            logger.info(
-                "Found %d video(s) with transcript_status in (parsed, segmented)",
-                len(videos),
-            )
+            videos = get_parsed_videos(conn, args.limit, args.video_id)
+            if args.video_id:
+                logger.info(
+                    "Targeting video_id=%s (transcript_status in parsed/segmented): %d match(es)",
+                    args.video_id,
+                    len(videos),
+                )
+            else:
+                logger.info(
+                    "Found %d video(s) with transcript_status in (parsed, segmented)",
+                    len(videos),
+                )
             results = []
             for video in videos:
                 result, segments = process_video(conn, video, watch_terms, args)
