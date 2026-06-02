@@ -43,6 +43,8 @@ VALID_CONFIDENCE = {"low", "medium", "high"}
 VALID_ACTIONS = {"ignore", "monitor", "tweet", "article"}
 
 JAGA_MARKERS = ("jagiellonia", "jagiellonii", "jagiellonią", "jaga", "białystok", "bialystok")
+STRONG_JAGA_TERMS = set(JAGA_MARKERS)
+DEFAULT_EXCERPT_WINDOW = 500
 
 PROMPT_TEMPLATE = """Jesteś asystentem redakcyjnym serwisu JagaUpdates.
 
@@ -75,7 +77,10 @@ Nie cytuj dosłownie fragmentu, jeśli brzmi uszkodzony przez automatyczne napis
 Jeżeli cytat jest niepewny, ustaw confidence = "low".
 Jeśli fragment nie zawiera nic wartościowego, zwróć pustą listę claims.
 
-TRANSKRYPCJA:
+ISTOTNY FRAGMENT WOKÓŁ DOPASOWANYCH TERMINÓW:
+{relevant_excerpt}
+
+PEŁNA TRANSKRYPCJA (kontekst):
 {text}
 
 Zwróć wyłącznie czysty JSON, bez markdown:
@@ -173,18 +178,97 @@ def parse_matched_terms(raw: Any) -> list[str]:
     if not raw:
         return []
     if isinstance(raw, list):
-        return [str(t) for t in raw]
+        return [str(t).strip() for t in raw if str(t).strip()]
     try:
         parsed = json.loads(raw)
         if isinstance(parsed, list):
-            return [str(t) for t in parsed]
+            return [str(t).strip() for t in parsed if str(t).strip()]
     except (json.JSONDecodeError, TypeError):
         pass
     return [t.strip() for t in str(raw).split(",") if t.strip()]
 
 
+def normalize_term(term: str) -> str:
+    return term.strip().lower()
+
+
+def has_strong_jaga_term(matched_terms: list[str]) -> bool:
+    """True when matched terms include Jagiellonia/Jaga/Białystok (not only surnames)."""
+    for term in matched_terms:
+        key = normalize_term(term)
+        if key in STRONG_JAGA_TERMS:
+            return True
+        if any(marker in key for marker in STRONG_JAGA_TERMS):
+            return True
+    return False
+
+
+def find_first_term_position(text: str, matched_terms: list[str]) -> int | None:
+    """Return char index of the earliest matched term in *text*, or None."""
+    first_pos: int | None = None
+    for term in matched_terms:
+        if not term.strip():
+            continue
+        match = re.search(re.escape(term), text, flags=re.IGNORECASE)
+        if match:
+            pos = match.start()
+            if first_pos is None or pos < first_pos:
+                first_pos = pos
+    return first_pos
+
+
+def extract_relevant_excerpt(
+    segment_text: str,
+    matched_terms: list[str],
+    window_chars: int = DEFAULT_EXCERPT_WINDOW,
+) -> str:
+    """Return ~window_chars of text centered on the first matched term."""
+    text = (segment_text or "").strip()
+    if not text:
+        return ""
+
+    first_pos = find_first_term_position(text, matched_terms) if matched_terms else None
+    if first_pos is None:
+        return text[:window_chars].strip()
+
+    half = max(1, window_chars // 2)
+    start = max(0, first_pos - half)
+    end = min(len(text), start + window_chars)
+    if end - start < window_chars:
+        start = max(0, end - window_chars)
+
+    excerpt = text[start:end].strip()
+    if start > 0:
+        excerpt = "..." + excerpt
+    if end < len(text):
+        excerpt = excerpt + "..."
+    return excerpt
+
+
+def focus_text_on_terms(
+    text: str,
+    matched_terms: list[str],
+    max_chars: int,
+) -> str:
+    """Return up to *max_chars* starting at the first matched term."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+
+    pos = find_first_term_position(cleaned, matched_terms)
+    if pos is None:
+        return cleaned[:max_chars].strip()
+
+    snippet = cleaned[pos:]
+    if snippet.startswith("..."):
+        snippet = snippet[3:].lstrip()
+    return snippet[:max_chars].strip()
+
+
 def build_claims_prompt(segment: dict[str, Any]) -> str:
     matched_terms = parse_matched_terms(segment.get("matched_terms"))
+    text = segment.get("text") or ""
+    relevant_excerpt = extract_relevant_excerpt(text, matched_terms)
     return PROMPT_TEMPLATE.format(
         channel_name=segment.get("channel_name") or "",
         video_title=segment.get("video_title") or "",
@@ -193,7 +277,8 @@ def build_claims_prompt(segment: dict[str, Any]) -> str:
         end_time=segment.get("end_time") or "",
         matched_terms=", ".join(matched_terms) if matched_terms else "",
         relevance_score=segment.get("relevance_score") or 0,
-        text=segment.get("text") or "",
+        relevant_excerpt=relevant_excerpt,
+        text=text,
     )
 
 
@@ -226,25 +311,31 @@ def generate_mock_response(segment: dict[str, Any]) -> str:
     text = (segment.get("text") or "").strip()
     relevance = int(segment.get("relevance_score") or 0)
     matched_terms = parse_matched_terms(segment.get("matched_terms"))
+    excerpt = extract_relevant_excerpt(text, matched_terms)
 
-    claim_text = text[:300].strip()
-    quote = text[:180].strip()
+    claim_text = focus_text_on_terms(text, matched_terms, 300)
+    quote = focus_text_on_terms(text, matched_terms, 180)
+    tweet_draft = focus_text_on_terms(text, matched_terms, 240)
 
     clubs: list[str] = []
-    if any(marker in text.lower() for marker in JAGA_MARKERS):
+    if has_strong_jaga_term(matched_terms) or any(marker in excerpt.lower() for marker in JAGA_MARKERS):
         clubs.append("Jagiellonia Białystok")
 
-    if relevance >= 7:
+    if not has_strong_jaga_term(matched_terms):
+        action = "monitor"
+        importance = min(3, relevance + 1)
+    elif relevance >= 7:
         action = "article"
+        importance = min(10, relevance + 1)
     elif relevance >= 5:
         action = "tweet"
+        importance = min(10, relevance + 1)
     else:
         action = "monitor"
-
-    importance = min(10, relevance + 1)
+        importance = min(10, relevance + 1)
 
     claim = {
-        "topic": "Jagiellonia - automatycznie wykryty segment",
+        "topic": "Jagiellonia - wzmianka w segmencie",
         "claim": claim_text,
         "claim_type": "analysis",
         "quote": quote,
@@ -255,7 +346,7 @@ def generate_mock_response(segment: dict[str, Any]) -> str:
         "confidence": "low",
         "importance_score": importance,
         "action": action,
-        "tweet_draft": claim_text[:240],
+        "tweet_draft": tweet_draft,
         "article_angle": f"Kontekst: {segment.get('video_title') or ''}".strip(),
     }
     return json.dumps({"claims": [claim]}, ensure_ascii=False)
