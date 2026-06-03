@@ -40,6 +40,8 @@ jaga-intelligence-desk/
   transcripts/
     raw/                 # pobrane pliki VTT (napisy/transkrypcje)
   logs/                  # logi skryptów
+  apps/
+    jaga_desk.py         # lokalny panel NiceGUI do review claims
   scripts/
     common.py            # wspólne helpery: ścieżki, logowanie, config, DB
     init_db.py           # inicjalizacja bazy i wczytanie kanałów
@@ -55,7 +57,7 @@ jaga-intelligence-desk/
 ## Wymagania
 
 - Python 3.9+ (testowane na Ubuntu VM)
-- `yt-dlp` i `pyyaml` (instalowane z `requirements.txt`)
+- `yt-dlp`, `pyyaml`, `google-genai` i `nicegui` (instalowane z `requirements.txt`)
 
 ## Instalacja
 
@@ -374,6 +376,22 @@ python scripts/export_claims.py --format csv --output exports/claims.csv --min-s
 ```
 
 Te same filtry co w `show_claims.py` plus `--format csv|markdown` i `--output`.
+
+## NiceGUI local review panel
+
+Lokalny panel redakcyjny do przeglądania claims z `transcript_claims` oraz
+zmiany samego statusu claimu. MVP nie uruchamia pipeline'u, nie pobiera klipów,
+nie publikuje na X i nie obsługuje logowania ani hostingu.
+
+```bash
+pip install -r requirements.txt
+python apps/jaga_desk.py
+```
+
+Panel działa lokalnie pod adresem `http://localhost:8080`. Pokazuje statystyki,
+filtry po `action`, `status`, `min_score`, `video_id` i wyszukiwarkę po
+`topic`/`claim`/`quote`. Na kartach claims można oznaczać statusy:
+`reviewed`, `ignored`, `needs_verification`, `used_tweet`, `used_article`.
 
 ## Uruchomienie z n8n (Execute Command)
 

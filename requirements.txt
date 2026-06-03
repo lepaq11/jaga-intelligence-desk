@@ -1,3 +1,4 @@
 yt-dlp
 pyyaml
 google-genai
+nicegui
