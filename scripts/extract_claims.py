@@ -33,9 +33,8 @@ DEFAULT_MIN_SCORE = 5
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 DEFAULT_GEMINI_TEMPERATURE = 0.2
 MAX_CLAIMS_PER_SEGMENT = 3
-MAX_QUOTE_CHARS = 220
+MAX_QUOTE_CHARS = 1200
 CLIP_BUFFER_SECONDS = 5
-CLIP_IMPORTANCE_THRESHOLD = 7
 
 VALID_CLAIM_TYPES = {"fact", "opinion", "rumor", "prediction", "analysis"}
 VALID_TONES = {"neutral", "positive", "negative", "sceptical", "alarmist"}
@@ -94,10 +93,24 @@ SKALA importance_score (i spójność z action):
 - 7–10 → action: article
 Pole action MUSI być spójne z importance_score według powyższej skali.
 
-TWEET I CYTAT:
+PRIORYTET PÓL:
+- quote (Cytat / oczyszczona wypowiedź) jest ważniejsze niż tweet_draft — służy redakcji jako
+  oczyszczony fragment wypowiedzi z programu.
+- tweet_draft to pomocniczy szkic tweeta, nie najważniejsze pole.
+
+QUOTE — Cytat / oczyszczona wypowiedź:
+Pole quote ma być możliwie wiernym, ale językowo oczyszczonym fragmentem wypowiedzi z transkrypcji:
+- popraw interpunkcję, wielkie litery i oczywiste literówki z automatycznych napisów,
+- usuń powtórzenia typowe dla napisów YouTube,
+- nie zmieniaj sensu,
+- nie dopowiadaj faktów,
+- nie rób swobodnej parafrazy, jeśli można zachować oryginalną wypowiedź,
+- quote może mieć 400–900 znaków, gdy fragment jest wartościowy,
+- jeśli fragment jest krótki, quote może być krótsze.
+
+TWEET:
 - tweet_draft nie może być clickbaitowy ani alarmistyczny, chyba że wypowiedź w transkrypcji
   rzeczywiście brzmi alarmistycznie — wtedy zachowaj neutralny, redakcyjny ton.
-- quote: możliwie krótki cytat lub paraafraza, maksymalnie 220 znaków.
 
 ISTOTNY FRAGMENT WOKÓŁ DOPASOWANYCH TERMINÓW:
 {relevant_excerpt}
@@ -379,6 +392,22 @@ def seconds_to_hhmmss(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
 
+def resolve_clip_command(segment: dict[str, Any]) -> str:
+    """Build yt-dlp clip command when segment has URL and time bounds."""
+    video_url = (segment.get("video_url") or "").strip()
+    video_id = (segment.get("video_id") or "").strip()
+    start = segment.get("start_seconds")
+    end = segment.get("end_seconds")
+    if not video_url or not video_id or start is None or end is None:
+        return ""
+    try:
+        start_f = float(start)
+        end_f = float(end)
+    except (TypeError, ValueError):
+        return ""
+    return build_clip_command(video_url, start_f, end_f, video_id)
+
+
 def build_clip_command(
     video_url: str,
     start_seconds: float,
@@ -404,7 +433,7 @@ def generate_mock_response(segment: dict[str, Any]) -> str:
     excerpt = extract_relevant_excerpt(text, matched_terms)
 
     claim_text = focus_text_on_terms(text, matched_terms, 300)
-    quote = focus_text_on_terms(text, matched_terms, 180)
+    quote = focus_text_on_terms(text, matched_terms, 700)
     tweet_draft = focus_text_on_terms(text, matched_terms, 240)
 
     clubs: list[str] = []
@@ -589,14 +618,7 @@ def insert_claims(
         if not claim["claim"]:
             continue
 
-        clip_command = ""
-        if claim["importance_score"] >= CLIP_IMPORTANCE_THRESHOLD:
-            clip_command = build_clip_command(
-                segment.get("video_url") or "",
-                segment.get("start_seconds") or 0.0,
-                segment.get("end_seconds") or 0.0,
-                segment.get("video_id") or "",
-            )
+        clip_command = resolve_clip_command(segment)
 
         conn.execute(
             """

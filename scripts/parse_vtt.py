@@ -32,6 +32,9 @@ INLINE_VTT_TAG_PATTERN = re.compile(r"<\d{2}:\d{2}:\d{2}(?:[.,]\d{3})>")
 GENERIC_TAG_PATTERN = re.compile(r"<[^>]+>")
 
 
+PARSE_ELIGIBLE_STATUSES = ("downloaded", "parse_error")
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Parse downloaded VTT files into cues.")
     parser.add_argument(
@@ -40,20 +43,68 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_LIMIT,
         help=f"Max number of videos to process (default: {DEFAULT_LIMIT}).",
     )
+    parser.add_argument(
+        "--video-id",
+        metavar="VIDEO_ID",
+        help="Parse VTT only for this video (ignores --limit).",
+    )
     return parser.parse_args(argv)
 
 
-def get_downloaded_videos(conn, limit: int) -> list[dict[str, Any]]:
+def get_video_row(conn, video_id: str) -> dict[str, Any] | None:
     cur = conn.execute(
         """
-        SELECT video_id, title, url, transcript_path
+        SELECT video_id, title, url, transcript_path, transcript_status
         FROM videos
-        WHERE transcript_status = 'downloaded'
-        LIMIT ?
+        WHERE video_id = ?
         """,
-        (limit,),
+        (video_id,),
     )
+    row = cur.fetchone()
+    return dict(row) if row else None
+
+
+def get_downloaded_videos(
+    conn,
+    limit: int,
+    video_id: str | None = None,
+) -> list[dict[str, Any]]:
+    placeholders = ",".join("?" * len(PARSE_ELIGIBLE_STATUSES))
+    if video_id:
+        cur = conn.execute(
+            f"""
+            SELECT video_id, title, url, transcript_path, transcript_status
+            FROM videos
+            WHERE video_id = ?
+              AND transcript_status IN ({placeholders})
+            """,
+            (video_id, *PARSE_ELIGIBLE_STATUSES),
+        )
+    else:
+        cur = conn.execute(
+            f"""
+            SELECT video_id, title, url, transcript_path, transcript_status
+            FROM videos
+            WHERE transcript_status IN ({placeholders})
+            LIMIT ?
+            """,
+            (*PARSE_ELIGIBLE_STATUSES, limit),
+        )
     return [dict(row) for row in cur.fetchall()]
+
+
+def parse_skip_reason(conn, video_id: str) -> str | None:
+    row = get_video_row(conn, video_id)
+    if not row:
+        return f"video_id {video_id!r} not found in database"
+    status = row.get("transcript_status") or ""
+    if status in PARSE_ELIGIBLE_STATUSES:
+        return None
+    eligible = ", ".join(PARSE_ELIGIBLE_STATUSES)
+    return (
+        f"transcript_status is {status!r} "
+        f"(eligible for parse: {eligible})"
+    )
 
 
 def timestamp_to_seconds(ts: str) -> float:
@@ -246,22 +297,44 @@ def process_video(conn, video: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def build_summary(results: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
+def build_summary(
+    results: list[dict[str, Any]],
+    *,
+    video_id: str | None = None,
+    skip_reason: str | None = None,
+) -> dict[str, Any]:
+    summary: dict[str, Any] = {
         "checked_videos_count": len(results),
         "parsed_count": sum(r["transcript_status"] == "parsed" for r in results),
         "parse_error_count": sum(r["transcript_status"] == "parse_error" for r in results),
         "results": results,
     }
+    if video_id:
+        summary["video_id_filter"] = video_id
+    if skip_reason:
+        summary["skip_reason"] = skip_reason
+    return summary
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    skip_reason: str | None = None
     try:
         conn = connect_db()
         try:
-            videos = get_downloaded_videos(conn, args.limit)
-            logger.info("Found %d video(s) with transcript_status=downloaded", len(videos))
+            videos = get_downloaded_videos(conn, args.limit, args.video_id)
+            if args.video_id:
+                logger.info(
+                    "Targeting video_id=%s (eligible transcript_status): %d match(es)",
+                    args.video_id,
+                    len(videos),
+                )
+                if not videos:
+                    skip_reason = parse_skip_reason(conn, args.video_id)
+                    if skip_reason:
+                        logger.warning("Skipping parse: %s", skip_reason)
+            else:
+                logger.info("Found %d video(s) eligible for VTT parse", len(videos))
             results = [process_video(conn, video) for video in videos]
         finally:
             conn.close()
@@ -282,7 +355,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    summary = build_summary(results)
+    summary = build_summary(
+        results,
+        video_id=args.video_id,
+        skip_reason=skip_reason if args.video_id and not results else None,
+    )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     logger.info(
         "Done: %d checked, %d parsed, %d parse_error",

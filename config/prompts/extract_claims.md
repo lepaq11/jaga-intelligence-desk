@@ -46,10 +46,24 @@ SKALA importance_score (i spójność z action):
 - 7–10 → action: article
 Pole action MUSI być spójne z importance_score według powyższej skali.
 
-TWEET I CYTAT:
+PRIORYTET PÓL:
+- quote (Cytat / oczyszczona wypowiedź) jest ważniejsze niż tweet_draft — służy redakcji jako
+  oczyszczony fragment wypowiedzi z programu.
+- tweet_draft to pomocniczy szkic tweeta, nie najważniejsze pole.
+
+QUOTE — Cytat / oczyszczona wypowiedź:
+Pole quote ma być możliwie wiernym, ale językowo oczyszczonym fragmentem wypowiedzi z transkrypcji:
+- popraw interpunkcję, wielkie litery i oczywiste literówki z automatycznych napisów,
+- usuń powtórzenia typowe dla napisów YouTube,
+- nie zmieniaj sensu,
+- nie dopowiadaj faktów,
+- nie rób swobodnej parafrazy, jeśli można zachować oryginalną wypowiedź,
+- quote może mieć 400–900 znaków, gdy fragment jest wartościowy,
+- jeśli fragment jest krótki, quote może być krótsze.
+
+TWEET:
 - tweet_draft nie może być clickbaitowy ani alarmistyczny, chyba że wypowiedź w transkrypcji
   rzeczywiście brzmi alarmistycznie — wtedy zachowaj neutralny, redakcyjny ton.
-- quote: możliwie krótki cytat lub paraafraza, maksymalnie 220 znaków.
 
 ISTOTNY FRAGMENT WOKÓŁ DOPASOWANYCH TERMINÓW:
 {relevant_excerpt}

@@ -1,20 +1,139 @@
+# Strategia: streams dla live/podcastów (wyższy max_latest), videos dla redakcji TV
+# (niższy max_latest). Sport.pl wyłączony na start — dużo krótkich materiałów.
+
 channels:
   - id: meczyki
     name: Meczyki
     type: general
     active: true
-    priority: 8
+    priority: 10
     sources:
       - kind: streams
         url: "https://www.youtube.com/@Meczyki1/streams"
-        max_latest: 12
+        max_latest: 10
 
   - id: kanal_sportowy
     name: Kanał Sportowy
     type: general
     active: true
-    priority: 8
+    priority: 9
     sources:
       - kind: streams
         url: "https://www.youtube.com/@Kanal_Sportowy/streams"
-        max_latest: 12
+        max_latest: 10
+
+  - id: weszlo_tv
+    name: Weszło TV
+    type: general
+    active: true
+    priority: 9
+    sources:
+      - kind: streams
+        url: "https://www.youtube.com/@WeszloComTV/streams"
+        max_latest: 8
+      - kind: videos
+        url: "https://www.youtube.com/@WeszloComTV/videos"
+        max_latest: 5
+
+  - id: tetrycy
+    name: Tetrycy
+    type: general
+    active: true
+    priority: 8
+    sources:
+      - kind: streams
+        url: "https://www.youtube.com/@Tetrycy/streams"
+        max_latest: 8
+      - kind: videos
+        url: "https://www.youtube.com/@Tetrycy/videos"
+        max_latest: 5
+
+  - id: prawda_futbolu
+    name: Prawda Futbolu
+    type: general
+    active: true
+    priority: 8
+    sources:
+      - kind: streams
+        url: "https://www.youtube.com/@PrawdaFutbolu/streams"
+        max_latest: 8
+
+  - id: tvp_sport
+    name: TVP Sport
+    type: general
+    active: true
+    priority: 6
+    sources:
+      - kind: videos
+        url: "https://www.youtube.com/@tvp_sport/videos"
+        max_latest: 5
+
+  - id: cwiakala
+    name: Tomasz Ćwiąkała
+    type: general
+    active: true
+    priority: 8
+    sources:
+      - kind: videos
+        url: "https://www.youtube.com/@cwiakalayt/videos"
+        max_latest: 8
+
+  - id: przeglad_sportowy
+    name: Przegląd Sportowy
+    type: general
+    active: true
+    priority: 6
+    sources:
+      - kind: videos
+        url: "https://www.youtube.com/@PrzegladSportowy/videos"
+        max_latest: 5
+
+  - id: polsat_sport
+    name: Polsat Sport
+    type: general
+    active: true
+    priority: 6
+    sources:
+      - kind: videos
+        url: "https://www.youtube.com/@Polsat_Sport/videos"
+        max_latest: 5
+
+  - id: sport_pl
+    name: Sport.pl
+    type: general
+    active: false  # wyłączony na start — dużo krótkich, mało wartościowych materiałów
+    priority: 4
+    sources:
+      - kind: videos
+        url: "https://www.youtube.com/@sportpl/videos"
+        max_latest: 3
+
+  - id: plan_gier
+    name: PLangier
+    type: general
+    active: true
+    priority: 7
+    sources:
+      - kind: videos
+        url: "https://www.youtube.com/@YTplangier/videos"
+        max_latest: 6
+
+  - id: dni_o_pilce_365
+    name: 365 dni o piłce
+    type: general
+    active: true
+    priority: 7
+    sources:
+      - kind: videos
+        url: "https://www.youtube.com/@365_dni_o_pilce/videos"
+        max_latest: 6
+
+  - id: superesa_podcast
+    name: Superesapodcast
+    type: general
+    active: true
+    priority: 7
+    sources:
+      - kind: videos
+        url: "https://www.youtube.com/@superesapodcast/videos"
+        max_latest: 6

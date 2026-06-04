@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -102,8 +103,9 @@ PAGE_CSS = """
   .jd-claim-text { font-size: 1rem; line-height: 1.65; color: #111827; }
   .jd-source { font-size: 0.78rem; color: #9ca3af; margin-top: 2px; }
   .jd-tech-row { font-size: 0.72rem; color: #9ca3af; font-family: monospace; }
-  .jd-meta { font-size: 0.75rem; color: #6b7280; }
-  .jd-video-title { font-size: 1rem; font-weight: 600; }
+      .jd-meta { font-size: 0.75rem; color: #6b7280; }
+      .jd-quote-text { font-size: 0.95rem; line-height: 1.7; color: #1f2937; }
+      .jd-video-title { font-size: 1rem; font-weight: 600; }
 </style>
 """
 
@@ -155,7 +157,7 @@ def fetch_claims(
             c.start_time, c.end_time, c.start_seconds, c.end_seconds,
             c.topic, c.claim, c.claim_type, c.quote, c.confidence,
             c.importance_score, c.action, c.tweet_draft, c.article_angle,
-            c.clip_command, c.status, c.created_at
+            c.clip_command, c.status, c.created_at, c.source_model
         FROM transcript_claims c
         LEFT JOIN videos v ON v.video_id = c.video_id
         WHERE COALESCE(c.importance_score, 0) >= ?
@@ -338,7 +340,7 @@ def yt_url(claim: dict[str, Any]) -> str:
 
 
 def has_content(value: Any) -> bool:
-    return bool(value and str(value).strip() not in ("", "-"))
+    return bool(value and str(value).strip() not in ("", "-", "—"))
 
 
 def _badge(text: str, css: str) -> str:
@@ -397,6 +399,8 @@ async def run_pipeline_script(
             ctx.command_spinner.set_visibility(False)
         if ctx.refresh_videos:
             ctx.refresh_videos()
+        if ctx.refresh_claims:
+            ctx.refresh_claims()
 
 
 def show_claims_for_video(ctx: AppContext, video_id: str) -> None:
@@ -475,9 +479,22 @@ def build_claims_tab(ctx: AppContext) -> None:
                     ui.link("▶ YouTube", youtube_link, new_tab=True).classes(
                         "text-blue-600 text-sm font-semibold whitespace-nowrap"
                     )
-            ui.label(f"Claim dodany: {format_created_at(claim.get('created_at'))}").classes("jd-meta mt-1")
+            meta_parts = [f"Claim dodany: {format_created_at(claim.get('created_at'))}"]
+            if has_content(claim.get("source_model")):
+                meta_parts.append(f"Model: {claim['source_model']}")
+            ui.label(" · ".join(meta_parts)).classes("jd-meta mt-1")
             ui.separator().classes("my-2")
             ui.label(claim.get("claim") or "").classes("jd-claim-text")
+
+            quote = claim.get("quote") or ""
+            if has_content(quote):
+                with ui.expansion(
+                    "Cytat / oczyszczona wypowiedź",
+                    icon="format_quote",
+                    value=True,
+                ).classes("w-full mt-2"):
+                    ui.label(quote).classes("jd-quote-text")
+
             parts = []
             if claim.get("channel_name"):
                 parts.append(claim["channel_name"])
@@ -489,18 +506,32 @@ def build_claims_tab(ctx: AppContext) -> None:
             if parts:
                 ui.label(" · ".join(parts)).classes("jd-source")
 
-            for title, key, icon in [
-                ("Cytat", "quote", "format_quote"),
-                ("Propozycja tweeta", "tweet_draft", "send"),
-                ("Pomysł na artykuł", "article_angle", "article"),
-            ]:
-                val = claim.get(key) or ""
-                if has_content(val):
-                    with ui.expansion(title, icon=icon).classes("w-full mt-1"):
-                        ui.label(val).classes("text-sm leading-relaxed")
+            tweet_draft = claim.get("tweet_draft") or ""
+            if has_content(tweet_draft):
+                with ui.expansion("Propozycja tweeta", icon="send", value=False).classes("w-full mt-1"):
+                    ui.label(tweet_draft).classes("text-sm leading-relaxed text-gray-600")
+
+            article_angle = claim.get("article_angle") or ""
+            if has_content(article_angle):
+                with ui.expansion("Pomysł na artykuł", icon="article", value=False).classes("w-full mt-1"):
+                    ui.label(article_angle).classes("text-sm leading-relaxed")
             clip = claim.get("clip_command") or ""
             if has_content(clip):
+
+                async def copy_clip_command(cmd: str = clip) -> None:
+                    await ui.run_javascript(
+                        f"navigator.clipboard.writeText({json.dumps(cmd)})",
+                        timeout=5.0,
+                    )
+                    ui.notify("Skopiowano komendę klipu", type="positive")
+
                 with ui.expansion("Klip", icon="movie").classes("w-full mt-1"):
+                    with ui.row().classes("w-full justify-end mb-1"):
+                        ui.button(
+                            "Kopiuj komendę",
+                            icon="content_copy",
+                            on_click=copy_clip_command,
+                        ).props("dense flat")
                     ui.code(clip, language="bash").classes("text-xs w-full")
             with ui.expansion("Szczegóły techniczne", icon="info_outline").classes("w-full mt-1"):
                 for k, v in [
@@ -582,10 +613,6 @@ def build_videos_tab(ctx: AppContext) -> None:
     with ui.expansion("Last command output", icon="terminal").classes("w-full mt-4"):
         ctx.command_output = ui.textarea(value="").props("readonly rows=12").classes("w-full font-mono text-xs")
 
-    def _disabled_btn(label: str, tooltip: str) -> None:
-        btn = ui.button(label).props("disable outline dense")
-        btn.tooltip(tooltip)
-
     def render_video_card(video: dict[str, Any]) -> None:
         vid = video["video_id"]
         with ui.card().classes("w-full p-4"):
@@ -600,32 +627,42 @@ def build_videos_tab(ctx: AppContext) -> None:
                     ui.link("YouTube", video["url"], new_tab=True).classes("text-sm")
 
             ui.label(
-                f"discovered: {format_created_at(video.get('discovered_at'))} · "
-                f"transcript: {video.get('transcript_status') or '—'} · "
-                f"status: {video.get('status') or '—'}"
+                f"Dodano film: {format_created_at(video.get('discovered_at'))} · "
+                f"Ostatni claim: {format_created_at(video.get('last_claim_at'))}"
             ).classes("jd-meta mt-1")
             ui.label(
-                f"Segmenty: {video.get('segment_count') or 0} "
-                f"(Jaga: {video.get('jaga_segment_count') or 0}) · "
-                f"Claims: {video.get('claim_count') or 0} · "
-                f"Ostatni claim: {format_created_at(video.get('last_claim_at'))}"
+                f"Status filmu: {video.get('status') or '—'} · "
+                f"Transkrypcja: {video.get('transcript_status') or '—'}"
+            ).classes("jd-meta")
+            ui.label(
+                f"Segmenty: {video.get('segment_count') or 0} · "
+                f"Jaga segmenty: {video.get('jaga_segment_count') or 0} · "
+                f"Claims: {video.get('claim_count') or 0}"
             ).classes("jd-meta")
 
             with ui.row().classes("gap-2 mt-2 flex-wrap"):
-                _disabled_btn(
+                ui.button(
                     "Download subtitles",
-                    "Not implemented: download_subtitles.py needs --video-id",
-                )
-                _disabled_btn(
+                    on_click=lambda v=vid: asyncio.create_task(run_pipeline_script(
+                        ctx,
+                        ["download_subtitles.py", "--video-id", v],
+                        "Download subtitles",
+                    )),
+                ).props("outline dense color=blue")
+                ui.button(
                     "Parse VTT",
-                    "Not implemented: parse_vtt.py needs --video-id",
-                )
+                    on_click=lambda v=vid: asyncio.create_task(run_pipeline_script(
+                        ctx,
+                        ["parse_vtt.py", "--video-id", v],
+                        "Parse VTT",
+                    )),
+                ).props("outline dense color=indigo")
                 ui.button(
                     "Fast segment",
                     on_click=lambda v=vid: asyncio.create_task(run_pipeline_script(
                         ctx,
                         ["segment_transcript.py", "--video-id", v,
-                         "--only-matching-cues", "--match-window-seconds", "120",
+                         "--only-matching-cues", "--match-window-seconds", "60",
                          "--fast-cleanup", "--preview", "5"],
                         "Fast segment",
                     )),
@@ -644,9 +681,9 @@ def build_videos_tab(ctx: AppContext) -> None:
                 ).props("outline dense color=primary")
 
             with ui.row().classes("gap-2 mt-2 flex-wrap"):
-                ui.button("Ignore video", on_click=lambda v=vid: set_video_status(v, "ignored")).props("flat dense")
-                ui.button("Archive video", on_click=lambda v=vid: set_video_status(v, "archived")).props("flat dense")
-                ui.button("Restore video", on_click=lambda v=vid: set_video_status(v, "discovered")).props("flat dense")
+                ui.button("Ignore", on_click=lambda v=vid: set_video_status(v, "ignored")).props("flat dense")
+                ui.button("Archive", on_click=lambda v=vid: set_video_status(v, "archived")).props("flat dense")
+                ui.button("Restore", on_click=lambda v=vid: set_video_status(v, "discovered")).props("flat dense")
 
     def set_video_status(video_id: str, status: str) -> None:
         try:

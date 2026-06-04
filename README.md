@@ -69,8 +69,11 @@ Skrypt tworzy `backups/jaga-YYYYMMDD-HHMMSS.sqlite` (folder `backups/` nie trafi
 do repozytorium). W panelie NiceGUI jest też przycisk **Backup database**.
 
 **Testy** (`scripts/test_extract_claims_safety.py` i przyszłe) używają wyłącznie
-tymczasowej bazy w katalogu systemowym (`tempfile`), nigdy `data/jaga.sqlite`.
-Subprocesy testowe dostają zmienną `JAGA_DB_PATH` wskazującą na tę bazę.
+tymczasowej bazy w katalogu systemowym (`tempfile`), nigdy `data/jaga.sqlite` — nie
+czyszczą produkcyjnej bazy. Subprocesy testowe dostają zmienną `JAGA_DB_PATH`.
+
+W `.gitignore` ignorowane są m.in.: `data/`, `logs/`, `transcripts/raw/`, `exports/`,
+`clips/`, `backups/`, `.env`, `.venv/`, `.DS_Store`.
 
 ## Wymagania
 
@@ -137,7 +140,8 @@ zawiera wyłącznie czysty JSON.
 
 ### 5. Pobierz napisy / transkrypcje (VTT)
 
-Drugi krok pipeline'u. Bierze z bazy filmy z `transcript_status = 'not_started'`,
+Drugi krok pipeline'u. Bierze z bazy filmy z `transcript_status` wśród:
+`not_started`, `error`, `download_error`, `no_transcript` (retry po błędzie),
 uruchamia `yt-dlp` w trybie pobierania **samych napisów** (bez wideo) i zapisuje
 pliki VTT do `transcripts/raw/`. Następnie aktualizuje bazę:
 
@@ -147,9 +151,13 @@ pliki VTT do `transcripts/raw/`. Następnie aktualizuje bazę:
 
 ```bash
 python scripts/download_subtitles.py --limit 3
+python scripts/download_subtitles.py --video-id VIDEO_ID
+python scripts/download_subtitles.py --video-id at8BbLJQ-PQ
 ```
 
 - `--limit N` — ile filmów przetworzyć w jednym uruchomieniu (domyślnie 5).
+- `--video-id ID` — tylko ten film (ignoruje `--limit`); przy statusie spoza listy
+  eligible zwraca JSON z `checked_videos_count: 0` i `skip_reason` (bez crasha).
 - Przy kilku plikach VTT dla jednego filmu priorytet językowy:
   polski `.pl.vtt` → inne warianty polskie → angielski `.en.vtt` → jakikolwiek `.vtt`.
 
@@ -185,8 +193,8 @@ sqlite3 data/jaga.sqlite "SELECT video_id, title, transcript_status, transcript_
 ### 6. Parsuj pliki VTT do cue
 
 Trzeci krok pipeline'u. Skrypt pobiera z bazy filmy z
-`transcript_status = 'downloaded'`, czyta plik z `transcript_path`, parsuje
-cue z timestampami i zapisuje je do tabeli `transcript_cues`.
+`transcript_status` wśród `downloaded`, `parse_error` (retry), czyta plik z
+`transcript_path`, parsuje cue z timestampami i zapisuje je do tabeli `transcript_cues`.
 
 Następnie:
 
@@ -196,9 +204,13 @@ Następnie:
 
 ```bash
 python scripts/parse_vtt.py --limit 3
+python scripts/parse_vtt.py --video-id VIDEO_ID
+python scripts/parse_vtt.py --video-id at8BbLJQ-PQ
 ```
 
 - `--limit N` — ile filmów sparsować w jednym uruchomieniu (domyślnie 5).
+- `--video-id ID` — tylko ten film (ignoruje `--limit`); przy statusie spoza listy
+  eligible zwraca JSON z `checked_videos_count: 0` i `skip_reason`.
 - stdout zawiera tylko JSON; logi idą na stderr i do `logs/parse_vtt.log`.
 
 Przykładowy output (stdout):
@@ -319,6 +331,10 @@ Piąty krok pipeline'u. Skrypt wybiera segmenty `is_jaga_related = 1` oraz
 `relevance_score >= min-score` (domyślnie 5), buduje prompt z `relevant_excerpt`,
 parsuje odpowiedź JSON modelu i zapisuje claims do `transcript_claims`.
 
+Pole **`quote`** w claimie to oczyszczony fragment wypowiedzi z transkrypcji (nie krótki
+cytat tweetowy) — szablon promptu w `config/prompts/extract_claims.md`; w bazie obcinany
+do 1200 znaków jako limit bezpieczeństwa.
+
 **Zalecana kolejność testów:**
 
 ```bash
@@ -366,7 +382,9 @@ Ostrzeżenia:
 
 Statusy segmentu (`transcript_segments.claims_status`): `pending`, `processed`,
 `no_claims`, `claim_error`. Komenda `yt-dlp` do klipu (`clip_command`) jest
-generowana tylko dla claimów z `importance_score >= 7`.
+generowana dla **każdego** zapisanego claimu (niezależnie od `importance_score`
+i `action`), o ile segment ma `video_url`, `start_seconds` i `end_seconds`; przy
+braku danych pole pozostaje puste.
 
 Przykładowy output Gemini (stdout):
 
@@ -447,14 +465,23 @@ dla wybranego `video_id`. Przycisk **Backup database** w nagłówku uruchamia
 
 ### Zakładka Claims
 
-- Karty claims z badgami, rozwijanymi sekcjami (cytat, tweet, artykuł, klip).
-- Pole **Claim dodany:** (`created_at`).
+- Karty claims z badgami; **topic** i **claim** są główną treścią.
+- **Cytat / oczyszczona wypowiedź** (`quote`) — ważniejsze niż `tweet_draft`: oczyszczony
+  fragment wypowiedzi z transkrypcji (docelowo 400–900 znaków), domyślnie rozwinięty.
+- **Propozycja tweeta** domyślnie zwinięta.
+- **Claim dodany** (`created_at`), **Model** (`source_model`) gdy dostępny.
+- Sekcja **Klip** z komendą `yt-dlp` i przyciskiem kopiowania (ukryta, gdy brak komendy).
 - Filtry: akcja, status, score, video ID, wyszukiwarka.
 - Zmiana statusu claimu w bazie, link YouTube z timestampem.
 
 ### Zakładka Videos
 
-Lista filmów/streamów z agregatami (segmenty, Jaga-related, claims, ostatni claim).
+Centrum operacyjne do pracy **po konkretnym filmie**: pełny łańcuch
+
+**Download subtitles → Parse VTT → Fast segment → Extract Gemini → Show claims**
+
+oraz daty (Dodano film, Ostatni claim), liczniki segmentów / Jaga segmentów / claims,
+statusy `videos.status` i `transcript_status`.
 
 Filtry: kanał, `source_kind`, `transcript_status`, status video, tytuł,
 „tylko z segmentami Jagi”, „tylko z claims”.
@@ -470,13 +497,17 @@ w GUI to osobna warstwa redakcyjna.
 
 Przyciski workflow (subprocess lokalny, spinner + **Last command output**):
 
-| Przycisk | Stan MVP |
-|----------|----------|
-| Download subtitles | wyłączony — brak `--video-id` w `download_subtitles.py` |
-| Parse VTT | wyłączony — brak `--video-id` w `parse_vtt.py` |
-| Fast segment | działa: `segment_transcript.py --video-id … --only-matching-cues` |
-| Extract Gemini | działa: `extract_claims.py --video-id … --provider gemini` |
+| Przycisk | Komenda |
+|----------|---------|
+| Download subtitles | `download_subtitles.py --video-id …` |
+| Parse VTT | `parse_vtt.py --video-id …` |
+| Fast segment | `segment_transcript.py --video-id … --only-matching-cues --match-window-seconds 60 --fast-cleanup --preview 5` |
+| Extract Gemini | `extract_claims.py --video-id … --limit 10 --provider gemini` |
+| Ignore / Archive / Restore | status redakcyjny `videos.status` |
 | Show claims | przełącza na Claims z filtrem `video_id` |
+
+Po zakończeniu subprocess: powiadomienie, **Last command output**, odświeżenie listy filmów
+(i claims, jeśli były zmiany).
 
 ### Zakładka Prompts
 
@@ -558,11 +589,28 @@ Najważniejsze pola:
 - `sources[].url` — konkretny URL feedu YouTube.
 - `sources[].max_latest` — ile najnowszych pozycji pobrać z danego źródła.
 
-Dla kanałów podcastowych/live warto monitorować zarówno `/videos`, jak i
-`/streams`, bo część ważnych materiałów trafia tylko do sekcji live.
+### Strategia sources (general)
 
-Po zmianie kanałów uruchom ponownie `python scripts/init_db.py`, aby
-zsynchronizować je z bazą.
+Rozszerzona lista kanałów w `config/channels.yaml` — bez zalewania bazy krótkimi
+materiałami:
+
+| Kanał | Źródła | Uwagi |
+|-------|--------|--------|
+| Meczyki, Kanał Sportowy, Prawda Futbolu | `streams` | live/podcasty, wyższy `max_latest` |
+| Weszło TV, Tetrycy | `streams` + `videos` | obie sekcje, umiarkowane limity |
+| TVP Sport, Ćwiąkała, Przegląd, Polsat, PLangier, 365 dni, Superesa | `videos` | redakcja / uploady, niższy `max_latest` |
+| Sport.pl | `videos`, `active: false` | wyłączony na start |
+
+Pole `priority` w YAML służy do dokumentacji redakcyjnej (skrypty discovery
+używają `active` i `sources[].max_latest`).
+
+Po zmianie kanałów:
+
+```bash
+python scripts/backup_db.py
+python scripts/init_db.py
+python scripts/discover_youtube.py
+```
 
 ## Kryteria sukcesu etapu 1
 
