@@ -15,7 +15,9 @@ import sys
 from datetime import datetime, timezone
 from typing import Any
 
-from common import DB_PATH, connect_db, setup_logging
+from common import CONFIG_DIR, DB_PATH, connect_db, setup_logging
+
+PROMPT_TEMPLATE_PATH = CONFIG_DIR / "prompts" / "extract_claims.md"
 
 logger = setup_logging("extract_claims")
 
@@ -44,7 +46,7 @@ JAGA_MARKERS = ("jagiellonia", "jagiellonii", "jagiellonią", "jaga", "białysto
 STRONG_JAGA_TERMS = set(JAGA_MARKERS)
 DEFAULT_EXCERPT_WINDOW = 500
 
-PROMPT_TEMPLATE = """Jesteś asystentem redakcyjnym serwisu JagaUpdates.
+DEFAULT_PROMPT_TEMPLATE = """Jesteś asystentem redakcyjnym serwisu JagaUpdates.
 
 Analizujesz fragment automatycznej transkrypcji programu piłkarskiego.
 
@@ -127,6 +129,13 @@ Zwróć wyłącznie czysty JSON, bez markdown:
 """
 
 
+def load_prompt_template() -> str:
+    """Load prompt from config/prompts/extract_claims.md, else embedded default."""
+    if PROMPT_TEMPLATE_PATH.exists():
+        return PROMPT_TEMPLATE_PATH.read_text(encoding="utf-8")
+    return DEFAULT_PROMPT_TEMPLATE
+
+
 def connect_readonly():
     """Open a read-only SQLite connection (dry-run must not write)."""
     conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
@@ -196,14 +205,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0,
         help="Print N built prompts to stderr (stdout stays clean JSON).",
     )
+    parser.add_argument(
+        "--video-id",
+        type=str,
+        default=None,
+        help="Process segments only for this video_id (optional).",
+    )
     args = parser.parse_args(argv)
     resolve_provider(args)
     return args
 
 
-def get_candidate_segments(conn, min_score: int, limit: int) -> list[dict[str, Any]]:
-    cur = conn.execute(
-        """
+def get_candidate_segments(
+    conn,
+    min_score: int,
+    limit: int,
+    video_id: str | None = None,
+) -> list[dict[str, Any]]:
+    sql = """
         SELECT
           s.segment_id,
           s.video_id,
@@ -222,12 +241,26 @@ def get_candidate_segments(conn, min_score: int, limit: int) -> list[dict[str, A
         WHERE s.is_jaga_related = 1
           AND s.relevance_score >= ?
           AND COALESCE(s.claims_status, 'pending') IN ('pending', 'claim_error')
+    """
+    params: list[Any] = [min_score]
+    if video_id:
+        sql += " AND s.video_id = ?"
+        params.append(video_id)
+    sql += """
         ORDER BY s.relevance_score DESC, s.start_seconds ASC
         LIMIT ?
-        """,
-        (min_score, limit),
-    )
+    """
+    params.append(limit)
+    cur = conn.execute(sql, params)
     return [dict(row) for row in cur.fetchall()]
+
+
+def video_id_filter_value(args: argparse.Namespace) -> str | None:
+    raw = getattr(args, "video_id", None)
+    if not raw:
+        return None
+    stripped = str(raw).strip()
+    return stripped or None
 
 
 def parse_matched_terms(raw: Any) -> list[str]:
@@ -325,7 +358,7 @@ def build_claims_prompt(segment: dict[str, Any]) -> str:
     matched_terms = parse_matched_terms(segment.get("matched_terms"))
     text = segment.get("text") or ""
     relevant_excerpt = extract_relevant_excerpt(text, matched_terms)
-    return PROMPT_TEMPLATE.format(
+    return load_prompt_template().format(
         channel_name=segment.get("channel_name") or "",
         video_title=segment.get("video_title") or "",
         video_url=segment.get("video_url") or "",
@@ -687,6 +720,7 @@ def build_summary(results: list[dict[str, Any]], args: argparse.Namespace) -> di
         "no_claims_segments_count": sum(r["claims_status"] == "no_claims" for r in results),
         "claim_error_count": sum(r["claims_status"] == "claim_error" for r in results),
         "claims_created_count": sum(r["claims_created"] for r in results),
+        "video_id_filter": video_id_filter_value(args),
         "results": results,
     }
     if args.dry_run:
@@ -705,6 +739,7 @@ def error_payload(args: argparse.Namespace, message: str) -> dict[str, Any]:
         "no_claims_segments_count": 0,
         "claim_error_count": 0,
         "claims_created_count": 0,
+        "video_id_filter": video_id_filter_value(args),
         "results": [],
         "error": message,
     }
@@ -725,13 +760,26 @@ def main(argv: list[str] | None = None) -> int:
             conn = connect_db()
 
         try:
-            segments = get_candidate_segments(conn, args.min_score, args.limit)
-            logger.info(
-                "Selected %d candidate segment(s) (min_score=%d, limit=%d)",
-                len(segments),
-                args.min_score,
-                args.limit,
+            video_filter = video_id_filter_value(args)
+            segments = get_candidate_segments(
+                conn, args.min_score, args.limit, video_id=video_filter
             )
+            if video_filter:
+                logger.info(
+                    "Selected %d candidate segment(s) for video_id=%s "
+                    "(min_score=%d, limit=%d)",
+                    len(segments),
+                    video_filter,
+                    args.min_score,
+                    args.limit,
+                )
+            else:
+                logger.info(
+                    "Selected %d candidate segment(s) (min_score=%d, limit=%d)",
+                    len(segments),
+                    args.min_score,
+                    args.limit,
+                )
             print_prompt_previews(segments, int(args.preview_prompts))
 
             if args.dry_run:

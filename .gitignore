@@ -19,3 +19,9 @@ transcripts/raw/*.vtt
 exports/
 exports/*.csv
 exports/*.md
+
+# macOS
+.DS_Store
+
+# Local generated clips
+clips/

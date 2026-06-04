@@ -311,11 +311,13 @@ python scripts/extract_claims.py --limit 5 --dry-run
 python scripts/extract_claims.py --limit 5 --mock
 python scripts/extract_claims.py --limit 3 --provider gemini
 python scripts/extract_claims.py --limit 3 --provider gemini --model gemini-2.5-flash
+python scripts/extract_claims.py --video-id at8BbLJQ-PQ --limit 10 --provider gemini
 ```
 
 Parametry:
 
 - `--limit N` — ile segmentów przetworzyć (domyślnie 5; dla Gemini zalecane `--limit 3` lub `--limit 1` na start).
+- `--video-id ID` — wybieraj segmenty tylko z tego filmu (działa z `--dry-run`, `--mock` i `--provider gemini`; bez flagi — globalny wybór z całej bazy).
 - `--min-score N` — minimalny `relevance_score` segmentu (domyślnie 5).
 - `--dry-run` — wybiera segmenty i buduje prompty, **nic nie zapisuje** do bazy.
 - `--mock` — alias `--provider mock`; testowy zapis claims bez API.
@@ -347,6 +349,7 @@ Przykładowy output Gemini (stdout):
 
 ```json
 {
+  "video_id_filter": "at8BbLJQ-PQ",
   "checked_segments_count": 3,
   "processed_segments_count": 2,
   "no_claims_segments_count": 1,
@@ -406,7 +409,7 @@ Te same filtry co w `show_claims.py` plus `--format csv|markdown` i `--output`.
 
 ## NiceGUI local review panel
 
-Lokalny panel redakcyjny uruchamiany jedną komendą:
+Lokalny panel redakcyjny (Video Workflow View) uruchamiany jedną komendą:
 
 ```bash
 pip install -r requirements.txt
@@ -414,23 +417,47 @@ python apps/jaga_desk.py
 # → http://localhost:8080
 ```
 
-Panel **nie uruchamia pipeline'u**, nie pobiera klipów, nie publikuje na X
-i nie obsługuje logowania ani hostingu — jest narzędziem do pracy redakcyjnej
-lokalnie.
+Panel **nie** obsługuje publikacji na X, pobierania klipów, logowania ani hostingu.
+To warstwa redakcyjna nad SQLite — część kroków pipeline można odpalać lokalnie
+dla wybranego `video_id`.
 
-Co daje panel:
+### Zakładka Claims
 
-- **Przeglądanie claims** jako karty z badgami (akcja, score, typ, confidence,
-  status); każda karta skondensowana — szczegóły w rozwijanch sekcjach.
-- **Filtrowanie** po akcji, statusie, minimalnym score, video ID oraz
-  wyszukiwanie pełnotekstowe po temacie/claimie/cytacie.
-- **Otwarcie YouTube od timestampu** — link `▶ YouTube` na każdej karcie
-  prowadzi bezpośrednio do fragmentu wideo.
-- **Zmiana statusu claimu** — przyciski Przejrzane / Do weryfikacji /
-  Zignorowane / Użyto (tweet) / Użyto (artykuł) zapisują status w SQLite
-  natychmiast.
-- **Kopiowanie draftów i komend** — przycisk kopiowania przy propozycji
-  tweeta, pomyśle na artykuł i komendzie `yt-dlp` (jeśli dostępna).
+- Karty claims z badgami, rozwijanymi sekcjami (cytat, tweet, artykuł, klip).
+- Pole **Claim dodany:** (`created_at`).
+- Filtry: akcja, status, score, video ID, wyszukiwarka.
+- Zmiana statusu claimu w bazie, link YouTube z timestampem.
+
+### Zakładka Videos
+
+Lista filmów/streamów z agregatami (segmenty, Jaga-related, claims, ostatni claim).
+
+Filtry: kanał, `source_kind`, `transcript_status`, status video, tytuł,
+„tylko z segmentami Jagi”, „tylko z claims”.
+
+Statusy redakcyjne filmu (`videos.status`):
+
+- `discovered` — domyślny / przywrócenie (**Restore video**),
+- `ignored` — **Ignore video**,
+- `archived` — **Archive video**.
+
+Skrypty discovery/download nadal wybierają filmy po `transcript_status`; ignorowanie
+w GUI to osobna warstwa redakcyjna.
+
+Przyciski workflow (subprocess lokalny, spinner + **Last command output**):
+
+| Przycisk | Stan MVP |
+|----------|----------|
+| Download subtitles | wyłączony — brak `--video-id` w `download_subtitles.py` |
+| Parse VTT | wyłączony — brak `--video-id` w `parse_vtt.py` |
+| Fast segment | działa: `segment_transcript.py --video-id … --only-matching-cues` |
+| Extract Gemini | działa: `extract_claims.py --video-id … --provider gemini` |
+| Show claims | przełącza na Claims z filtrem `video_id` |
+
+### Zakładka Prompts
+
+Edycja szablonu w `config/prompts/extract_claims.md` (używany przez `extract_claims.py`).
+Zmiany zapisują się do pliku; skrypt ładuje prompt z tego pliku przy każdym wywołaniu.
 
 ## Uruchomienie z n8n (Execute Command)
 
