@@ -86,6 +86,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Segment only this video_id (ignores --limit).",
     )
+    parser.add_argument(
+        "--only-matching-cues",
+        action="store_true",
+        default=False,
+        help=(
+            "Fast mode: segment only cues within --match-window-seconds of "
+            "a watch-term match instead of the whole video."
+        ),
+    )
+    parser.add_argument(
+        "--match-window-seconds",
+        type=int,
+        default=120,
+        help="Seconds to extend each side of a matching cue window (default: 120).",
+    )
     return parser.parse_args(argv)
 
 
@@ -497,6 +512,55 @@ def has_watch_terms(text: str, watch_terms: list[str]) -> bool:
     return any(term_in_text(term, text) for term in watch_terms)
 
 
+def filter_cues_by_matching_windows(
+    cues: list[dict[str, Any]],
+    watch_terms: list[str],
+    window_seconds: float,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Return cues within *window_seconds* of any watch-term hit.
+
+    Returns (filtered_cues, hit_count, window_count).
+    If no cues match, returns an empty list so the caller can decide what to do.
+    """
+    if not cues or not watch_terms:
+        return cues, 0, 0
+
+    hit_cues = [c for c in cues if has_watch_terms(c.get("text") or "", watch_terms)]
+    if not hit_cues:
+        return [], 0, 0
+
+    # Build raw per-hit windows (clipped to 0 on the left)
+    raw: list[tuple[float, float]] = [
+        (
+            max(0.0, float(c["start_seconds"]) - window_seconds),
+            float(c["end_seconds"]) + window_seconds,
+        )
+        for c in hit_cues
+    ]
+
+    # Merge overlapping / adjacent windows
+    raw.sort()
+    merged: list[tuple[float, float]] = [raw[0]]
+    for ws, we in raw[1:]:
+        prev_ws, prev_we = merged[-1]
+        if ws <= prev_we:
+            merged[-1] = (prev_ws, max(prev_we, we))
+        else:
+            merged.append((ws, we))
+
+    # Keep cues that overlap with any merged window
+    filtered: list[dict[str, Any]] = []
+    for cue in cues:
+        cs = float(cue["start_seconds"])
+        ce = float(cue["end_seconds"])
+        for ws, we in merged:
+            if cs < we and ce > ws:
+                filtered.append(cue)
+                break
+
+    return filtered, len(hit_cues), len(merged)
+
+
 def delete_existing_segments(conn, video_id: str) -> None:
     conn.execute("DELETE FROM transcript_segments WHERE video_id = ?", (video_id,))
 
@@ -619,6 +683,9 @@ def process_video(
     jaga_related = 0
     saved_segments: list[dict[str, Any]] = []
 
+    only_matching = getattr(opts, "only_matching_cues", False)
+    window_secs = float(getattr(opts, "match_window_seconds", 120))
+
     try:
         cues = get_cues_for_video(conn, video_id)
         if not cues:
@@ -632,9 +699,43 @@ def process_video(
                     "transcript_status": status,
                     "segments_created": 0,
                     "jaga_related_segments": 0,
+                    "matching_mode": only_matching,
                 },
                 [],
             )
+
+        if only_matching:
+            cues, hit_count, win_count = filter_cues_by_matching_windows(
+                cues, watch_terms, window_secs
+            )
+            logger.info(
+                "%s: --only-matching-cues: %d hit cue(s), %d merged window(s), "
+                "%d cue(s) selected (window ±%gs)",
+                video_id,
+                hit_count,
+                win_count,
+                len(cues),
+                window_secs,
+            )
+            if not cues:
+                logger.warning(
+                    "%s: no cues matched watch terms — no segments produced", video_id
+                )
+                update_video_status(conn, video_id, "segmented")
+                conn.commit()
+                return (
+                    {
+                        "video_id": video_id,
+                        "title": video.get("title"),
+                        "transcript_status": "segmented",
+                        "segments_created": 0,
+                        "jaga_related_segments": 0,
+                        "matching_mode": True,
+                        "match_hits": 0,
+                        "match_windows": 0,
+                    },
+                    [],
+                )
 
         groups = build_raw_segments(
             cues,
@@ -673,21 +774,21 @@ def process_video(
             logger.exception("DB update failed for %s: %s", video_id, db_exc)
             conn.rollback()
 
-    return (
-        {
-            "video_id": video_id,
-            "title": video.get("title"),
-            "transcript_status": status,
-            "segments_created": segments_created,
-            "jaga_related_segments": jaga_related,
-        },
-        saved_segments,
-    )
+    result: dict[str, Any] = {
+        "video_id": video_id,
+        "title": video.get("title"),
+        "transcript_status": status,
+        "segments_created": segments_created,
+        "jaga_related_segments": jaga_related,
+        "matching_mode": only_matching,
+    }
+    return result, saved_segments
 
 
 def build_summary(
     results: list[dict[str, Any]],
     all_segments: list[dict[str, Any]],
+    only_matching: bool = False,
 ) -> dict[str, Any]:
     total_chars = sum(s["char_count"] for s in all_segments)
     total_words = sum(s["word_count"] for s in all_segments)
@@ -702,6 +803,7 @@ def build_summary(
         ),
         "average_segment_chars": round(total_chars / count, 1) if count else 0,
         "average_segment_words": round(total_words / count, 1) if count else 0,
+        "matching_mode": only_matching,
         "results": results,
     }
 
@@ -724,6 +826,11 @@ def main(argv: list[str] | None = None) -> int:
                 logger.info(
                     "Found %d video(s) with transcript_status in (parsed, segmented)",
                     len(videos),
+                )
+            if args.only_matching_cues:
+                logger.info(
+                    "Mode: --only-matching-cues (window ±%ds)",
+                    args.match_window_seconds,
                 )
             results = []
             for video in videos:
@@ -754,7 +861,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print_previews(all_segments, int(args.preview))
-    summary = build_summary(results, all_segments)
+    summary = build_summary(results, all_segments, only_matching=args.only_matching_cues)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     logger.info(
         "Done: %d checked, %d segmented, %d errors, %d segments, %d jaga-related",

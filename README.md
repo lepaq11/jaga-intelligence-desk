@@ -233,6 +233,33 @@ python scripts/segment_transcript.py --limit 3 --target-seconds 90 --min-seconds
 - `--preview N` — wypisuje N przykładowych oczyszczonych segmentów na stderr (stdout pozostaje czystym JSON-em).
 - stdout zawiera tylko JSON; logi idą na stderr i do `logs/segment_transcript.log`.
 
+#### Tryb szybki: `--only-matching-cues`
+
+Pełna segmentacja przetwarza wszystkie cue w filmie, co na długich streamach
+(kilkanaście tysięcy cue) może trwać kilka minut. Tryb szybki ogranicza
+przetwarzanie do fragmentów wokół dopasowań watch terms:
+
+```bash
+python scripts/segment_transcript.py --video-id ID --only-matching-cues
+python scripts/segment_transcript.py --video-id ID --only-matching-cues --match-window-seconds 120 --preview 5
+```
+
+Działanie:
+
+1. Znajduje cue zawierające któryś term z `config/watch_terms.yaml`.
+2. Dla każdego trafienia buduje okno: `start − window_seconds … end + window_seconds`.
+3. Scala nachodzące okna.
+4. Segmentuje wyłącznie cue wewnątrz tych okien.
+5. Zapisuje do `transcript_segments` tak jak tryb normalny (scoring, `is_jaga_related`).
+
+| Tryb | Kiedy używać |
+|------|-------------|
+| normalny (bez flagi) | dokładna segmentacja całego wideo, pipeline produkcyjny |
+| `--only-matching-cues` | szybkie lokalne sprawdzenie na starym MacBooku, duże streamy |
+
+`--match-window-seconds` — ile sekund po obu stronach trafienia dodać do okna
+(domyślnie 120).
+
 Przykładowy output (stdout):
 
 ```json
@@ -379,19 +406,31 @@ Te same filtry co w `show_claims.py` plus `--format csv|markdown` i `--output`.
 
 ## NiceGUI local review panel
 
-Lokalny panel redakcyjny do przeglądania claims z `transcript_claims` oraz
-zmiany samego statusu claimu. MVP nie uruchamia pipeline'u, nie pobiera klipów,
-nie publikuje na X i nie obsługuje logowania ani hostingu.
+Lokalny panel redakcyjny uruchamiany jedną komendą:
 
 ```bash
 pip install -r requirements.txt
 python apps/jaga_desk.py
+# → http://localhost:8080
 ```
 
-Panel działa lokalnie pod adresem `http://localhost:8080`. Pokazuje statystyki,
-filtry po `action`, `status`, `min_score`, `video_id` i wyszukiwarkę po
-`topic`/`claim`/`quote`. Na kartach claims można oznaczać statusy:
-`reviewed`, `ignored`, `needs_verification`, `used_tweet`, `used_article`.
+Panel **nie uruchamia pipeline'u**, nie pobiera klipów, nie publikuje na X
+i nie obsługuje logowania ani hostingu — jest narzędziem do pracy redakcyjnej
+lokalnie.
+
+Co daje panel:
+
+- **Przeglądanie claims** jako karty z badgami (akcja, score, typ, confidence,
+  status); każda karta skondensowana — szczegóły w rozwijanch sekcjach.
+- **Filtrowanie** po akcji, statusie, minimalnym score, video ID oraz
+  wyszukiwanie pełnotekstowe po temacie/claimie/cytacie.
+- **Otwarcie YouTube od timestampu** — link `▶ YouTube` na każdej karcie
+  prowadzi bezpośrednio do fragmentu wideo.
+- **Zmiana statusu claimu** — przyciski Przejrzane / Do weryfikacji /
+  Zignorowane / Użyto (tweet) / Użyto (artykuł) zapisują status w SQLite
+  natychmiast.
+- **Kopiowanie draftów i komend** — przycisk kopiowania przy propozycji
+  tweeta, pomyśle na artykuł i komendzie `yt-dlp` (jeśli dostępna).
 
 ## Uruchomienie z n8n (Execute Command)
 
