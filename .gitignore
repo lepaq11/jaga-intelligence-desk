@@ -25,3 +25,6 @@ exports/*.md
 
 # Local generated clips
 clips/
+
+# Local DB backups
+backups/

@@ -625,7 +625,8 @@ def build_videos_tab(ctx: AppContext) -> None:
                     on_click=lambda v=vid: asyncio.create_task(run_pipeline_script(
                         ctx,
                         ["segment_transcript.py", "--video-id", v,
-                         "--only-matching-cues", "--match-window-seconds", "120", "--preview", "5"],
+                         "--only-matching-cues", "--match-window-seconds", "120",
+                         "--fast-cleanup", "--preview", "5"],
                         "Fast segment",
                     )),
                 ).props("outline dense color=teal")
@@ -717,9 +718,32 @@ def main_page() -> None:
     ui.add_head_html(PAGE_CSS)
     ctx = AppContext()
 
-    with ui.row().classes("items-baseline gap-3 mb-4"):
+    with ui.row().classes("items-baseline gap-3 mb-4 w-full flex-wrap"):
         ui.label("Jaga Intelligence Desk").classes("text-3xl font-bold")
         ui.label("panel redakcyjny").classes("text-sm text-gray-400")
+
+        def backup_database_ui() -> None:
+            try:
+                result = subprocess.run(
+                    [PYTHON, str(SCRIPTS_DIR / "backup_db.py")],
+                    cwd=str(PROJECT_ROOT),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=120,
+                )
+                if result.returncode != 0:
+                    err = (result.stderr or result.stdout or "backup failed").strip()
+                    ui.notify(err, type="negative")
+                    return
+                dest = (result.stdout or "").strip()
+                ui.notify(f"Backup: {dest}", type="positive", multi_line=True)
+            except Exception as exc:  # noqa: BLE001
+                ui.notify(str(exc), type="negative")
+
+        ui.button("Backup database", icon="backup", on_click=backup_database_ui).props(
+            "outline dense"
+        ).classes("ml-auto")
 
     with ui.tabs().classes("w-full") as tabs:
         claims_tab = ui.tab("Claims", icon="article")

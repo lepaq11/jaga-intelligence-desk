@@ -52,7 +52,25 @@ jaga-intelligence-desk/
     extract_claims.py     # ekstrakcja claims (mock + Gemini provider)
     show_claims.py        # podgląd claims w terminalu
     export_claims.py      # eksport claims do CSV / Markdown
+    backup_db.py          # kopia zapasowa data/jaga.sqlite → backups/
+  backups/                # kopie bazy (ignorowane w git)
 ```
+
+## Bezpieczeństwo bazy SQLite
+
+Produkcyjna baza to `data/jaga.sqlite`. **Przed większymi operacjami** (masowa
+segmentacja, ekstrakcja Gemini, re-segmentacja wielu filmów) zrób kopię:
+
+```bash
+python scripts/backup_db.py
+```
+
+Skrypt tworzy `backups/jaga-YYYYMMDD-HHMMSS.sqlite` (folder `backups/` nie trafia
+do repozytorium). W panelie NiceGUI jest też przycisk **Backup database**.
+
+**Testy** (`scripts/test_extract_claims_safety.py` i przyszłe) używają wyłącznie
+tymczasowej bazy w katalogu systemowym (`tempfile`), nigdy `data/jaga.sqlite`.
+Subprocesy testowe dostają zmienną `JAGA_DB_PATH` wskazującą na tę bazę.
 
 ## Wymagania
 
@@ -242,7 +260,12 @@ przetwarzanie do fragmentów wokół dopasowań watch terms:
 ```bash
 python scripts/segment_transcript.py --video-id ID --only-matching-cues
 python scripts/segment_transcript.py --video-id ID --only-matching-cues --match-window-seconds 120 --preview 5
+python scripts/segment_transcript.py --video-id at8BbLJQ-PQ --only-matching-cues --match-window-seconds 60 --fast-cleanup --preview 5
 ```
+
+`--fast-cleanup` pomija wolne `remove_scattered_short_repeats()` i n-gramy; zostaje
+podstawowe czyszczenie i prosta deduplikacja słów. Dodatkowo segmenty dłuższe niż
+2500 znaków i tak nie przechodzą ciężkiego cleanupu (bez `--fast-cleanup`).
 
 Działanie:
 
@@ -419,7 +442,8 @@ python apps/jaga_desk.py
 
 Panel **nie** obsługuje publikacji na X, pobierania klipów, logowania ani hostingu.
 To warstwa redakcyjna nad SQLite — część kroków pipeline można odpalać lokalnie
-dla wybranego `video_id`.
+dla wybranego `video_id`. Przycisk **Backup database** w nagłówku uruchamia
+`scripts/backup_db.py`.
 
 ### Zakładka Claims
 

@@ -15,6 +15,7 @@ import html
 import json
 import re
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from typing import Any
@@ -31,6 +32,19 @@ DEFAULT_MAX_CHARS = 1800
 DEFAULT_MIN_CHARS = 250
 DEFAULT_PREVIEW = 0
 POST_SPONSOR_MIN_CHARS = 120
+DEFAULT_HEAVY_CLEANUP_MAX_CHARS = 2500
+
+
+@dataclass(frozen=True)
+class CleanupOptions:
+    fast_cleanup: bool = False
+    heavy_cleanup_max_chars: int = DEFAULT_HEAVY_CLEANUP_MAX_CHARS
+
+    def use_heavy_cleanup(self, text: str) -> bool:
+        """Heavy = n-gram + scattered repeat passes (slow on long text)."""
+        if self.fast_cleanup:
+            return False
+        return len(text) <= self.heavy_cleanup_max_chars
 
 HIGH_RELEVANCE_TERMS = {
     "jagiellonia",
@@ -101,7 +115,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=120,
         help="Seconds to extend each side of a matching cue window (default: 120).",
     )
+    parser.add_argument(
+        "--fast-cleanup",
+        action="store_true",
+        default=False,
+        help=(
+            "Skip slow scattered-repeat and n-gram cleanup; keep basic deduplication. "
+            "Recommended with --only-matching-cues on long streams."
+        ),
+    )
     return parser.parse_args(argv)
+
+
+def cleanup_options_from_args(args: argparse.Namespace) -> CleanupOptions:
+    return CleanupOptions(fast_cleanup=bool(args.fast_cleanup))
 
 
 def load_watch_terms() -> list[str]:
@@ -254,7 +281,10 @@ def extract_incremental_cue_text(previous: str, current: str) -> str:
     return cur_clean
 
 
-def merge_cue_texts(cues: list[dict[str, Any]]) -> str:
+def merge_cue_texts(
+    cues: list[dict[str, Any]],
+    cleanup: CleanupOptions | None = None,
+) -> str:
     """Combine cue texts with rolling-caption overlap removal."""
     parts: list[str] = []
     previous_cue_text = ""
@@ -271,7 +301,7 @@ def merge_cue_texts(cues: list[dict[str, Any]]) -> str:
         previous_cue_text = raw
 
     merged = clean_segment_text(" ".join(parts))
-    return post_cleanup_segment_text(merged)
+    return post_cleanup_segment_text(merged, cleanup)
 
 
 def remove_adjacent_duplicate_words(text: str) -> str:
@@ -348,16 +378,21 @@ def remove_near_duplicate_words(text: str, window: int = 4) -> str:
     return " ".join(result)
 
 
-def post_cleanup_segment_text(text: str) -> str:
+def post_cleanup_segment_text(
+    text: str,
+    cleanup: CleanupOptions | None = None,
+) -> str:
+    opts = cleanup or CleanupOptions()
     text = clean_segment_text(text)
     if not text:
         return ""
     text = remove_adjacent_duplicate_words(text)
     text = remove_near_duplicate_words(text)
-    text = remove_adjacent_duplicate_ngrams(text)
-    text = remove_scattered_short_repeats(text)
-    text = remove_adjacent_duplicate_words(text)
-    text = remove_near_duplicate_words(text)
+    if opts.use_heavy_cleanup(text):
+        text = remove_adjacent_duplicate_ngrams(text)
+        text = remove_scattered_short_repeats(text)
+        text = remove_adjacent_duplicate_words(text)
+        text = remove_near_duplicate_words(text)
     text = DANGLING_CONJUNCTION.sub("", text)
     return clean_segment_text(text)
 
@@ -444,6 +479,7 @@ def build_raw_segments(
     target_seconds: float,
     max_seconds: float,
     max_chars: int,
+    cleanup: CleanupOptions | None = None,
 ) -> list[list[dict[str, Any]]]:
     if not cues:
         return []
@@ -458,7 +494,7 @@ def build_raw_segments(
 
         trial = current + [cue]
         dur = segment_duration(trial)
-        trial_text = merge_cue_texts(trial)
+        trial_text = merge_cue_texts(trial, cleanup)
         cur_dur = segment_duration(current)
 
         would_exceed_time = dur > max_seconds and cur_dur >= min_seconds
@@ -477,7 +513,7 @@ def build_raw_segments(
     if len(groups) > 1 and segment_duration(groups[-1]) < min_seconds:
         last = groups.pop()
         merged = groups[-1] + last
-        if segment_duration(merged) <= max_seconds and len(merge_cue_texts(merged)) <= max_chars:
+        if segment_duration(merged) <= max_seconds and len(merge_cue_texts(merged, cleanup)) <= max_chars:
             groups[-1] = merged
         else:
             groups.append(last)
@@ -626,12 +662,13 @@ def build_segment_records(
     cue_groups: list[list[dict[str, Any]]],
     watch_terms: list[str],
     min_chars: int,
+    cleanup: CleanupOptions | None = None,
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for group in cue_groups:
-        text = merge_cue_texts(group)
+        text = merge_cue_texts(group, cleanup)
         text = remove_sponsor_blocks(text)
-        text = post_cleanup_segment_text(text)
+        text = post_cleanup_segment_text(text, cleanup)
         if not text:
             continue
 
@@ -737,14 +774,18 @@ def process_video(
                     [],
                 )
 
+        cleanup = cleanup_options_from_args(opts)
         groups = build_raw_segments(
             cues,
             float(opts.min_seconds),
             float(opts.target_seconds),
             float(opts.max_seconds),
             int(opts.max_chars),
+            cleanup,
         )
-        segment_rows = build_segment_records(groups, watch_terms, int(opts.min_chars))
+        segment_rows = build_segment_records(
+            groups, watch_terms, int(opts.min_chars), cleanup
+        )
 
         delete_existing_segments(conn, video_id)
         if segment_rows:
@@ -789,6 +830,7 @@ def build_summary(
     results: list[dict[str, Any]],
     all_segments: list[dict[str, Any]],
     only_matching: bool = False,
+    fast_cleanup: bool = False,
 ) -> dict[str, Any]:
     total_chars = sum(s["char_count"] for s in all_segments)
     total_words = sum(s["word_count"] for s in all_segments)
@@ -804,6 +846,7 @@ def build_summary(
         "average_segment_chars": round(total_chars / count, 1) if count else 0,
         "average_segment_words": round(total_words / count, 1) if count else 0,
         "matching_mode": only_matching,
+        "fast_cleanup": fast_cleanup,
         "results": results,
     }
 
@@ -831,6 +874,11 @@ def main(argv: list[str] | None = None) -> int:
                 logger.info(
                     "Mode: --only-matching-cues (window ±%ds)",
                     args.match_window_seconds,
+                )
+            if args.fast_cleanup:
+                logger.info(
+                    "Mode: --fast-cleanup (skip scattered/n-gram; heavy only if segment <= %d chars)",
+                    DEFAULT_HEAVY_CLEANUP_MAX_CHARS,
                 )
             results = []
             for video in videos:
@@ -861,7 +909,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print_previews(all_segments, int(args.preview))
-    summary = build_summary(results, all_segments, only_matching=args.only_matching_cues)
+    summary = build_summary(
+        results,
+        all_segments,
+        only_matching=args.only_matching_cues,
+        fast_cleanup=args.fast_cleanup,
+    )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     logger.info(
         "Done: %d checked, %d segmented, %d errors, %d segments, %d jaga-related",

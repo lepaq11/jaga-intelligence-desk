@@ -15,7 +15,7 @@ import sys
 from datetime import datetime, timezone
 from typing import Any
 
-from common import CONFIG_DIR, DB_PATH, connect_db, setup_logging
+from common import CONFIG_DIR, connect_db, resolve_db_path, setup_logging
 
 PROMPT_TEMPLATE_PATH = CONFIG_DIR / "prompts" / "extract_claims.md"
 
@@ -138,7 +138,8 @@ def load_prompt_template() -> str:
 
 def connect_readonly():
     """Open a read-only SQLite connection (dry-run must not write)."""
-    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    db_path = resolve_db_path()
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     return conn
 
