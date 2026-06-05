@@ -1,0 +1,684 @@
+"""Video workflow status, job tracking, and step logic for Jaga Desk."""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import traceback
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from common import connect_db
+
+WORKFLOW_STEPS = (
+    ("discovery", "Discovery"),
+    ("subtitles", "Subtitles"),
+    ("parsed", "Parse"),
+    ("segmented", "Segment"),
+    ("claims", "Claims"),
+)
+
+STEP_LABELS = {k: v for k, v in WORKFLOW_STEPS}
+
+GLOBAL_VIDEO_ID = "__global__"
+DISCOVER_STEP = "discover"
+
+DEFERRED_TRANSCRIPT_STATUSES = {
+    "download_deferred": ("subtitles", "not_started", "Resume download"),
+    "parse_deferred": ("parsed", "downloaded", "Resume parse"),
+    "segment_deferred": ("segmented", "parsed", "Resume segment"),
+}
+
+JOB_STATUSES = ("running", "success", "error", "skipped")
+
+MAX_JOB_OUTPUT_CHARS = 48_000
+
+WORKFLOW_JOBS_DDL = """
+CREATE TABLE IF NOT EXISTS workflow_jobs (
+    job_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    video_id    TEXT NOT NULL,
+    step        TEXT NOT NULL,
+    command     TEXT,
+    status      TEXT NOT NULL,
+    return_code INTEGER,
+    stdout      TEXT,
+    stderr      TEXT,
+    started_at  TEXT NOT NULL,
+    finished_at TEXT,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_jobs_video_id
+ON workflow_jobs(video_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_jobs_status
+ON workflow_jobs(status);
+"""
+
+
+def mark_stale_running_jobs(max_minutes: int = 30) -> int:
+    """Mark long-running jobs as error. Returns count updated."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=max_minutes)).isoformat()
+    finished = datetime.now(timezone.utc).isoformat()
+    conn = connect_db()
+    try:
+        rows = conn.execute(
+            """
+            SELECT job_id FROM workflow_jobs
+            WHERE status = 'running' AND started_at < ?
+            """,
+            (cutoff,),
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                """
+                UPDATE workflow_jobs
+                SET status = 'error',
+                    return_code = -1,
+                    finished_at = ?,
+                    stderr = 'Marked as stale running job after timeout'
+                WHERE job_id = ?
+                """,
+                (finished, row[0]),
+            )
+        if rows:
+            conn.commit()
+        return len(rows)
+    finally:
+        conn.close()
+
+
+def ensure_workflow_jobs_table() -> None:
+    conn = connect_db()
+    try:
+        conn.executescript(WORKFLOW_JOBS_DDL)
+        conn.commit()
+    finally:
+        conn.close()
+    mark_stale_running_jobs(30)
+
+
+def _truncate(text: str | None) -> str | None:
+    if text is None:
+        return None
+    if len(text) <= MAX_JOB_OUTPUT_CHARS:
+        return text
+    return text[: MAX_JOB_OUTPUT_CHARS - 40] + "\n… [truncated]"
+
+
+def create_job(video_id: str, step: str, command: str) -> int:
+    now = datetime.now(timezone.utc).isoformat()
+    conn = connect_db()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO workflow_jobs (
+                video_id, step, command, status, started_at, created_at
+            ) VALUES (?, ?, ?, 'running', ?, ?)
+            """,
+            (video_id, step, command, now, now),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+    finally:
+        conn.close()
+
+
+def finish_job(
+    job_id: int,
+    *,
+    status: str,
+    return_code: int | None,
+    stdout: str | None,
+    stderr: str | None,
+) -> None:
+    finished = datetime.now(timezone.utc).isoformat()
+    conn = connect_db()
+    try:
+        conn.execute(
+            """
+            UPDATE workflow_jobs
+            SET status = ?, return_code = ?, stdout = ?, stderr = ?, finished_at = ?
+            WHERE job_id = ?
+            """,
+            (
+                status,
+                return_code,
+                _truncate(stdout),
+                _truncate(stderr),
+                finished,
+                job_id,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_running_job(video_id: str) -> dict[str, Any] | None:
+    conn = connect_db()
+    try:
+        row = conn.execute(
+            """
+            SELECT * FROM workflow_jobs
+            WHERE video_id = ? AND status = 'running'
+            ORDER BY job_id DESC LIMIT 1
+            """,
+            (video_id,),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def get_running_discovery_job() -> dict[str, Any] | None:
+    conn = connect_db()
+    try:
+        row = conn.execute(
+            """
+            SELECT * FROM workflow_jobs
+            WHERE video_id = ? AND step = ? AND status = 'running'
+            ORDER BY job_id DESC LIMIT 1
+            """,
+            (GLOBAL_VIDEO_ID, DISCOVER_STEP),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def get_last_discovery_job() -> dict[str, Any] | None:
+    conn = connect_db()
+    try:
+        row = conn.execute(
+            """
+            SELECT * FROM workflow_jobs
+            WHERE video_id = ? AND step = ?
+            ORDER BY job_id DESC LIMIT 1
+            """,
+            (GLOBAL_VIDEO_ID, DISCOVER_STEP),
+        ).fetchone()
+        return enrich_job(dict(row)) if row else None
+    finally:
+        conn.close()
+
+
+def get_last_job(video_id: str) -> dict[str, Any] | None:
+    conn = connect_db()
+    try:
+        row = conn.execute(
+            """
+            SELECT * FROM workflow_jobs
+            WHERE video_id = ?
+            ORDER BY job_id DESC LIMIT 1
+            """,
+            (video_id,),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def fetch_all_running_jobs() -> list[dict[str, Any]]:
+    conn = connect_db()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM workflow_jobs WHERE status = 'running' ORDER BY job_id DESC"
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def fetch_running_jobs_by_video() -> dict[str, dict[str, Any]]:
+    result: dict[str, dict[str, Any]] = {}
+    for row in fetch_all_running_jobs():
+        vid = row.get("video_id")
+        if vid and vid != GLOBAL_VIDEO_ID:
+            result[vid] = row
+    return result
+
+
+def get_job_by_id(job_id: int) -> dict[str, Any] | None:
+    conn = connect_db()
+    try:
+        row = conn.execute(
+            "SELECT * FROM workflow_jobs WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        return enrich_job(dict(row)) if row else None
+    finally:
+        conn.close()
+
+
+def finished_job_message(job: dict[str, Any], label: str) -> tuple[str, str]:
+    """Return (notify_type, message) for a completed job."""
+    stdout = job.get("stdout") or ""
+    stderr = job.get("stderr") or ""
+    return_code = int(job.get("return_code") or 0)
+    status = job.get("status") or "error"
+    step = job.get("step")
+
+    if step == DISCOVER_STEP:
+        _, msg, _ = classify_discovery_result(return_code, stdout, stderr)
+    else:
+        _, msg, _ = classify_job_result(return_code, stdout, stderr)
+
+    if status == "success":
+        return "positive", msg or f"{label}: sukces"
+    if status == "skipped":
+        return "warning", msg or f"{label}: pominięto"
+    return "negative", msg or f"{label}: błąd (exit {return_code})"
+
+
+def fetch_last_jobs_by_video(video_ids: list[str]) -> dict[str, dict[str, Any]]:
+    if not video_ids:
+        return {}
+    placeholders = ",".join("?" * len(video_ids))
+    conn = connect_db()
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT w.* FROM workflow_jobs w
+            INNER JOIN (
+                SELECT video_id, MAX(job_id) AS max_job_id
+                FROM workflow_jobs
+                WHERE video_id IN ({placeholders})
+                GROUP BY video_id
+            ) t ON w.job_id = t.max_job_id
+            """,
+            video_ids,
+        ).fetchall()
+        return {row["video_id"]: enrich_job(dict(row)) for row in rows}
+    finally:
+        conn.close()
+
+
+def parse_stdout_json(stdout: str) -> dict[str, Any] | None:
+    if not stdout or not stdout.strip():
+        return None
+    text = stdout.strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text)
+    text = re.sub(r"\s*```$", "", text)
+    try:
+        data = json.loads(text)
+        return data if isinstance(data, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def enrich_job(job: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not job:
+        return None
+    enriched = dict(job)
+    payload = parse_stdout_json(enriched.get("stdout") or "")
+    if payload and payload.get("skip_reason"):
+        enriched["skip_reason"] = payload["skip_reason"]
+    return enriched
+
+
+def classify_discovery_result(
+    return_code: int,
+    stdout: str,
+    stderr: str,
+) -> tuple[str, str | None, str | None]:
+    """Return (status, user_message, skip_reason) for discover_youtube.py."""
+    if return_code != 0:
+        err = (stderr or stdout or "").strip().splitlines()
+        tail = err[-1] if err else f"exit code {return_code}"
+        return "error", f"Error: {tail[:300]}", None
+
+    payload = parse_stdout_json(stdout)
+    if payload and payload.get("error"):
+        return "error", str(payload["error"]), None
+
+    new_count = int(payload.get("new_videos_count") or 0) if payload else 0
+    skipped = int(payload.get("skipped_existing_count") or 0) if payload else 0
+    channels = int(payload.get("channels_checked") or 0) if payload else 0
+    sources = int(payload.get("sources_checked") or 0) if payload else 0
+    msg = (
+        f"Dodano {new_count} nowych filmów, pominięto {skipped} istniejących "
+        f"({channels} kanałów, {sources} źródeł)"
+    )
+    return "success", msg, None
+
+
+def discovery_summary_from_stdout(stdout: str) -> dict[str, int]:
+    payload = parse_stdout_json(stdout) or {}
+    return {
+        "new_videos_count": int(payload.get("new_videos_count") or 0),
+        "skipped_existing_count": int(payload.get("skipped_existing_count") or 0),
+        "channels_checked": int(payload.get("channels_checked") or 0),
+        "sources_checked": int(payload.get("sources_checked") or 0),
+    }
+
+
+def classify_job_result(
+    return_code: int,
+    stdout: str,
+    stderr: str,
+) -> tuple[str, str | None, str | None]:
+    """Return (status, user_message, skip_reason)."""
+    if return_code != 0:
+        err = (stderr or stdout or "").strip().splitlines()
+        tail = err[-1] if err else f"exit code {return_code}"
+        return "error", f"Error: {tail[:300]}", None
+
+    payload = parse_stdout_json(stdout)
+    skip_reason = None
+    if payload:
+        skip_reason = payload.get("skip_reason")
+        if isinstance(skip_reason, str):
+            skip_reason = skip_reason.strip() or None
+        checked = payload.get("checked_videos_count")
+        if checked == 0 or skip_reason:
+            msg = f"Skipped: {skip_reason}" if skip_reason else "Skipped: no work performed"
+            return "skipped", msg, skip_reason
+
+    return "success", None, None
+
+
+def run_subprocess_and_finish_job(
+    job_id: int,
+    cmd: list[str],
+    *,
+    cwd: Path,
+    timeout_seconds: int = 7200,
+    step: str | None = None,
+) -> dict[str, Any]:
+    """Run subprocess and persist result. No UI — safe for asyncio.to_thread."""
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+        stdout = result.stdout or ""
+        stderr = result.stderr or ""
+        if step == DISCOVER_STEP:
+            status, message, skip_reason = classify_discovery_result(
+                result.returncode, stdout, stderr
+            )
+        else:
+            status, message, skip_reason = classify_job_result(
+                result.returncode, stdout, stderr
+            )
+        finish_job(
+            job_id,
+            status=status,
+            return_code=result.returncode,
+            stdout=stdout,
+            stderr=stderr,
+        )
+        return {
+            "status": status,
+            "message": message,
+            "skip_reason": skip_reason,
+            "return_code": result.returncode,
+        }
+    except Exception:  # noqa: BLE001
+        tb = traceback.format_exc()
+        finish_job(
+            job_id,
+            status="error",
+            return_code=-1,
+            stdout="",
+            stderr=tb,
+        )
+        return {
+            "status": "error",
+            "message": f"Error: {tb.splitlines()[-1][:300]}",
+            "skip_reason": None,
+            "return_code": -1,
+        }
+
+
+def script_args_for_step(video_id: str, step: str) -> tuple[str, list[str]]:
+    if step == "subtitles":
+        return "Download subtitles", ["download_subtitles.py", "--video-id", video_id]
+    if step == "parsed":
+        return "Parse VTT", ["parse_vtt.py", "--video-id", video_id]
+    if step == "segmented":
+        return "Fast segment", [
+            "segment_transcript.py",
+            "--video-id",
+            video_id,
+            "--only-matching-cues",
+            "--match-window-seconds",
+            "60",
+            "--fast-cleanup",
+            "--preview",
+            "5",
+        ]
+    if step == "claims":
+        return "Extract Gemini", [
+            "extract_claims.py",
+            "--video-id",
+            video_id,
+            "--limit",
+            "10",
+            "--provider",
+            "gemini",
+        ]
+    raise ValueError(f"Unknown workflow step: {step}")
+
+
+def is_transcript_deferred(transcript_status: str) -> bool:
+    return transcript_status.endswith("_deferred") or transcript_status in DEFERRED_TRANSCRIPT_STATUSES
+
+
+def is_workflow_paused(video: dict[str, Any]) -> bool:
+    ts = video.get("transcript_status") or ""
+    if is_transcript_deferred(ts):
+        return True
+    return int(video.get("deferred_claim_segments") or 0) > 0
+
+
+def get_deferred_ui(video: dict[str, Any]) -> dict[str, Any] | None:
+    """Return deferred banner info for card, if any."""
+    ts = video.get("transcript_status") or ""
+    if ts in DEFERRED_TRANSCRIPT_STATUSES:
+        step, resume_status, label = DEFERRED_TRANSCRIPT_STATUSES[ts]
+        descriptions = {
+            "download_deferred": "Pobieranie napisów wstrzymane",
+            "parse_deferred": "Parsowanie VTT wstrzymane",
+            "segment_deferred": "Segmentacja wstrzymana",
+        }
+        return {
+            "kind": "transcript",
+            "transcript_status": ts,
+            "step": step,
+            "resume_status": resume_status,
+            "label": label,
+            "description": descriptions.get(ts, "Workflow wstrzymany"),
+        }
+    if int(video.get("deferred_claim_segments") or 0) > 0:
+        return {
+            "kind": "claims",
+            "step": "claims",
+            "label": "Resume claims",
+            "description": "Ekstrakcja claims wstrzymana",
+        }
+    return None
+
+
+def resume_transcript_workflow(video_id: str, target_status: str) -> None:
+    conn = connect_db()
+    try:
+        conn.execute(
+            "UPDATE videos SET transcript_status = ? WHERE video_id = ?",
+            (target_status, video_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def resume_claims_workflow(video_id: str) -> int:
+    conn = connect_db()
+    try:
+        cur = conn.execute(
+            """
+            UPDATE transcript_segments
+            SET claims_status = 'pending'
+            WHERE video_id = ? AND claims_status = 'deferred'
+            """,
+            (video_id,),
+        )
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+def determine_next_step(video: dict[str, Any]) -> tuple[str | None, list[str] | None, str | None]:
+    """Return (step_key, script_args, info_message) for Run next step."""
+    if is_workflow_paused(video):
+        return None, None, "Workflow paused — use Resume before Run next step."
+
+    vid = video["video_id"]
+    ts = video.get("transcript_status") or "not_started"
+    pending = int(video.get("pending_claim_segments") or 0)
+    claim_count = int(video.get("claim_count") or 0)
+
+    if ts in ("not_started", "error", "download_error", "no_transcript"):
+        _, args = script_args_for_step(vid, "subtitles")
+        return "subtitles", args, None
+
+    if ts in ("downloaded", "parse_error"):
+        _, args = script_args_for_step(vid, "parsed")
+        return "parsed", args, None
+
+    if ts in ("parsed", "segment_error"):
+        _, args = script_args_for_step(vid, "segmented")
+        return "segmented", args, None
+
+    if ts == "segmented" and pending > 0:
+        _, args = script_args_for_step(vid, "claims")
+        return "claims", args, None
+
+    if claim_count > 0 and pending == 0:
+        return None, None, "Workflow already complete. Use Show claims."
+
+    if ts == "segmented":
+        return None, None, "No pending Jaga-related segments. Use Show claims or advanced buttons."
+
+    if ts in ("downloaded", "parsed", "segmented"):
+        return None, None, f"Fix or retry step (transcript_status={ts!r})."
+
+    return None, None, f"No automatic next step for transcript_status={ts!r}."
+
+
+def human_skip_for_manual(step: str, video: dict[str, Any]) -> str | None:
+    if is_workflow_paused(video):
+        return "Workflow paused — use Resume first."
+    ts = video.get("transcript_status") or "not_started"
+    if step == "parsed" and ts == "not_started":
+        return "Skipped: video is not downloaded yet."
+    if step == "segmented" and ts not in ("parsed", "segmented", "segment_error"):
+        return "Skipped: video is not parsed yet."
+    if step == "claims":
+        pending = int(video.get("pending_claim_segments") or 0)
+        if pending == 0:
+            return "Skipped: no pending Jaga-related segments."
+    return None
+
+
+def compute_step_statuses(
+    video: dict[str, Any],
+    running_step: str | None = None,
+) -> dict[str, str]:
+    ts = video.get("transcript_status") or "not_started"
+    segment_count = int(video.get("segment_count") or 0)
+    claim_count = int(video.get("claim_count") or 0)
+    pending = int(video.get("pending_claim_segments") or 0)
+    claim_errors = int(video.get("claim_error_segments") or 0)
+    deferred_claims = int(video.get("deferred_claim_segments") or 0)
+
+    statuses: dict[str, str] = {}
+
+    def wrap(step: str, base: str) -> str:
+        if running_step == step:
+            return "running"
+        return base
+
+    statuses["discovery"] = wrap("discovery", "done")
+
+    if running_step == "subtitles":
+        sub = "running"
+    elif ts == "download_deferred":
+        sub = "deferred"
+    elif ts in ("downloaded", "parsed", "segmented"):
+        sub = "done"
+    elif ts in ("error", "download_error", "no_transcript"):
+        sub = "error"
+    elif ts == "not_started":
+        sub = "pending"
+    else:
+        sub = "pending"
+    statuses["subtitles"] = sub
+
+    if running_step == "parsed":
+        parsed = "running"
+    elif ts == "parse_deferred":
+        parsed = "deferred"
+    elif ts in ("parsed", "segmented"):
+        parsed = "done"
+    elif ts == "parse_error":
+        parsed = "error"
+    elif ts == "downloaded":
+        parsed = "pending"
+    else:
+        parsed = "pending"
+    statuses["parsed"] = parsed
+
+    if running_step == "segmented":
+        seg = "running"
+    elif ts == "segment_deferred":
+        seg = "deferred"
+    elif ts == "segmented" or segment_count > 0:
+        seg = "done"
+    elif ts == "segment_error":
+        seg = "error"
+    elif ts == "parsed":
+        seg = "pending"
+    else:
+        seg = "pending"
+    statuses["segmented"] = seg
+
+    if running_step == "claims":
+        cl = "running"
+    elif claim_errors > 0:
+        cl = "error"
+    elif claim_count > 0 and pending == 0 and deferred_claims == 0:
+        cl = "done"
+    elif deferred_claims > 0 and pending == 0:
+        cl = "deferred"
+    elif pending > 0:
+        cl = "pending"
+    else:
+        cl = "pending"
+    statuses["claims"] = cl
+
+    return statuses
+
+
+STEP_ICONS = {
+    "done": "✅",
+    "pending": "⬜",
+    "running": "⏳",
+    "error": "❌",
+    "skipped": "⏭",
+    "deferred": "⏸",
+}
+
+STEP_CSS = {
+    "done": "jd-wf-done",
+    "pending": "jd-wf-pending",
+    "running": "jd-wf-running",
+    "error": "jd-wf-error",
+    "skipped": "jd-wf-skipped",
+    "deferred": "jd-wf-deferred",
+}

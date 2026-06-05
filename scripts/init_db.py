@@ -49,6 +49,33 @@ def migrate_videos_columns(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def migrate_workflow_jobs_table(conn: sqlite3.Connection) -> None:
+    """Ensure workflow_jobs exists (GUI job tracking)."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS workflow_jobs (
+            job_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            video_id    TEXT NOT NULL,
+            step        TEXT NOT NULL,
+            command     TEXT,
+            status      TEXT NOT NULL,
+            return_code INTEGER,
+            stdout      TEXT,
+            stderr      TEXT,
+            started_at  TEXT NOT NULL,
+            finished_at TEXT,
+            created_at  TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_workflow_jobs_video_id
+        ON workflow_jobs(video_id);
+        CREATE INDEX IF NOT EXISTS idx_workflow_jobs_status
+        ON workflow_jobs(status);
+        """
+    )
+    conn.commit()
+    logger.info("Migration checked: workflow_jobs table")
+
+
 def migrate_segments_columns(conn: sqlite3.Connection) -> None:
     """Ensure claims_status exists on already-created transcript_segments tables."""
     columns = _table_columns(conn, "transcript_segments")
@@ -118,6 +145,7 @@ def main() -> int:
             apply_schema(conn)
             migrate_videos_columns(conn)
             migrate_segments_columns(conn)
+            migrate_workflow_jobs_table(conn)
             load_channels(conn)
         finally:
             conn.close()

@@ -120,6 +120,34 @@ def fetch_channel_entries(url: str, max_latest: int) -> list[dict[str, Any]]:
     return entries
 
 
+def _normalize_upload_date(entry: dict[str, Any]) -> str | None:
+    """Best-effort YouTube publish date as YYYYMMDD."""
+    raw = entry.get("upload_date") or entry.get("release_date")
+    if raw is not None:
+        text = str(raw).strip()
+        if len(text) >= 8 and text[:8].isdigit():
+            return text[:8]
+
+    for key in ("timestamp", "release_timestamp"):
+        ts = entry.get(key)
+        if ts is None:
+            continue
+        try:
+            if isinstance(ts, (int, float)):
+                epoch = int(ts)
+            else:
+                text = str(ts).strip()
+                if not text.isdigit():
+                    continue
+                epoch = int(text)
+            if epoch > 1_000_000_000_000:
+                epoch //= 1000
+            return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y%m%d")
+        except (TypeError, ValueError, OSError):
+            continue
+    return None
+
+
 def normalize_entry(
     entry: dict[str, Any], channel: dict[str, Any], source: dict[str, Any]
 ) -> dict[str, Any]:
@@ -133,7 +161,7 @@ def normalize_entry(
         "video_id": video_id,
         "title": entry.get("title"),
         "url": url,
-        "upload_date": entry.get("upload_date"),
+        "upload_date": _normalize_upload_date(entry),
         "duration": int(duration) if duration is not None else None,
         "channel_id": channel["id"],
         "channel_name": channel["name"],

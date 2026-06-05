@@ -129,3 +129,23 @@ ON transcript_claims(importance_score);
 
 CREATE INDEX IF NOT EXISTS idx_transcript_claims_status
 ON transcript_claims(status);
+
+CREATE TABLE IF NOT EXISTS workflow_jobs (
+    job_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    video_id    TEXT NOT NULL,
+    step        TEXT NOT NULL,
+    command     TEXT,
+    status      TEXT NOT NULL,
+    return_code INTEGER,
+    stdout      TEXT,
+    stderr      TEXT,
+    started_at  TEXT NOT NULL,
+    finished_at TEXT,
+    created_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_jobs_video_id
+ON workflow_jobs(video_id);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_jobs_status
+ON workflow_jobs(status);

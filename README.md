@@ -483,17 +483,27 @@ Centrum operacyjne do pracy **po konkretnym filmie**: pełny łańcuch
 oraz daty (Dodano film, Ostatni claim), liczniki segmentów / Jaga segmentów / claims,
 statusy `videos.status` i `transcript_status`.
 
-Filtry: kanał, `source_kind`, `transcript_status`, status video, tytuł,
-„tylko z segmentami Jagi”, „tylko z claims”.
+Filtry: kanał, `source_kind`, `transcript_status`, **status filmu** (domyślnie **Aktywne**),
+tytuł, „tylko z segmentami Jagi”, „tylko z claims”.
 
-Statusy redakcyjne filmu (`videos.status`):
+Statusy redakcyjne filmu (`videos.status`) — wartości w bazie bez zmian:
 
-- `discovered` — domyślny / przywrócenie (**Restore video**),
-- `ignored` — **Ignore video**,
-- `archived` — **Archive video**.
+| Status | Znaczenie |
+|--------|-----------|
+| `discovered` | Aktywny materiał do pracy (domyślny po discovery i po **Przywróć**) |
+| `ignored` | Nieistotny — **ukryty z domyślnej listy** (przycisk **Ukryj jako nieistotne**) |
+| `archived` | Zamknięty / przerobiony / odłożony — **ukryty z domyślnej listy** (**Archiwizuj**) |
+
+**Domyślnie** zakładka Videos pokazuje tylko filmy `status = discovered`. Filmy
+`ignored` i `archived` nie zaśmiecają głównej listy po discovery. Presety / filtr
+**Status filmu**: **Aktywne**, **Ukryte**, **Archiwum**, **Wszystkie**.
+
+**Przywróć do aktywnych** ustawia `discovered` i przywraca film do workflow.
+Dla `ignored` / `archived` workflow (Run next step, Download, Parse, Segment, Gemini)
+jest zablokowany; **Show claims** pozostaje dostępne, gdy są claims.
 
 Skrypty discovery/download nadal wybierają filmy po `transcript_status`; ignorowanie
-w GUI to osobna warstwa redakcyjna.
+w GUI to osobna warstwa redakcyjna — rekordy **nie są** usuwane z bazy.
 
 Przyciski workflow (subprocess lokalny, spinner + **Last command output**):
 
@@ -503,11 +513,54 @@ Przyciski workflow (subprocess lokalny, spinner + **Last command output**):
 | Parse VTT | `parse_vtt.py --video-id …` |
 | Fast segment | `segment_transcript.py --video-id … --only-matching-cues --match-window-seconds 60 --fast-cleanup --preview 5` |
 | Extract Gemini | `extract_claims.py --video-id … --limit 10 --provider gemini` |
-| Ignore / Archive / Restore | status redakcyjny `videos.status` |
+| Ukryj / Archiwizuj / Przywróć | status redakcyjny `videos.status` (w sekcji **Zaawansowane akcje**) |
 | Show claims | przełącza na Claims z filtrem `video_id` |
 
-Po zakończeniu subprocess: powiadomienie, **Last command output**, odświeżenie listy filmów
-(i claims, jeśli były zmiany).
+Po zakończeniu subprocess: powiadomienie, **Last command output** na karcie filmu,
+odświeżenie listy filmów (i claims, jeśli były zmiany).
+
+#### Video workflow status
+
+Panel **nie** odpala pipeline hurtowo — każdy krok działa **per `video_id`**.
+
+Na karcie filmu:
+
+- **Workflow stepper** — Discovery → Subtitles → Parse → Segment → Claims z badge
+  (`done` / `pending` / `running` / `error` / `skipped`),
+- **Run next step** — jeden główny przycisk wybiera kolejny krok wg `transcript_status`
+  i liczby pending segmentów,
+- **Przyciski zaawansowane** (sekcja rozwijana) — ręczne Download / Parse / Segment / Extract,
+  Ukryj / Archiwizuj / Przywróć,
+- **Running** — spinner + blokada przycisków, gdy w `workflow_jobs` jest job `running`,
+- **Last command output** — ostatni job: step, status, czasy, return_code, command, stdout, stderr.
+
+Tabela **`workflow_jobs`** (SQLite, tworzona przez `init_db.py` / start panelu):
+
+| Kolumna | Opis |
+|---------|------|
+| `video_id`, `step` | Film i krok (`subtitles`, `parsed`, `segmented`, `claims`) |
+| `command` | Pełna komenda subprocess |
+| `status` | `running` / `success` / `error` / `skipped` |
+| `stdout`, `stderr`, `return_code` | Wynik skryptu |
+
+Gdy skrypt zwróci JSON z `checked_videos_count: 0` lub `skip_reason`, GUI pokazuje
+**Skipped: …** (nie traktuje tego jak cichy sukces).
+
+Przycisk **Sprawdź nowe transmisje** (zakładka Videos) uruchamia `discover_youtube.py` jako
+globalny job (`workflow_jobs`, `video_id=__global__`, `step=discover`). Skrypt czyta aktywne
+kanały z `config/channels.yaml`, dodaje **tylko nowe** `video_id` (bez duplikatów, bez
+resetu `transcript_status` / `videos.status` istniejących rekordów). Nie pobiera napisów ani
+nie uruchamia Gemini — po discovery wybierasz pojedyncze filmy i odpalasz workflow per
+`video_id`. Sekcja **Last discovery** pokazuje stdout/stderr ostatniego uruchomienia.
+
+Statusy **deferred** (`download_deferred`, `parse_deferred`, `segment_deferred`, claims
+`deferred` na segmentach) mają badge **Wstrzymane** i przycisk **Resume** — dopiero po
+resume `Run next step` uruchamia kolejny krok. Na karcie: **Opublikowano** (`upload_date`)
+i **Dodano do bazy** (`discovered_at`). Karty mają badge statusu filmu i transkrypcji,
+czytelne metadane (ikony) oraz wizualne odróżnienie ukrytych / zarchiwizowanych materiałów.
+Domyślne sortowanie: `upload_date DESC`, potem
+`discovered_at DESC`. Filtry: workflow state, zakres dat publikacji, presety (Newest online,
+Added today, Needs action, …).
 
 ### Zakładka Prompts
 
