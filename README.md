@@ -158,8 +158,25 @@ python scripts/download_subtitles.py --video-id at8BbLJQ-PQ
 - `--limit N` — ile filmów przetworzyć w jednym uruchomieniu (domyślnie 5).
 - `--video-id ID` — tylko ten film (ignoruje `--limit`); przy statusie spoza listy
   eligible zwraca JSON z `checked_videos_count: 0` i `skip_reason` (bez crasha).
-- Przy kilku plikach VTT dla jednego filmu priorytet językowy:
-  polski `.pl.vtt` → inne warianty polskie → angielski `.en.vtt` → jakikolwiek `.vtt`.
+- `--force` — jawny retry: pobierz ponownie nawet gdy VTT już istnieje lub status to
+  `downloaded` / `parsed` / `segmented` (przycisk **Download subtitles** w GUI
+  przekazuje `--force`).
+
+**Języki napisów:** yt-dlp używa `--sub-langs pl-orig,pl.*,pl,en-orig,en.*,en`.
+Dla polskich kanałów preferujemy **`pl-orig`** (Polish Original) jako `transcript_path`,
+bo zwykłe **`pl`** bywa innym wariantem napisów (np. auto-tłumaczenie lub skrócona
+wersja) i może nie zawierać fragmentów widocznych w odtwarzaczu YouTube.
+
+Priorytet wyboru pliku VTT na dysku:
+
+1. `<id>.pl-orig.vtt`
+2. inne polskie `<id>.pl-*.vtt`
+3. `<id>.pl.vtt`
+4. `<id>.en-orig.vtt` → inne `en-*` → `<id>.en.vtt` → dowolny `.vtt`
+
+Bez `--force` skrypt **nie** nadpisuje istniejącego VTT, gdy film ma status
+`downloaded` / `parsed` / `segmented`. Retry (statusy eligible albo **Resume download**)
+oraz `--force` uruchamiają yt-dlp ponownie.
 
 Przykładowy output (stdout):
 
@@ -176,7 +193,13 @@ Przykładowy output (stdout):
       "url": "https://www.youtube.com/watch?v=abc123",
       "channel_name": "Meczyki",
       "transcript_status": "downloaded",
-      "transcript_path": "transcripts/raw/abc123.pl.vtt"
+      "transcript_path": "transcripts/raw/abc123.pl-orig.vtt",
+      "selected_sub_lang": "pl-orig",
+      "downloaded_files": [
+        "transcripts/raw/abc123.pl-orig.vtt",
+        "transcripts/raw/abc123.pl.vtt"
+      ],
+      "skipped_existing": false
     }
   ]
 }

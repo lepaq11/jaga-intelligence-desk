@@ -306,6 +306,18 @@ def parse_stdout_json(stdout: str) -> dict[str, Any] | None:
         return None
 
 
+def download_summary_from_stdout(stdout: str) -> dict[str, Any]:
+    payload = parse_stdout_json(stdout) or {}
+    results = payload.get("results") or []
+    first = results[0] if results else {}
+    return {
+        "selected_sub_lang": first.get("selected_sub_lang") or payload.get("selected_sub_lang"),
+        "downloaded_files": first.get("downloaded_files") or payload.get("downloaded_files"),
+        "transcript_path": first.get("transcript_path") or payload.get("transcript_path"),
+        "skipped_existing": first.get("skipped_existing"),
+    }
+
+
 def enrich_job(job: dict[str, Any] | None) -> dict[str, Any] | None:
     if not job:
         return None
@@ -313,6 +325,18 @@ def enrich_job(job: dict[str, Any] | None) -> dict[str, Any] | None:
     payload = parse_stdout_json(enriched.get("stdout") or "")
     if payload and payload.get("skip_reason"):
         enriched["skip_reason"] = payload["skip_reason"]
+    if enriched.get("step") == "subtitles" or (
+        payload and "selected_sub_lang" in payload
+    ):
+        enriched["download_summary"] = download_summary_from_stdout(
+            enriched.get("stdout") or ""
+        )
+    if enriched.get("step") == "segmented" or (
+        payload and "segments_created_count" in payload
+    ):
+        enriched["segment_summary"] = segment_summary_from_stdout(
+            enriched.get("stdout") or ""
+        )
     return enriched
 
 
@@ -435,9 +459,17 @@ def run_subprocess_and_finish_job(
         }
 
 
-def script_args_for_step(video_id: str, step: str) -> tuple[str, list[str]]:
+def script_args_for_step(
+    video_id: str,
+    step: str,
+    *,
+    force: bool = False,
+) -> tuple[str, list[str]]:
     if step == "subtitles":
-        return "Download subtitles", ["download_subtitles.py", "--video-id", video_id]
+        args = ["download_subtitles.py", "--video-id", video_id]
+        if force:
+            args.append("--force")
+        return "Download subtitles", args
     if step == "parsed":
         return "Parse VTT", ["parse_vtt.py", "--video-id", video_id]
     if step == "segmented":
@@ -589,13 +621,15 @@ def human_skip_for_manual(step: str, video: dict[str, Any]) -> str | None:
 def compute_step_statuses(
     video: dict[str, Any],
     running_step: str | None = None,
-) -> dict[str, str]:
+) -> tuple[dict[str, str], dict[str, str]]:
     ts = video.get("transcript_status") or "not_started"
     segment_count = int(video.get("segment_count") or 0)
+    jaga_segment_count = int(video.get("jaga_segment_count") or 0)
     claim_count = int(video.get("claim_count") or 0)
     pending = int(video.get("pending_claim_segments") or 0)
     claim_errors = int(video.get("claim_error_segments") or 0)
     deferred_claims = int(video.get("deferred_claim_segments") or 0)
+    step_labels: dict[str, str] = {}
 
     statuses: dict[str, str] = {}
 
@@ -638,8 +672,15 @@ def compute_step_statuses(
         seg = "running"
     elif ts == "segment_deferred":
         seg = "deferred"
+    elif ts == "segmented" and segment_count == 0:
+        seg = "no_hits"
+        step_labels["segmented"] = "Brak trafień"
+    elif (ts == "segmented" or segment_count > 0) and segment_count > 0 and jaga_segment_count == 0:
+        seg = "no_jaga"
+        step_labels["segmented"] = "Brak Jaga"
     elif ts == "segmented" or segment_count > 0:
         seg = "done"
+        step_labels["segmented"] = "Segment OK"
     elif ts == "segment_error":
         seg = "error"
     elif ts == "parsed":
@@ -662,7 +703,7 @@ def compute_step_statuses(
         cl = "pending"
     statuses["claims"] = cl
 
-    return statuses
+    return statuses, step_labels
 
 
 STEP_ICONS = {
@@ -672,6 +713,8 @@ STEP_ICONS = {
     "error": "❌",
     "skipped": "⏭",
     "deferred": "⏸",
+    "no_hits": "⚠",
+    "no_jaga": "⚠",
 }
 
 STEP_CSS = {
@@ -681,4 +724,126 @@ STEP_CSS = {
     "error": "jd-wf-error",
     "skipped": "jd-wf-skipped",
     "deferred": "jd-wf-deferred",
+    "no_hits": "jd-wf-skipped",
+    "no_jaga": "jd-wf-skipped",
 }
+
+
+DEBUG_TRANSCRIPT_TERMS = (
+    "jagiell",
+    "jaga",
+    "masłow",
+    "maslow",
+    "białyst",
+    "bialyst",
+    "dyrektor sportowy",
+    "transfer",
+    "siemieniec",
+    "płatek",
+    "platek",
+)
+
+_POLISH_FOLD = str.maketrans(
+    {
+        "ą": "a",
+        "ć": "c",
+        "ę": "e",
+        "ł": "l",
+        "ń": "n",
+        "ó": "o",
+        "ś": "s",
+        "ź": "z",
+        "ż": "z",
+    }
+)
+
+
+def fold_text_for_search(text: str) -> str:
+    return (text or "").lower().translate(_POLISH_FOLD)
+
+
+def _debug_term_matches(term: str, text: str) -> bool:
+    folded_text = fold_text_for_search(text)
+    folded_term = fold_text_for_search(term.strip())
+    if not folded_term:
+        return False
+    if len(folded_term) >= 4:
+        return folded_term in folded_text
+    pattern = r"(?<!\w)" + re.escape(folded_term) + r"(?!\w)"
+    return re.search(pattern, folded_text) is not None
+
+
+def search_transcript_cues_by_terms(
+    video_id: str,
+    terms: tuple[str, ...] | list[str] | None = None,
+    *,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """Search raw transcript_cues for debug terms (no Gemini, read-only)."""
+    search_terms = list(terms or DEBUG_TRANSCRIPT_TERMS)
+    conn = connect_db()
+    try:
+        rows = conn.execute(
+            """
+            SELECT cue_id, start_time, end_time, start_seconds, end_seconds, text
+            FROM transcript_cues
+            WHERE video_id = ?
+            ORDER BY start_seconds ASC, cue_id ASC
+            """,
+            (video_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    hits: list[dict[str, Any]] = []
+    for row in rows:
+        cue = dict(row)
+        text = cue.get("text") or ""
+        matched = [t for t in search_terms if _debug_term_matches(t, text)]
+        if not matched:
+            continue
+        hits.append({**cue, "matched_terms": matched})
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+def youtube_timestamp_url(url: str, start_seconds: float) -> str:
+    base = (url or "").strip()
+    if not base:
+        return ""
+    sep = "&" if "?" in base else "?"
+    return f"{base}{sep}t={int(start_seconds)}"
+
+
+def segment_summary_from_stdout(stdout: str) -> dict[str, Any]:
+    payload = parse_stdout_json(stdout) or {}
+    if not payload:
+        return {}
+    summary: dict[str, Any] = {
+        "matching_mode": payload.get("matching_mode"),
+        "hit_cue_count": payload.get("hit_cue_count"),
+        "merged_windows": payload.get("merged_windows"),
+        "segments_created_count": payload.get("segments_created_count"),
+        "jaga_related_segments_count": payload.get("jaga_related_segments_count"),
+        "segment_warning": payload.get("segment_warning"),
+    }
+    results = payload.get("results") or []
+    if results:
+        first = results[0]
+        if summary["hit_cue_count"] is None:
+            summary["hit_cue_count"] = first.get("match_hits")
+        if summary["merged_windows"] is None:
+            summary["merged_windows"] = first.get("match_windows")
+        if summary["segments_created_count"] is None:
+            summary["segments_created_count"] = first.get("segments_created")
+        if summary["jaga_related_segments_count"] is None:
+            summary["jaga_related_segments_count"] = first.get("jaga_related_segments")
+        if summary["matching_mode"] is None:
+            summary["matching_mode"] = first.get("matching_mode")
+    hit_count = int(summary.get("hit_cue_count") or 0)
+    if hit_count == 0 and summary.get("matching_mode") == "only_matching_cues":
+        summary["segment_warning"] = (
+            "No watch-term hits in subtitles. Try full segment or manual around-time segment."
+        )
+    return summary

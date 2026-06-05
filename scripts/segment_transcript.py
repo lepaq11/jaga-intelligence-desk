@@ -124,6 +124,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "Recommended with --only-matching-cues on long streams."
         ),
     )
+    parser.add_argument(
+        "--around-time",
+        type=str,
+        default=None,
+        metavar="HH:MM:SS",
+        help=(
+            "Segment only cues within --around-window-seconds of this timestamp "
+            "(ignores --only-matching-cues)."
+        ),
+    )
+    parser.add_argument(
+        "--around-window-seconds",
+        type=int,
+        default=180,
+        help="Seconds before/after --around-time to include (default: 180).",
+    )
     return parser.parse_args(argv)
 
 
@@ -131,11 +147,32 @@ def cleanup_options_from_args(args: argparse.Namespace) -> CleanupOptions:
     return CleanupOptions(fast_cleanup=bool(args.fast_cleanup))
 
 
-def load_watch_terms() -> list[str]:
+def load_watch_terms() -> tuple[list[str], list[str]]:
     path = CONFIG_DIR / "watch_terms.yaml"
     data = load_yaml(path)
-    terms = data.get("watch_terms") or []
-    return [str(t).strip() for t in terms if str(t).strip()]
+    terms = [str(t).strip() for t in (data.get("watch_terms") or []) if str(t).strip()]
+    stems = [str(t).strip() for t in (data.get("watch_stems") or []) if str(t).strip()]
+    return terms, stems
+
+
+POLISH_FOLD = str.maketrans(
+    {
+        "ą": "a",
+        "ć": "c",
+        "ę": "e",
+        "ł": "l",
+        "ń": "n",
+        "ó": "o",
+        "ś": "s",
+        "ź": "z",
+        "ż": "z",
+    }
+)
+
+
+def fold_polish(text: str) -> str:
+    text = html.unescape(text).lower().replace("\xa0", " ")
+    return text.translate(POLISH_FOLD)
 
 
 def normalize_for_compare(text: str) -> str:
@@ -521,12 +558,46 @@ def build_raw_segments(
     return groups
 
 
-def term_in_text(term: str, text: str) -> bool:
-    pattern = r"(?<!\w)" + re.escape(term) + r"(?!\w)"
-    return re.search(pattern, text, flags=re.IGNORECASE) is not None
+def term_in_text(term: str, text: str, *, stems: list[str] | None = None) -> bool:
+    norm_text = fold_polish(text)
+    norm_term = fold_polish(term.strip())
+    if not norm_term:
+        return False
+    if norm_term.endswith("*"):
+        stem = norm_term[:-1]
+        return len(stem) >= 4 and stem in norm_text
+    pattern = r"(?<!\w)" + re.escape(norm_term) + r"(?!\w)"
+    if re.search(pattern, norm_text):
+        return True
+    if len(norm_term) >= 5 and norm_term in norm_text:
+        return True
+    return False
 
 
-def score_segment(text: str, watch_terms: list[str]) -> tuple[int, list[str], int]:
+def stem_in_text(stem: str, text: str) -> bool:
+    norm_stem = fold_polish(stem.strip())
+    if len(norm_stem) < 4:
+        return False
+    return norm_stem in fold_polish(text)
+
+
+def has_watch_terms(
+    text: str,
+    watch_terms: list[str],
+    watch_stems: list[str] | None = None,
+) -> bool:
+    if any(term_in_text(term, text) for term in watch_terms):
+        return True
+    if watch_stems:
+        return any(stem_in_text(stem, text) for stem in watch_stems)
+    return False
+
+
+def score_segment(
+    text: str,
+    watch_terms: list[str],
+    watch_stems: list[str] | None = None,
+) -> tuple[int, list[str], int]:
     matched: list[str] = []
     score = 0
 
@@ -540,28 +611,37 @@ def score_segment(text: str, watch_terms: list[str]) -> tuple[int, list[str], in
         else:
             score += 2
 
+    if watch_stems:
+        for stem in watch_stems:
+            if stem_in_text(stem, text) and stem not in matched:
+                matched.append(stem)
+                key = normalize_for_compare(stem)
+                if key.startswith("jagiell") or key.startswith("bialyst") or key == "jaga":
+                    score += 3
+                else:
+                    score += 2
+
     is_jaga = 1 if matched else 0
     return is_jaga, matched, min(score, 10)
-
-
-def has_watch_terms(text: str, watch_terms: list[str]) -> bool:
-    return any(term_in_text(term, text) for term in watch_terms)
 
 
 def filter_cues_by_matching_windows(
     cues: list[dict[str, Any]],
     watch_terms: list[str],
     window_seconds: float,
+    watch_stems: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], int, int]:
     """Return cues within *window_seconds* of any watch-term hit.
 
     Returns (filtered_cues, hit_count, window_count).
     If no cues match, returns an empty list so the caller can decide what to do.
     """
-    if not cues or not watch_terms:
+    if not cues or (not watch_terms and not watch_stems):
         return cues, 0, 0
 
-    hit_cues = [c for c in cues if has_watch_terms(c.get("text") or "", watch_terms)]
+    hit_cues = [
+        c for c in cues if has_watch_terms(c.get("text") or "", watch_terms, watch_stems)
+    ]
     if not hit_cues:
         return [], 0, 0
 
@@ -648,10 +728,11 @@ def should_keep_segment(
     watch_terms: list[str],
     min_chars: int,
     is_jaga: int,
+    watch_stems: list[str] | None = None,
 ) -> bool:
     if not text:
         return False
-    if len(text) < POST_SPONSOR_MIN_CHARS and not has_watch_terms(text, watch_terms):
+    if len(text) < POST_SPONSOR_MIN_CHARS and not has_watch_terms(text, watch_terms, watch_stems):
         return False
     if len(text) < min_chars and not is_jaga:
         return False
@@ -663,6 +744,7 @@ def build_segment_records(
     watch_terms: list[str],
     min_chars: int,
     cleanup: CleanupOptions | None = None,
+    watch_stems: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for group in cue_groups:
@@ -672,8 +754,8 @@ def build_segment_records(
         if not text:
             continue
 
-        is_jaga, matched, relevance = score_segment(text, watch_terms)
-        if not should_keep_segment(text, watch_terms, min_chars, is_jaga):
+        is_jaga, matched, relevance = score_segment(text, watch_terms, watch_stems)
+        if not should_keep_segment(text, watch_terms, min_chars, is_jaga, watch_stems):
             continue
 
         records.append(
@@ -708,11 +790,38 @@ def print_previews(segments: list[dict[str, Any]], preview_count: int) -> None:
         )
 
 
+def parse_hms_time(value: str) -> float:
+    text = value.strip()
+    parts = text.split(":")
+    if len(parts) == 3:
+        hours, minutes, seconds = parts
+        return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    if len(parts) == 2:
+        minutes, seconds = parts
+        return int(minutes) * 60 + float(seconds)
+    raise ValueError(f"Invalid time format (expected HH:MM:SS or MM:SS): {value!r}")
+
+
+def filter_cues_around_time(
+    cues: list[dict[str, Any]],
+    center_seconds: float,
+    window_seconds: float,
+) -> list[dict[str, Any]]:
+    lo = max(0.0, center_seconds - window_seconds)
+    hi = center_seconds + window_seconds
+    return [
+        c
+        for c in cues
+        if float(c["end_seconds"]) >= lo and float(c["start_seconds"]) <= hi
+    ]
+
+
 def process_video(
     conn,
     video: dict[str, Any],
     watch_terms: list[str],
     opts: argparse.Namespace,
+    watch_stems: list[str] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     video_id = video["video_id"]
     status = "segment_error"
@@ -722,6 +831,12 @@ def process_video(
 
     only_matching = getattr(opts, "only_matching_cues", False)
     window_secs = float(getattr(opts, "match_window_seconds", 120))
+    around_time = getattr(opts, "around_time", None)
+    around_window = float(getattr(opts, "around_window_seconds", 180))
+    matching_mode = "full"
+    hit_count = 0
+    win_count = 0
+    stems = watch_stems or []
 
     try:
         cues = get_cues_for_video(conn, video_id)
@@ -736,14 +851,49 @@ def process_video(
                     "transcript_status": status,
                     "segments_created": 0,
                     "jaga_related_segments": 0,
-                    "matching_mode": only_matching,
+                    "matching_mode": matching_mode,
+                    "match_hits": 0,
+                    "match_windows": 0,
                 },
                 [],
             )
 
+        if around_time:
+            center = parse_hms_time(around_time)
+            cues = filter_cues_around_time(cues, center, around_window)
+            only_matching = False
+            matching_mode = "around_time"
+            logger.info(
+                "%s: --around-time %s ±%gs: %d cue(s) in window",
+                video_id,
+                around_time,
+                around_window,
+                len(cues),
+            )
+            if not cues:
+                logger.warning("%s: no cues in around-time window", video_id)
+                update_video_status(conn, video_id, "segmented")
+                conn.commit()
+                return (
+                    {
+                        "video_id": video_id,
+                        "title": video.get("title"),
+                        "transcript_status": "segmented",
+                        "segments_created": 0,
+                        "jaga_related_segments": 0,
+                        "matching_mode": matching_mode,
+                        "around_time": around_time,
+                        "around_window_seconds": around_window,
+                        "match_hits": 0,
+                        "match_windows": 0,
+                    },
+                    [],
+                )
+
         if only_matching:
+            matching_mode = "only_matching_cues"
             cues, hit_count, win_count = filter_cues_by_matching_windows(
-                cues, watch_terms, window_secs
+                cues, watch_terms, window_secs, stems
             )
             logger.info(
                 "%s: --only-matching-cues: %d hit cue(s), %d merged window(s), "
@@ -767,9 +917,9 @@ def process_video(
                         "transcript_status": "segmented",
                         "segments_created": 0,
                         "jaga_related_segments": 0,
-                        "matching_mode": True,
-                        "match_hits": 0,
-                        "match_windows": 0,
+                        "matching_mode": matching_mode,
+                        "match_hits": hit_count,
+                        "match_windows": win_count,
                     },
                     [],
                 )
@@ -784,7 +934,7 @@ def process_video(
             cleanup,
         )
         segment_rows = build_segment_records(
-            groups, watch_terms, int(opts.min_chars), cleanup
+            groups, watch_terms, int(opts.min_chars), cleanup, stems
         )
 
         delete_existing_segments(conn, video_id)
@@ -821,8 +971,13 @@ def process_video(
         "transcript_status": status,
         "segments_created": segments_created,
         "jaga_related_segments": jaga_related,
-        "matching_mode": only_matching,
+        "matching_mode": matching_mode,
+        "match_hits": hit_count,
+        "match_windows": win_count,
     }
+    if around_time:
+        result["around_time"] = around_time
+        result["around_window_seconds"] = around_window
     return result, saved_segments
 
 
@@ -831,11 +986,14 @@ def build_summary(
     all_segments: list[dict[str, Any]],
     only_matching: bool = False,
     fast_cleanup: bool = False,
+    around_time: str | None = None,
 ) -> dict[str, Any]:
     total_chars = sum(s["char_count"] for s in all_segments)
     total_words = sum(s["word_count"] for s in all_segments)
     count = len(all_segments)
-    return {
+    match_hits = sum(int(r.get("match_hits") or 0) for r in results)
+    match_windows = sum(int(r.get("match_windows") or 0) for r in results)
+    summary: dict[str, Any] = {
         "checked_videos_count": len(results),
         "segmented_count": sum(r["transcript_status"] == "segmented" for r in results),
         "segment_error_count": sum(r["transcript_status"] == "segment_error" for r in results),
@@ -845,16 +1003,28 @@ def build_summary(
         ),
         "average_segment_chars": round(total_chars / count, 1) if count else 0,
         "average_segment_words": round(total_words / count, 1) if count else 0,
-        "matching_mode": only_matching,
+        "matching_mode": "only_matching_cues" if only_matching else "full",
+        "hit_cue_count": match_hits,
+        "merged_windows": match_windows,
         "fast_cleanup": fast_cleanup,
         "results": results,
     }
+    if around_time:
+        summary["matching_mode"] = "around_time"
+        summary["around_time"] = around_time
+    elif only_matching:
+        summary["matching_mode"] = "only_matching_cues"
+    if match_hits == 0 and only_matching and not around_time:
+        summary["segment_warning"] = (
+            "No watch-term hits in subtitles. Try full segment or manual around-time segment."
+        )
+    return summary
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        watch_terms = load_watch_terms()
+        watch_terms, watch_stems = load_watch_terms()
         conn = connect_db()
         all_segments: list[dict[str, Any]] = []
         try:
@@ -870,7 +1040,13 @@ def main(argv: list[str] | None = None) -> int:
                     "Found %d video(s) with transcript_status in (parsed, segmented)",
                     len(videos),
                 )
-            if args.only_matching_cues:
+            if args.around_time:
+                logger.info(
+                    "Mode: --around-time %s ±%ds (ignores --only-matching-cues)",
+                    args.around_time,
+                    args.around_window_seconds,
+                )
+            elif args.only_matching_cues:
                 logger.info(
                     "Mode: --only-matching-cues (window ±%ds)",
                     args.match_window_seconds,
@@ -882,7 +1058,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
             results = []
             for video in videos:
-                result, segments = process_video(conn, video, watch_terms, args)
+                result, segments = process_video(
+                    conn, video, watch_terms, args, watch_stems
+                )
                 results.append(result)
                 all_segments.extend(segments)
         finally:
@@ -912,8 +1090,9 @@ def main(argv: list[str] | None = None) -> int:
     summary = build_summary(
         results,
         all_segments,
-        only_matching=args.only_matching_cues,
+        only_matching=args.only_matching_cues and not args.around_time,
         fast_cleanup=args.fast_cleanup,
+        around_time=args.around_time,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     logger.info(

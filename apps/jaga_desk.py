@@ -53,6 +53,8 @@ from video_workflow import (  # noqa: E402
     resume_transcript_workflow,
     run_subprocess_and_finish_job,
     script_args_for_step,
+    search_transcript_cues_by_terms,
+    youtube_timestamp_url,
 )
 
 # ---------------------------------------------------------------------------
@@ -603,8 +605,17 @@ def _render_meta_row(icon: str, label: str, value: str) -> None:
     )
 
 
-def _transcript_chip(transcript_status: str) -> tuple[str, str]:
+def _transcript_chip(
+    transcript_status: str,
+    *,
+    segment_count: int = 0,
+    jaga_segment_count: int = 0,
+) -> tuple[str, str]:
     ts = transcript_status or "not_started"
+    if ts == "segmented" and segment_count == 0:
+        return ("Brak segmentów", "jd-ts-deferred")
+    if ts == "segmented" and segment_count > 0 and jaga_segment_count == 0:
+        return ("Segmenty bez Jaga", "jd-ts-deferred")
     if ts in TRANSCRIPT_STATUS_CHIP:
         return TRANSCRIPT_STATUS_CHIP[ts]
     if ts.endswith("_deferred"):
@@ -614,17 +625,62 @@ def _transcript_chip(transcript_status: str) -> tuple[str, str]:
     return (ts, "jd-ts-not_started")
 
 
-def _render_workflow_stepper(step_statuses: dict[str, str]) -> None:
+def _render_workflow_stepper(
+    step_statuses: dict[str, str],
+    step_labels: dict[str, str] | None = None,
+) -> None:
+    overrides = step_labels or {}
     parts: list[str] = []
     for key, _title in WORKFLOW_STEPS:
         state = step_statuses.get(key, "pending")
         icon = STEP_ICONS.get(state, "⬜")
-        label = STEP_LABELS.get(key, key)
+        label = overrides.get(key) or STEP_LABELS.get(key, key)
         css = STEP_CSS.get(state, "jd-wf-pending")
         parts.append(
             f'<span class="jd-wf-step {css}">{icon} {label}</span>'
         )
     ui.html("".join(parts)).classes("mt-2 flex-wrap")
+
+
+def _render_transcript_debug_panel(video_id: str, video_url: str | None) -> None:
+    with ui.expansion("Debug transcript search", icon="search", value=False).classes("w-full mt-2"):
+        results_box = ui.column().classes("w-full gap-1")
+
+        def run_search() -> None:
+            results_box.clear()
+            hits = search_transcript_cues_by_terms(video_id)
+            with results_box:
+                ui.label(f"Trafione cue: {len(hits)}").classes("jd-meta font-medium")
+                if not hits:
+                    ui.label(
+                        "Brak trafień dla fraz diagnostycznych w transcript_cues."
+                    ).classes("jd-meta italic")
+                    return
+                for hit in hits[:80]:
+                    terms = ", ".join(hit.get("matched_terms") or [])
+                    ts_range = f"{hit.get('start_time')} → {hit.get('end_time')}"
+                    snippet = (hit.get("text") or "")[:240]
+                    if len(hit.get("text") or "") > 240:
+                        snippet += "…"
+                    with ui.row().classes("w-full gap-2 items-start flex-wrap border-b pb-2 mb-2"):
+                        with ui.column().classes("gap-0 flex-1 min-w-0"):
+                            ui.label(f"{ts_range} · [{terms}]").classes("jd-meta font-medium")
+                            ui.label(snippet).classes("text-sm")
+                        yt = youtube_timestamp_url(
+                            video_url or "",
+                            float(hit.get("start_seconds") or 0),
+                        )
+                        if yt:
+                            ui.link("YouTube", yt, new_tab=True).classes("text-sm shrink-0")
+
+        ui.button(
+            "Search transcript terms",
+            icon="manage_search",
+            on_click=run_search,
+        ).props("outline dense color=grey-8")
+        ui.label(
+            "Szuka w transcript_cues: jagiell, jaga, masłow, białyst, transfer, …"
+        ).classes("jd-meta mt-1")
 
 
 def _render_discovery_output(job: dict[str, Any] | None) -> None:
@@ -680,6 +736,37 @@ def _render_last_job_output(job: dict[str, Any] | None) -> None:
         ).classes("jd-meta")
         if job.get("skip_reason"):
             ui.label(f"skip_reason: {job['skip_reason']}").classes("text-amber-800 text-sm mt-1")
+        dl = job.get("download_summary") or {}
+        if dl:
+            ui.label("Napisy:").classes("jd-meta font-bold mt-2")
+            ui.label(
+                f"selected_sub_lang: {dl.get('selected_sub_lang') or '—'}"
+            ).classes("jd-meta")
+            ui.label(
+                f"transcript_path: {dl.get('transcript_path') or '—'}"
+            ).classes("jd-meta")
+            files = dl.get("downloaded_files") or []
+            if files:
+                ui.label(f"downloaded_files ({len(files)}):").classes("jd-meta font-bold mt-1")
+                ui.label("\n".join(files)).classes("jd-job-out text-gray-700")
+            if dl.get("skipped_existing"):
+                ui.label("Użyto istniejącego VTT (bez ponownego pobierania).").classes(
+                    "text-amber-800 text-sm mt-1"
+                )
+        seg = job.get("segment_summary") or {}
+        if seg:
+            ui.label("Segmentacja:").classes("jd-meta font-bold mt-2")
+            ui.label(
+                f"matching_mode: {seg.get('matching_mode') or '—'} · "
+                f"hit cue count: {seg.get('hit_cue_count') if seg.get('hit_cue_count') is not None else '—'} · "
+                f"merged windows: {seg.get('merged_windows') if seg.get('merged_windows') is not None else '—'}"
+            ).classes("jd-meta")
+            ui.label(
+                f"segments_created_count: {seg.get('segments_created_count') if seg.get('segments_created_count') is not None else '—'} · "
+                f"jaga_related_segments_count: {seg.get('jaga_related_segments_count') if seg.get('jaga_related_segments_count') is not None else '—'}"
+            ).classes("jd-meta")
+            if seg.get("segment_warning"):
+                ui.label(str(seg["segment_warning"])).classes("text-amber-800 text-sm mt-1")
         if job.get("command"):
             ui.label("command:").classes("jd-meta font-bold mt-1")
             ui.label(job["command"]).classes("jd-job-out text-gray-700")
@@ -824,7 +911,9 @@ async def run_manual_step(
         ui.notify("Workflow paused — use Resume first.", type="warning")
         return
     hint = human_skip_for_manual(step, fresh)
-    label, script_args = script_args_for_step(video_id, step)
+    label, script_args = script_args_for_step(
+        video_id, step, force=(step == "subtitles")
+    )
     if hint:
         ui.notify(hint, type="warning")
     await run_video_step(ctx, video_id, step, script_args, label)
@@ -1138,8 +1227,10 @@ def build_videos_tab(ctx: AppContext) -> None:
     ) -> None:
         vid = video["video_id"]
         editorial = _video_editorial_status(video)
+        segment_count = int(video.get("segment_count") or 0)
+        jaga_segment_count = int(video.get("jaga_segment_count") or 0)
         running_step = running_job.get("step") if running_job else None
-        step_statuses = compute_step_statuses(video, running_step)
+        step_statuses, step_labels = compute_step_statuses(video, running_step)
         is_running = running_job is not None
         paused = is_workflow_paused(video)
         editorial_locked = is_editorial_inactive(video)
@@ -1157,7 +1248,11 @@ def build_videos_tab(ctx: AppContext) -> None:
         vs_label, vs_css = VIDEO_STATUS_CHIP.get(
             editorial, (editorial, "jd-ts-not_started")
         )
-        ts_label, ts_css = _transcript_chip(ts)
+        ts_label, ts_css = _transcript_chip(
+            ts,
+            segment_count=segment_count,
+            jaga_segment_count=jaga_segment_count,
+        )
         next_label, _, next_hint = determine_next_step(video)
         last_status = (last_job or {}).get("status") or "—"
 
@@ -1186,7 +1281,7 @@ def build_videos_tab(ctx: AppContext) -> None:
             )
 
             # --- Middle: workflow ---
-            _render_workflow_stepper(step_statuses)
+            _render_workflow_stepper(step_statuses, step_labels)
 
             if editorial_locked:
                 ui.label(EDITORIAL_STATUS_MESSAGES[editorial]).classes("jd-editorial-banner")
@@ -1300,6 +1395,8 @@ def build_videos_tab(ctx: AppContext) -> None:
                             "Przywróć do aktywnych",
                             on_click=lambda v=vid: set_video_status(v, "discovered"),
                         ).props("flat dense color=primary")
+
+            _render_transcript_debug_panel(vid, video.get("url"))
 
             _render_last_job_output(enrich_job(last_job) if last_job else None)
 

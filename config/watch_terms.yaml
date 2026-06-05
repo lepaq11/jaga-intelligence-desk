@@ -1,13 +1,24 @@
 watch_terms:
   - Jagiellonia
-  - Jaga
   - Jagiellonii
   - Jagiellonią
+  - Jagiellonię
+  - Jaga
   - Białystok
+  - Białymstoku
   - Bialystok
-  - Siemieniec
+  - białostocki
   - Masłowski
   - Maslowski
+  - Łukasz Masłowski
+  - Lukasz Maslowski
+  - Siemieniec
+  - Szymański
+  - Szymanski
+  - Płatek
+  - Platek
+  - dyrektor sportowy
+  - pion sportowy
   - Wojtuszek
   - Mazurek
   - Abramowicz
@@ -16,3 +27,11 @@ watch_terms:
   - Szmyt
   - Vital
   - Perchel
+
+# Prefix/stem roots (substring match after diacritic fold)
+watch_stems:
+  - jagiellon
+  - białyst
+  - bialyst
+  - masłow
+  - maslow
