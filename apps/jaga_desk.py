@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlencode
 
-from nicegui import run as nicegui_run
+from nicegui import app, run as nicegui_run
 from nicegui import ui
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -50,6 +50,7 @@ from video_workflow import (  # noqa: E402
     GEMINI_MISSING_MESSAGE,
     get_job_by_id,
     get_last_discovery_job,
+    get_last_job,
     get_running_discovery_job,
     get_running_job,
     human_skip_for_manual,
@@ -240,16 +241,91 @@ class WorkflowPollState:
     pending_labels: dict[int, str] = field(default_factory=dict)
 
 
+UI_STATE_BUCKET = "jaga_desk"
+DEFAULT_ACTIVE_TAB = "videos"
+DEFAULT_VIDEO_FILTERS: dict[str, Any] = {
+    "channel": "all",
+    "source_kind": "all",
+    "transcript_status": "all",
+    "video_status": "discovered",
+    "workflow_state": "all",
+    "search": "",
+    "published_after": "",
+    "published_before": "",
+    "only_jaga": False,
+    "only_claims": False,
+    "added_today": False,
+}
+
+
 @dataclass
 class AppContext:
     """Shared UI refs for cross-tab actions."""
     tabs: Any = None
     claims_tab: Any = None
+    videos_tab: Any = None
     video_input: Any = None
     refresh_claims: Callable[[], None] | None = None
     refresh_videos: Callable[[], None] | None = None
-    video_container: Any = None
+    refresh_video_list_fn: Callable[[], None] | None = None
+    refresh_discovery_bar_fn: Callable[[], None] | None = None
+    video_card_refresh: dict[str, Callable[[], None]] = field(default_factory=dict)
+    optimistic_running: set[str] = field(default_factory=set)
     workflow_poll: WorkflowPollState = field(default_factory=WorkflowPollState)
+    list_refresh_in_progress: bool = False
+
+
+def _ui_state() -> dict[str, Any]:
+    bucket = app.storage.user
+    if UI_STATE_BUCKET not in bucket:
+        bucket[UI_STATE_BUCKET] = {
+            "active_tab": DEFAULT_ACTIVE_TAB,
+            "video_filters": dict(DEFAULT_VIDEO_FILTERS),
+        }
+    state = bucket[UI_STATE_BUCKET]
+    if "video_filters" not in state:
+        state["video_filters"] = dict(DEFAULT_VIDEO_FILTERS)
+    return state
+
+
+def _persist_active_tab(ctx: AppContext) -> None:
+    if ctx.tabs is None:
+        return
+    tab_obj = ctx.tabs.value
+    if tab_obj is ctx.claims_tab:
+        _ui_state()["active_tab"] = "claims"
+    elif tab_obj is ctx.videos_tab:
+        _ui_state()["active_tab"] = "videos"
+    else:
+        _ui_state()["active_tab"] = "prompts"
+
+
+def refresh_video_card(ctx: AppContext, video_id: str, *, reason: str = "") -> None:
+    suffix = f" reason={reason}" if reason else ""
+    print(f"refresh_video_card({video_id}){suffix}")
+    refresher = ctx.video_card_refresh.get(video_id)
+    if refresher:
+        refresher()
+    else:
+        refresh_video_list(ctx, f"card missing {video_id}")
+
+
+def refresh_video_list(ctx: AppContext, reason: str) -> None:
+    print(f"refresh_video_list({reason})")
+    if ctx.list_refresh_in_progress:
+        print(f"refresh_video_list({reason}) skipped — already in progress")
+        return
+    if ctx.refresh_video_list_fn:
+        ctx.list_refresh_in_progress = True
+        try:
+            ctx.refresh_video_list_fn()
+        finally:
+            ctx.list_refresh_in_progress = False
+
+
+def refresh_discovery_bar(ctx: AppContext) -> None:
+    if ctx.refresh_discovery_bar_fn:
+        ctx.refresh_discovery_bar_fn()
 
 
 # ---------------------------------------------------------------------------
@@ -808,9 +884,57 @@ def _render_last_job_output(job: dict[str, Any] | None) -> None:
                 ui.label(job["stderr"]).classes("jd-job-out text-red-900")
 
 
-def _refresh_workflow_ui(ctx: AppContext) -> None:
-    if ctx.refresh_videos:
-        ctx.refresh_videos()
+def poll_workflow_jobs(ctx: AppContext) -> None:
+    """Timer callback: refresh only cards with running/finished jobs."""
+    mark_stale_running_jobs(30)
+    running_jobs = fetch_all_running_jobs()
+    current_ids = {int(j["job_id"]) for j in running_jobs}
+    prev_ids = set(ctx.workflow_poll.running_ids)
+    completed_tracked = prev_ids - current_ids
+
+    if not running_jobs and not completed_tracked:
+        print("timer tick skipped/no running jobs")
+        return
+
+    discovery_finished = False
+    discovery_running = False
+    videos_to_refresh: set[str] = set()
+
+    for job_id in completed_tracked:
+        label = ctx.workflow_poll.pending_labels.pop(job_id, None)
+        if not label:
+            continue
+        job = get_job_by_id(job_id)
+        if not job or job.get("status") == "running":
+            continue
+        print("timer detected finished job")
+        notify_type, message = finished_job_message(job, label)
+        ui.notify(message, type=notify_type)
+        vid = job.get("video_id") or ""
+        if vid == GLOBAL_VIDEO_ID:
+            discovery_finished = True
+        elif vid:
+            ctx.optimistic_running.discard(vid)
+            videos_to_refresh.add(vid)
+        if job.get("step") == "claims" and ctx.refresh_claims:
+            ctx.refresh_claims()
+
+    ctx.workflow_poll.running_ids = current_ids
+
+    for job in running_jobs:
+        vid = job.get("video_id") or ""
+        if vid == GLOBAL_VIDEO_ID:
+            discovery_running = True
+        elif vid:
+            videos_to_refresh.add(vid)
+
+    if discovery_running or discovery_finished:
+        refresh_discovery_bar(ctx)
+    if discovery_finished:
+        refresh_video_list(ctx, "discovery finished")
+
+    for video_id in videos_to_refresh:
+        refresh_video_card(ctx, video_id, reason="timer poll")
 
 
 def _register_running_job(ctx: AppContext, job_id: int, label: str) -> None:
@@ -834,34 +958,6 @@ async def _execute_job_subprocess(
     )
 
 
-def poll_workflow_jobs(ctx: AppContext) -> None:
-    """Timer callback: refresh UI while jobs run; notify when tracked jobs finish."""
-    mark_stale_running_jobs(30)
-    running_jobs = fetch_all_running_jobs()
-    current_ids = {int(j["job_id"]) for j in running_jobs}
-    prev_ids = set(ctx.workflow_poll.running_ids)
-    completed_tracked = prev_ids - current_ids
-
-    needs_refresh = bool(running_jobs) or bool(completed_tracked)
-
-    for job_id in completed_tracked:
-        label = ctx.workflow_poll.pending_labels.pop(job_id, None)
-        if not label:
-            continue
-        job = get_job_by_id(job_id)
-        if not job or job.get("status") == "running":
-            continue
-        notify_type, message = finished_job_message(job, label)
-        ui.notify(message, type=notify_type)
-        if job.get("step") == "claims" and ctx.refresh_claims:
-            ctx.refresh_claims()
-
-    ctx.workflow_poll.running_ids = current_ids
-
-    if needs_refresh:
-        _refresh_workflow_ui(ctx)
-
-
 async def run_video_step(
     ctx: AppContext,
     video_id: str,
@@ -869,12 +965,12 @@ async def run_video_step(
     script_args: list[str],
     label: str,
 ) -> None:
-    """Start job, refresh UI immediately, run subprocess in background (no await)."""
+    """Start job, refresh only this card, run subprocess in background (no await)."""
     mark_stale_running_jobs(30)
     ensure_workflow_jobs_table()
-    if get_running_job(video_id):
+    if get_running_job(video_id) or video_id in ctx.optimistic_running:
         ui.notify("Job already running for this video", type="warning")
-        _refresh_workflow_ui(ctx)
+        refresh_video_card(ctx, video_id, reason="duplicate job blocked")
         return
 
     blocked = gemini_step_blocked(step)
@@ -886,19 +982,20 @@ async def run_video_step(
     command_str = " ".join(cmd)
     job_id = create_job(video_id, step, command_str)
     _register_running_job(ctx, job_id, label)
+    ctx.optimistic_running.add(video_id)
     ui.notify(f"Started: {label} for {video_id}", type="info")
-    _refresh_workflow_ui(ctx)
+    refresh_video_card(ctx, video_id, reason="job started")
     await asyncio.sleep(0)
     asyncio.create_task(_execute_job_subprocess(job_id, cmd))
 
 
 async def run_global_discovery(ctx: AppContext) -> None:
-    """Start discovery job, refresh UI, subprocess in background."""
+    """Start discovery job, refresh discovery bar only, subprocess in background."""
     mark_stale_running_jobs(30)
     ensure_workflow_jobs_table()
     if get_running_discovery_job():
         ui.notify("Discovery już trwa", type="warning")
-        _refresh_workflow_ui(ctx)
+        refresh_discovery_bar(ctx)
         return
 
     cmd = [PYTHON, str(SCRIPTS_DIR / "discover_youtube.py")]
@@ -906,7 +1003,7 @@ async def run_global_discovery(ctx: AppContext) -> None:
     job_id = create_job(GLOBAL_VIDEO_ID, DISCOVER_STEP, command_str)
     _register_running_job(ctx, job_id, "Sprawdź nowe transmisje")
     ui.notify("Started: Sprawdź nowe transmisje", type="info")
-    _refresh_workflow_ui(ctx)
+    refresh_discovery_bar(ctx)
     await asyncio.sleep(0)
     asyncio.create_task(_execute_job_subprocess(job_id, cmd, step=DISCOVER_STEP))
 
@@ -1140,17 +1237,54 @@ def build_videos_tab(ctx: AppContext) -> None:
     for job in fetch_all_running_jobs():
         jid = int(job["job_id"])
         ctx.workflow_poll.running_ids.add(jid)
+        vid = job.get("video_id")
+        if vid and vid != GLOBAL_VIDEO_ID:
+            ctx.optimistic_running.add(vid)
+
+    saved_filters = _ui_state().setdefault("video_filters", dict(DEFAULT_VIDEO_FILTERS))
     channels = ["all"] + fetch_distinct_channels()
     t_statuses = [TRANSCRIPT_STATUS_ALL] + fetch_distinct_transcript_statuses()
-
     filter_flags: dict[str, bool] = {"added_today": False}
-    discovery_bar = ui.column().classes("w-full mb-3")
 
-    def render_discovery_bar() -> None:
-        discovery_bar.clear()
+    def _persist_filters() -> None:
+        saved_filters["channel"] = ch_sel.value or "all"
+        saved_filters["source_kind"] = sk_sel.value or "all"
+        saved_filters["transcript_status"] = ts_sel.value or TRANSCRIPT_STATUS_ALL
+        saved_filters["video_status"] = vs_sel.value or VIDEO_STATUS_DEFAULT
+        saved_filters["workflow_state"] = wf_sel.value or WORKFLOW_STATE_ALL
+        saved_filters["search"] = search_in.value or ""
+        saved_filters["published_after"] = pub_after_in.value or ""
+        saved_filters["published_before"] = pub_before_in.value or ""
+        saved_filters["only_jaga"] = bool(jaga_cb.value)
+        saved_filters["only_claims"] = bool(claims_cb.value)
+
+    def _filter_kwargs() -> dict[str, Any]:
+        added_today = filter_flags.pop("added_today", False)
+        return {
+            "channel": ch_sel.value or saved_filters.get("channel", "all"),
+            "source_kind": sk_sel.value or saved_filters.get("source_kind", "all"),
+            "transcript_status": ts_sel.value or saved_filters.get(
+                "transcript_status", TRANSCRIPT_STATUS_ALL
+            ),
+            "video_status": vs_sel.value or saved_filters.get(
+                "video_status", VIDEO_STATUS_DEFAULT
+            ),
+            "workflow_state": wf_sel.value or saved_filters.get(
+                "workflow_state", WORKFLOW_STATE_ALL
+            ),
+            "search": search_in.value or saved_filters.get("search", ""),
+            "only_jaga": bool(jaga_cb.value),
+            "only_claims": bool(claims_cb.value),
+            "published_after": pub_after_in.value or saved_filters.get("published_after", ""),
+            "published_before": pub_before_in.value or saved_filters.get("published_before", ""),
+            "added_today": added_today,
+        }
+
+    @ui.refreshable
+    def discovery_bar_panel() -> None:
         running = get_running_discovery_job()
         last = get_last_discovery_job()
-        with discovery_bar:
+        with ui.column().classes("w-full mb-3"):
             with ui.card().classes("w-full p-3"):
                 with ui.row().classes("items-center gap-3 flex-wrap w-full"):
                     async def _on_discover() -> None:
@@ -1174,37 +1308,63 @@ def build_videos_tab(ctx: AppContext) -> None:
                             "jd-meta"
                         )
                     gemini_ok = is_gemini_configured()
-                    gemini_cls = "text-green-700 font-medium" if gemini_ok else "text-amber-800 font-medium"
+                    gemini_cls = (
+                        "text-green-700 font-medium" if gemini_ok else "text-amber-800 font-medium"
+                    )
                     ui.label(
                         f"Gemini API: {'configured' if gemini_ok else 'missing'}"
                     ).classes(gemini_cls)
                 _render_discovery_output(last)
 
-    render_discovery_bar()
+    discovery_bar_panel()
+    ctx.refresh_discovery_bar_fn = discovery_bar_panel.refresh
 
     with ui.card().classes("w-full mb-4 p-4"):
         with ui.row().classes("items-end gap-3 flex-wrap"):
             ch_sel = ui.select(
                 {c: c if c != "all" else "Wszystkie kanały" for c in channels},
-                value="all", label="Kanał",
+                value=saved_filters.get("channel", "all"),
+                label="Kanał",
             ).classes("w-44")
-            sk_sel = ui.select(SOURCE_KIND_LABELS, value="all", label="Źródło").classes("w-32")
+            sk_sel = ui.select(
+                SOURCE_KIND_LABELS,
+                value=saved_filters.get("source_kind", "all"),
+                label="Źródło",
+            ).classes("w-32")
             ts_sel = ui.select(
                 {s: s if s != TRANSCRIPT_STATUS_ALL else "Wszystkie" for s in t_statuses},
-                value=TRANSCRIPT_STATUS_ALL, label="Transcript",
+                value=saved_filters.get("transcript_status", TRANSCRIPT_STATUS_ALL),
+                label="Transcript",
             ).classes("w-40")
             vs_sel = ui.select(
-                VIDEO_STATUS_LABELS, value=VIDEO_STATUS_DEFAULT, label="Status filmu"
+                VIDEO_STATUS_LABELS,
+                value=saved_filters.get("video_status", VIDEO_STATUS_DEFAULT),
+                label="Status filmu",
             ).classes("w-36")
-            wf_sel = ui.select(WORKFLOW_STATE_LABELS, value=WORKFLOW_STATE_ALL, label="Workflow").classes(
-                "w-40"
-            )
+            wf_sel = ui.select(
+                WORKFLOW_STATE_LABELS,
+                value=saved_filters.get("workflow_state", WORKFLOW_STATE_ALL),
+                label="Workflow",
+            ).classes("w-40")
             search_in = ui.input("Szukaj tytuł").props("clearable").classes("w-48")
+            search_in.set_value(saved_filters.get("search", ""))
             pub_after_in = ui.input("Opublikowano od (YYYYMMDD)").props("clearable").classes("w-44")
+            pub_after_in.set_value(saved_filters.get("published_after", ""))
             pub_before_in = ui.input("Opublikowano do (YYYYMMDD)").props("clearable").classes("w-44")
-            jaga_cb = ui.checkbox("Tylko Jaga")
-            claims_cb = ui.checkbox("Tylko claims")
-            ui.button("Odśwież", icon="refresh", on_click=lambda: refresh_videos()).props("color=primary")
+            pub_before_in.set_value(saved_filters.get("published_before", ""))
+            jaga_cb = ui.checkbox("Tylko Jaga", value=bool(saved_filters.get("only_jaga")))
+            claims_cb = ui.checkbox("Tylko claims", value=bool(saved_filters.get("only_claims")))
+            ui.button(
+                "Odśwież",
+                icon="refresh",
+                on_click=lambda: refresh_video_list(ctx, "manual refresh button"),
+            ).props("color=primary")
+
+        for widget in (
+            ch_sel, sk_sel, ts_sel, vs_sel, wf_sel,
+            search_in, pub_after_in, pub_before_in, jaga_cb, claims_cb,
+        ):
+            widget.on_value_change(lambda _e: _persist_filters())
 
         with ui.row().classes("gap-2 mt-2 flex-wrap"):
             def _preset(name: str) -> None:
@@ -1235,7 +1395,8 @@ def build_videos_tab(ctx: AppContext) -> None:
                     wf_sel.set_value("deferred")
                 elif name == "errors":
                     wf_sel.set_value("error")
-                refresh_videos()
+                _persist_filters()
+                refresh_video_list(ctx, f"preset {name}")
 
             for label, key in [
                 ("Aktywne", "active"),
@@ -1254,22 +1415,20 @@ def build_videos_tab(ctx: AppContext) -> None:
             ]:
                 ui.button(label, on_click=lambda k=key: _preset(k)).props("dense outline")
 
-    video_container = ui.column().classes("w-full gap-3")
-    ctx.video_container = video_container
-
-    def render_video_card(
-        video: dict[str, Any],
+    def render_video_card_content(
+        video_id: str,
         *,
         running_job: dict[str, Any] | None,
         last_job: dict[str, Any] | None,
+        video: dict[str, Any],
     ) -> None:
-        vid = video["video_id"]
+        vid = video_id
         editorial = _video_editorial_status(video)
         segment_count = int(video.get("segment_count") or 0)
         jaga_segment_count = int(video.get("jaga_segment_count") or 0)
         running_step = running_job.get("step") if running_job else None
         step_statuses, step_labels = compute_step_statuses(video, running_step)
-        is_running = running_job is not None
+        is_running = running_job is not None or vid in ctx.optimistic_running
         paused = is_workflow_paused(video)
         editorial_locked = is_editorial_inactive(video)
         workflow_locked = is_running or paused or editorial_locked
@@ -1297,7 +1456,6 @@ def build_videos_tab(ctx: AppContext) -> None:
         gemini_claims_blocked = not gemini_ok and next_label == "claims"
 
         with ui.card().classes(card_classes):
-            # --- Header ---
             with ui.row().classes("w-full justify-between gap-2 flex-wrap items-start"):
                 with ui.column().classes("gap-0 flex-1 min-w-0"):
                     ui.label(video.get("title") or vid).classes("jd-video-title")
@@ -1320,7 +1478,6 @@ def build_videos_tab(ctx: AppContext) -> None:
                 "🕒", "Dodano do bazy", format_discovered_at(video.get("discovered_at"))
             )
 
-            # --- Middle: workflow ---
             _render_workflow_stepper(step_statuses, step_labels)
 
             if editorial_locked:
@@ -1341,9 +1498,13 @@ def build_videos_tab(ctx: AppContext) -> None:
                     ui.spinner(size="sm")
                     ui.label(
                         f"Operacja trwa… Running: "
-                        f"{STEP_LABELS.get(running_step or '', running_step)} · "
+                        f"{STEP_LABELS.get(running_step or '', running_step or '…')} · "
                         f"Job #{running_job.get('job_id')}"
                     ).classes("jd-wf-running-banner")
+            elif is_running:
+                with ui.row().classes("items-center gap-2 mt-2"):
+                    ui.spinner(size="sm")
+                    ui.label("Operacja trwa…").classes("jd-wf-running-banner")
 
             with ui.row().classes("gap-4 mt-2 flex-wrap"):
                 _render_meta_row("🧩", "Segmenty", str(int(video.get("segment_count") or 0)))
@@ -1362,7 +1523,6 @@ def build_videos_tab(ctx: AppContext) -> None:
                     STEP_LABELS.get(next_label, next_label),
                 )
 
-            # --- Bottom: primary actions ---
             run_props = "color=primary"
             if workflow_locked or gemini_claims_blocked:
                 run_props += " disable"
@@ -1425,7 +1585,7 @@ def build_videos_tab(ctx: AppContext) -> None:
                     ui.button(
                         "Refresh status",
                         icon="refresh",
-                        on_click=lambda: refresh_videos(),
+                        on_click=lambda v=vid: refresh_video_card(ctx, v, reason="card refresh button"),
                     ).props("flat dense")
                 with ui.row().classes("gap-2 mt-2 flex-wrap"):
                     if editorial == "discovered":
@@ -1444,7 +1604,6 @@ def build_videos_tab(ctx: AppContext) -> None:
                         ).props("flat dense color=primary")
 
             _render_transcript_debug_panel(vid, video.get("url"))
-
             _render_last_job_output(enrich_job(last_job) if last_job else None)
 
     def _resume_workflow(video_id: str, info: dict[str, Any]) -> None:
@@ -1461,7 +1620,7 @@ def build_videos_tab(ctx: AppContext) -> None:
                     f"{video_id}: wznowiono claims na {count} segmencie(ach)",
                     type="positive",
                 )
-            refresh_videos()
+            refresh_video_card(ctx, video_id, reason="resume workflow")
         except Exception as exc:  # noqa: BLE001
             ui.notify(str(exc), type="negative")
 
@@ -1470,53 +1629,57 @@ def build_videos_tab(ctx: AppContext) -> None:
             update_video_editorial_status(video_id, status)
             label = EDITORIAL_NOTIFY_LABELS.get(status, status)
             ui.notify(f"Film {video_id}: {label}", type="positive")
-            refresh_videos()
+            current_filter = vs_sel.value or VIDEO_STATUS_DEFAULT
+            if current_filter != "all" and status != current_filter:
+                refresh_video_list(ctx, "editorial status filter mismatch")
+            else:
+                refresh_video_card(ctx, video_id, reason="editorial status")
         except Exception as exc:  # noqa: BLE001
             ui.notify(str(exc), type="negative")
 
-    def refresh_videos() -> None:
-        render_discovery_bar()
-        container = ctx.video_container
-        if container is None:
-            return
-        container.clear()
+    @ui.refreshable
+    def video_list_panel() -> None:
+        ctx.video_card_refresh.clear()
+        _persist_filters()
         try:
-            videos = fetch_videos(
-                channel=ch_sel.value or "all",
-                source_kind=sk_sel.value or "all",
-                transcript_status=ts_sel.value or TRANSCRIPT_STATUS_ALL,
-                video_status=vs_sel.value or VIDEO_STATUS_DEFAULT,
-                workflow_state=wf_sel.value or WORKFLOW_STATE_ALL,
-                search=search_in.value or "",
-                only_jaga=bool(jaga_cb.value),
-                only_claims=bool(claims_cb.value),
-                published_after=pub_after_in.value or "",
-                published_before=pub_before_in.value or "",
-                added_today=filter_flags.get("added_today", False),
-            )
-            filter_flags["added_today"] = False
+            videos = fetch_videos(**_filter_kwargs())
         except Exception as exc:  # noqa: BLE001
             ui.notify(str(exc), type="negative")
+            ui.label(f"Błąd ładowania listy: {exc}").classes("text-red-700")
             return
-        running_map = fetch_running_jobs_by_video()
-        video_ids = [v["video_id"] for v in videos]
-        last_jobs = fetch_last_jobs_by_video(video_ids)
-        with container:
+
+        with ui.column().classes("w-full gap-3"):
             ui.label(f"Filmy: {len(videos)}, limit {VIDEOS_LIMIT}").classes("text-xs text-gray-400")
             if not videos:
                 ui.label("Brak filmów dla filtrów.").classes("italic text-gray-400")
+                return
+
             for video in videos:
                 vid = video["video_id"]
-                render_video_card(
-                    video,
-                    running_job=running_map.get(vid),
-                    last_job=last_jobs.get(vid),
-                )
+
+                @ui.refreshable
+                def video_card_panel(vid=vid) -> None:
+                    fresh = fetch_video_by_id(vid)
+                    if not fresh:
+                        ui.label(f"Film {vid} niedostępny.").classes("jd-meta italic")
+                        return
+                    running_job = get_running_job(vid)
+                    last_job = get_last_job(vid)
+                    render_video_card_content(
+                        vid,
+                        running_job=running_job,
+                        last_job=last_job,
+                        video=fresh,
+                    )
+
+                video_card_panel()
+                ctx.video_card_refresh[vid] = video_card_panel.refresh
+
+    video_list_panel()
+    ctx.refresh_video_list_fn = video_list_panel.refresh
+    ctx.refresh_videos = lambda: refresh_video_list(ctx, "legacy refresh_videos")
 
     ui.timer(1.2, lambda: poll_workflow_jobs(ctx))
-
-    ctx.refresh_videos = refresh_videos
-    refresh_videos()
 
 
 # ---------------------------------------------------------------------------
@@ -1589,8 +1752,17 @@ def main_page() -> None:
 
     ctx.tabs = tabs
     ctx.claims_tab = claims_tab
+    ctx.videos_tab = videos_tab
 
-    with ui.tab_panels(tabs, value=claims_tab).classes("w-full"):
+    saved_tab = _ui_state().get("active_tab", DEFAULT_ACTIVE_TAB)
+    tab_by_key = {
+        "claims": claims_tab,
+        "videos": videos_tab,
+        "prompts": prompts_tab,
+    }
+    initial_tab = tab_by_key.get(saved_tab, videos_tab)
+
+    with ui.tab_panels(tabs, value=initial_tab).classes("w-full"):
         with ui.tab_panel(claims_tab):
             build_claims_tab(ctx)
         with ui.tab_panel(videos_tab):
@@ -1598,6 +1770,15 @@ def main_page() -> None:
         with ui.tab_panel(prompts_tab):
             build_prompts_tab()
 
+    tabs.on_value_change(lambda _e: _persist_active_tab(ctx))
+
 
 if __name__ in {"__main__", "__mp_main__"}:
-    ui.run(host="127.0.0.1", port=8080, title="Jaga Intelligence Desk", reload=False, show=False)
+    ui.run(
+        host="127.0.0.1",
+        port=8080,
+        title="Jaga Intelligence Desk",
+        reload=False,
+        show=False,
+        storage_secret="jaga-intelligence-desk-local-panel",
+    )
