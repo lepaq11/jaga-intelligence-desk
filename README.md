@@ -268,6 +268,18 @@ Czwarty krok pipeline'u. Skrypt pobiera filmy z `transcript_status = 'parsed'`,
 opcjonalnie skraca bloki sponsorowe na początku segmentu, ocenia segmenty
 wobec `config/watch_terms.yaml` i zapisuje wynik do `transcript_segments`.
 
+**Disambiguation nazwisk:** pojedyncze nazwiska w `watch_terms.yaml` (np. *Szymański*,
+*Masłowski*, nazwiska zawodników) mogą dawać false positives — inny piłkarz / reprezentacja
+vs osoba z Jagiellonii. Moduł `scripts/term_disambiguation.py` stosuje reguły:
+
+- samo nazwisko → słaby sygnał (+1), **nie** oznacza segmentu jako Jaga-related bez kontekstu;
+- pełne imię+nazwisko (np. *Maciej Szymański*) → mocny sygnał;
+- nazwisko + kontekst Jagiellonii (Białystok, pion sportowy, dyrektor sportowy, …) → mocny sygnał;
+- nazwisko + negatywny kontekst (Legia, reprezentacja, kadra, piłkarz, …) bez Jagi → pomijane.
+
+W GUI **Debug transcript search** przy takim trafieniu pojawia ostrzeżenie:
+*Ambiguous surname match — requires Jaga context.*
+
 ```bash
 python scripts/segment_transcript.py --limit 3
 python scripts/segment_transcript.py --limit 3 --preview 10
@@ -350,9 +362,18 @@ sqlite3 data/jaga.sqlite "SELECT COUNT(*) FROM transcript_segments WHERE is_jaga
 
 ### 8. Ekstrakcja claims (etap 5)
 
-Piąty krok pipeline'u. Skrypt wybiera segmenty `is_jaga_related = 1` oraz
-`relevance_score >= min-score` (domyślnie 5), buduje prompt z `relevant_excerpt`,
-parsuje odpowiedź JSON modelu i zapisuje claims do `transcript_claims`.
+Piąty krok pipeline'u. Skrypt wybiera segmenty `is_jaga_related = 1` w statusie
+`pending` / `claim_error`, buduje prompt z `relevant_excerpt`, parsuje odpowiedź JSON
+modelu i zapisuje claims do `transcript_claims`.
+
+**Próg `relevance_score`:**
+
+- **Batch** (bez `--video-id`): `--min-score N` (domyślnie **5**) — tylko segmenty
+  z `relevance_score >= N`.
+- **Per-video** (`--video-id`, w tym **Extract Gemini** z GUI): **wszystkie** pending
+  segmenty Jaga-related, **niezależnie od score** — użytkownik świadomie wybrał film.
+- Gdy w batch wszystkie segmenty Jaga są poniżej progu, JSON zawiera ostrzeżenie:
+  `Jaga segments found, but below extraction min_score.`
 
 Pole **`quote`** w claimie to oczyszczony fragment wypowiedzi z transkrypcji (nie krótki
 cytat tweetowy) — szablon promptu w `config/prompts/extract_claims.md`; w bazie obcinany
@@ -379,8 +400,8 @@ python scripts/extract_claims.py --video-id at8BbLJQ-PQ --limit 10 --provider ge
 Parametry:
 
 - `--limit N` — ile segmentów przetworzyć (domyślnie 5; dla Gemini zalecane `--limit 3` lub `--limit 1` na start).
-- `--video-id ID` — wybieraj segmenty tylko z tego filmu (działa z `--dry-run`, `--mock` i `--provider gemini`; bez flagi — globalny wybór z całej bazy).
-- `--min-score N` — minimalny `relevance_score` segmentu (domyślnie 5).
+- `--video-id ID` — tylko ten film; **ignoruje `--min-score`** (wszystkie pending Jaga-related). Używane przez GUI **Extract Gemini**.
+- `--min-score N` — próg `relevance_score` w trybie batch (domyślnie 5); przy `--video-id` nie stosowany.
 - `--dry-run` — wybiera segmenty i buduje prompty, **nic nie zapisuje** do bazy.
 - `--mock` — alias `--provider mock`; testowy zapis claims bez API.
 - `--provider mock|gemini` — mock lub realny Gemini.
@@ -390,7 +411,32 @@ Parametry:
 
 #### Gemini provider
 
-Klucz API czytany ze zmiennej środowiskowej `GEMINI_API_KEY` (nie commituj `.env` ani kluczy):
+Klucz API czytany ze zmiennej środowiskowej `GEMINI_API_KEY`. **Nie commituj** klucza
+(plik `.env` jest w `.gitignore`).
+
+**Panel NiceGUI** (`python apps/jaga_desk.py`) ładuje `.env` z katalogu projektu przy
+starcie (`python-dotenv`). Subprocessy workflow dziedziczą `os.environ`, więc
+**Extract Gemini** z GUI widzi ten sam klucz co terminal po `export`.
+
+Utwórz plik `.env` w katalogu głównym repozytorium:
+
+```bash
+# .env — nie commituj (jest w .gitignore)
+GEMINI_API_KEY=your_api_key_here
+```
+
+Alternatywnie w shellu przed uruchomieniem panelu:
+
+```bash
+export GEMINI_API_KEY="..."
+python apps/jaga_desk.py
+```
+
+W zakładce **Videos** status **Gemini API: configured / missing** pokazuje, czy klucz
+jest dostępny. Bez klucza **Extract Gemini** jest zablokowany, a **Run next step** nie
+tworzy joba błędu — pokazuje komunikat o braku `GEMINI_API_KEY`.
+
+Ręczne uruchomienie skryptu (poza GUI):
 
 ```bash
 export GEMINI_API_KEY="..."
@@ -672,10 +718,26 @@ materiałami:
 
 | Kanał | Źródła | Uwagi |
 |-------|--------|--------|
-| Meczyki, Kanał Sportowy, Prawda Futbolu | `streams` | live/podcasty, wyższy `max_latest` |
+| Meczyki, Kanał Sportowy, Prawda Futbolu | `streams` | live/podcasty, wyższy `max_latest` — **preferowane** |
 | Weszło TV, Tetrycy | `streams` + `videos` | obie sekcje, umiarkowane limity |
-| TVP Sport, Ćwiąkała, Przegląd, Polsat, PLangier, 365 dni, Superesa | `videos` | redakcja / uploady, niższy `max_latest` |
+| Ćwiąkała, Przegląd, Polsat, PLangier, 365 dni, Superesa | `videos` | redakcja / uploady, niższy `max_latest` |
+| TVP Sport | `videos`, `active: false` | wyłączony — zbyt dużo ogólnego szumu (reprezentacja, skróty, inne dyscypliny) |
 | Sport.pl | `videos`, `active: false` | wyłączony na start |
+
+Kanały masowe / newsowe (np. TVP Sport) można tymczasowo **wyłączyć** (`active: false`),
+gdy generują za dużo szumu. Na tym etapie preferujemy **streamy i formaty publicystyczne**,
+gdzie realnie pojawiają się dłuższe fragmenty o Jagiellonii.
+
+Istniejące filmy wyłączonego kanału można ukryć z aktywnej kolejki (bez usuwania rekordów):
+
+```bash
+python scripts/hide_channel_videos.py --channel "TVP Sport"
+# lub SQL:
+# UPDATE videos SET status='ignored' WHERE channel_name='TVP Sport';
+```
+
+To ustawia tylko `videos.status`; `transcript_cues`, `transcript_segments` i
+`transcript_claims` pozostają nietknięte.
 
 Pole `priority` w YAML służy do dokumentacji redakcyjnej (skrypty discovery
 używają `active` i `sources[].max_latest`).

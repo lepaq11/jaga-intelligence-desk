@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from common import CONFIG_DIR, connect_db, resolve_db_path, setup_logging
+from term_disambiguation import segment_has_strong_operational_terms
 
 PROMPT_TEMPLATE_PATH = CONFIG_DIR / "prompts" / "extract_claims.md"
 
@@ -30,6 +31,7 @@ GEMINI_API_KEY_MISSING_MSG = (
 
 DEFAULT_LIMIT = 5
 DEFAULT_MIN_SCORE = 5
+GUI_PER_VIDEO_MIN_SCORE = 2
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 DEFAULT_GEMINI_TEMPERATURE = 0.2
 MAX_CLAIMS_PER_SEGMENT = 3
@@ -68,6 +70,12 @@ Może zawierać:
 
 Twoje zadanie:
 Wyciągnij z fragmentu maksymalnie 3 wartościowe redakcyjnie claims dotyczące Jagiellonii Białystok, jej zawodników, trenerów, dyrektorów, transferów, sytuacji organizacyjnej, finansów, Ekstraklasy lub kontekstu sportowego.
+
+OSOBY DECYZYJNE I OPERACYJNE:
+Wzmianki o osobach decyzyjnych Jagiellonii — m.in. Szymański, Masłowski, Siemieniec, Płatek —
+mogą być claimem, jeśli dotyczą: struktury klubu, pionu sportowego, transferów, budżetu,
+wyboru dyrektora sportowego, odpowiedzialności za okienko transferowe lub skautingu.
+Nie pomijaj takich wątków tylko dlatego, że brakuje nazwiska zawodnika na boisku.
 
 Nie wymyślaj faktów.
 Nie przypisuj wypowiedzi konkretnej osobie, jeśli segment tego nie potwierdza.
@@ -185,7 +193,15 @@ def resolve_provider(args: argparse.Namespace) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Extract editorial claims from segments.")
     parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
-    parser.add_argument("--min-score", type=int, default=DEFAULT_MIN_SCORE)
+    parser.add_argument(
+        "--min-score",
+        type=int,
+        default=DEFAULT_MIN_SCORE,
+        help=(
+            "Minimum relevance_score (default: 5). GUI per-video uses "
+            f"{GUI_PER_VIDEO_MIN_SCORE}; batch default stays {DEFAULT_MIN_SCORE}."
+        ),
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -236,6 +252,7 @@ def get_candidate_segments(
     limit: int,
     video_id: str | None = None,
 ) -> list[dict[str, Any]]:
+    """Select pending jaga-related segments with relevance_score >= min_score."""
     sql = """
         SELECT
           s.segment_id,
@@ -269,6 +286,29 @@ def get_candidate_segments(
     return [dict(row) for row in cur.fetchall()]
 
 
+def count_pending_jaga_segments(
+    conn,
+    *,
+    min_score: int,
+    video_id: str | None = None,
+) -> dict[str, int]:
+    """Count pending jaga segments total and those meeting min_score (batch filter)."""
+    base_sql = """
+        SELECT COUNT(*) FROM transcript_segments s
+        WHERE s.is_jaga_related = 1
+          AND COALESCE(s.claims_status, 'pending') IN ('pending', 'claim_error')
+    """
+    params: list[Any] = []
+    if video_id:
+        base_sql += " AND s.video_id = ?"
+        params.append(video_id)
+    total = int(conn.execute(base_sql, params).fetchone()[0])
+    above_sql = base_sql + " AND s.relevance_score >= ?"
+    above_params = [*params, min_score]
+    above = int(conn.execute(above_sql, above_params).fetchone()[0])
+    return {"total_pending": total, "above_min_score": above}
+
+
 def video_id_filter_value(args: argparse.Namespace) -> str | None:
     raw = getattr(args, "video_id", None)
     if not raw:
@@ -289,6 +329,9 @@ def parse_matched_terms(raw: Any) -> list[str]:
     except (json.JSONDecodeError, TypeError):
         pass
     return [t.strip() for t in str(raw).split(",") if t.strip()]
+
+
+NO_CLAIMS_OPERATIONAL_NOTE = "Segment selected but model returned no claims."
 
 
 def normalize_term(term: str) -> str:
@@ -712,6 +755,12 @@ def process_segment(
     }
 
 
+def _append_no_claims_note(result: dict[str, Any], segment: dict[str, Any]) -> dict[str, Any]:
+    if result.get("claims_status") == "no_claims" and segment_has_strong_operational_terms(segment):
+        result["no_claims_note"] = NO_CLAIMS_OPERATIONAL_NOTE
+    return result
+
+
 def process_segment_dry_run(segment: dict[str, Any]) -> dict[str, Any]:
     return {
         "segment_id": segment["segment_id"],
@@ -736,16 +785,32 @@ def print_prompt_previews(segments: list[dict[str, Any]], count: int) -> None:
         )
 
 
-def build_summary(results: list[dict[str, Any]], args: argparse.Namespace) -> dict[str, Any]:
+def build_summary(
+    results: list[dict[str, Any]],
+    args: argparse.Namespace,
+    *,
+    jaga_stats: dict[str, int] | None = None,
+    jaga_below_min_score_warning: str | None = None,
+) -> dict[str, Any]:
+    video_filter = video_id_filter_value(args)
     summary: dict[str, Any] = {
         "checked_segments_count": len(results),
         "processed_segments_count": sum(r["claims_status"] == "processed" for r in results),
         "no_claims_segments_count": sum(r["claims_status"] == "no_claims" for r in results),
         "claim_error_count": sum(r["claims_status"] == "claim_error" for r in results),
         "claims_created_count": sum(r["claims_created"] for r in results),
-        "video_id_filter": video_id_filter_value(args),
+        "video_id_filter": video_filter,
+        "min_score": args.min_score,
+        "min_score_applied": None if video_filter else args.min_score,
         "results": results,
     }
+    if jaga_stats:
+        summary["pending_jaga_segments_total"] = jaga_stats.get("total_pending", 0)
+        summary["pending_jaga_segments_above_min_score"] = jaga_stats.get(
+            "above_min_score", 0
+        )
+    if jaga_below_min_score_warning:
+        summary["jaga_below_min_score_warning"] = jaga_below_min_score_warning
     if args.dry_run:
         summary["provider"] = "dry-run"
     elif args.provider:
@@ -784,16 +849,26 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             video_filter = video_id_filter_value(args)
+            jaga_stats = count_pending_jaga_segments(
+                conn, min_score=args.min_score, video_id=video_filter
+            )
             segments = get_candidate_segments(
                 conn, args.min_score, args.limit, video_id=video_filter
             )
+            jaga_warning: str | None = None
+            if (
+                not segments
+                and not video_filter
+                and jaga_stats["total_pending"] > 0
+                and jaga_stats["above_min_score"] == 0
+            ):
+                jaga_warning = "Jaga segments found, but below extraction min_score."
             if video_filter:
                 logger.info(
                     "Selected %d candidate segment(s) for video_id=%s "
-                    "(min_score=%d, limit=%d)",
+                    "(per-video: all pending jaga-related, limit=%d)",
                     len(segments),
                     video_filter,
-                    args.min_score,
                     args.limit,
                 )
             else:
@@ -803,6 +878,8 @@ def main(argv: list[str] | None = None) -> int:
                     args.min_score,
                     args.limit,
                 )
+            if jaga_warning:
+                logger.warning(jaga_warning)
             print_prompt_previews(segments, int(args.preview_prompts))
 
             if args.dry_run:
@@ -817,7 +894,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(error_payload(args, str(exc)), ensure_ascii=False, indent=2))
         return 1
 
-    summary = build_summary(results, args)
+    summary = build_summary(
+        results,
+        args,
+        jaga_stats=jaga_stats,
+        jaga_below_min_score_warning=jaga_warning,
+    )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     logger.info(
         "Done: %d checked, %d processed, %d no_claims, %d errors, %d claims",

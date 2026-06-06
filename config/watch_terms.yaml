@@ -1,3 +1,10 @@
+# Watch terms for transcript segmentation / Jaga-related scoring.
+#
+# Disambiguation: pojedyncze nazwiska (np. Szymański, Masłowski) mogą dawać false positives
+# w kontekście innych klubów / reprezentacji. Dla takich osób stosujemy pełne imię+nazwisko
+# albo nazwisko + kontekst Jagiellonii (Białystok, pion sportowy, dyrektor sportowy, …).
+# Logika: scripts/term_disambiguation.py
+
 watch_terms:
   - Jagiellonia
   - Jagiellonii
@@ -12,13 +19,23 @@ watch_terms:
   - Maslowski
   - Łukasz Masłowski
   - Lukasz Maslowski
-  - Siemieniec
+  - Maciej Szymański
+  - Maciej Szymanski
   - Szymański
   - Szymanski
+  - Siemieniec
+  - Adrian Siemieniec
   - Płatek
   - Platek
   - dyrektor sportowy
   - pion sportowy
+  - prezes
+  - zarząd
+  - rada nadzorcza
+  - budżet
+  - okienko transferowe
+  - skauting
+  - transfer
   - Wojtuszek
   - Mazurek
   - Abramowicz

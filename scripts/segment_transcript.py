@@ -21,6 +21,7 @@ from difflib import SequenceMatcher
 from typing import Any
 
 from common import CONFIG_DIR, connect_db, load_yaml, setup_logging
+from term_disambiguation import has_jaga_watch_terms, score_jaga_segment
 
 logger = setup_logging("segment_transcript")
 
@@ -586,11 +587,7 @@ def has_watch_terms(
     watch_terms: list[str],
     watch_stems: list[str] | None = None,
 ) -> bool:
-    if any(term_in_text(term, text) for term in watch_terms):
-        return True
-    if watch_stems:
-        return any(stem_in_text(stem, text) for stem in watch_stems)
-    return False
+    return has_jaga_watch_terms(text, watch_terms, watch_stems)
 
 
 def score_segment(
@@ -598,31 +595,7 @@ def score_segment(
     watch_terms: list[str],
     watch_stems: list[str] | None = None,
 ) -> tuple[int, list[str], int]:
-    matched: list[str] = []
-    score = 0
-
-    for term in watch_terms:
-        if not term_in_text(term, text):
-            continue
-        matched.append(term)
-        key = normalize_for_compare(term)
-        if key in HIGH_RELEVANCE_TERMS:
-            score += 3
-        else:
-            score += 2
-
-    if watch_stems:
-        for stem in watch_stems:
-            if stem_in_text(stem, text) and stem not in matched:
-                matched.append(stem)
-                key = normalize_for_compare(stem)
-                if key.startswith("jagiell") or key.startswith("bialyst") or key == "jaga":
-                    score += 3
-                else:
-                    score += 2
-
-    is_jaga = 1 if matched else 0
-    return is_jaga, matched, min(score, 10)
+    return score_jaga_segment(text, watch_terms, watch_stems)
 
 
 def filter_cues_by_matching_windows(

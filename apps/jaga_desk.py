@@ -21,6 +21,10 @@ CONFIG_DIR = PROJECT_ROOT / "config"
 PROMPT_PATH = CONFIG_DIR / "prompts" / "extract_claims.md"
 PYTHON = sys.executable
 
+from dotenv import load_dotenv
+
+load_dotenv(PROJECT_ROOT / ".env")
+
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
@@ -41,12 +45,15 @@ from video_workflow import (  # noqa: E402
     fetch_last_jobs_by_video,
     fetch_running_jobs_by_video,
     finished_job_message,
+    gemini_step_blocked,
     get_deferred_ui,
+    GEMINI_MISSING_MESSAGE,
     get_job_by_id,
     get_last_discovery_job,
     get_running_discovery_job,
     get_running_job,
     human_skip_for_manual,
+    is_gemini_configured,
     is_workflow_paused,
     mark_stale_running_jobs,
     resume_claims_workflow,
@@ -569,7 +576,6 @@ def _video_aggregate_select() -> str:
             COUNT(DISTINCT c.claim_id) AS claim_count,
             MAX(c.created_at) AS last_claim_at,
             SUM(CASE WHEN s.is_jaga_related = 1
-                AND COALESCE(s.relevance_score, 0) >= 5
                 AND COALESCE(s.claims_status, 'pending') = 'pending'
                 THEN 1 ELSE 0 END) AS pending_claim_segments,
             SUM(CASE WHEN s.is_jaga_related = 1
@@ -665,6 +671,8 @@ def _render_transcript_debug_panel(video_id: str, video_url: str | None) -> None
                     with ui.row().classes("w-full gap-2 items-start flex-wrap border-b pb-2 mb-2"):
                         with ui.column().classes("gap-0 flex-1 min-w-0"):
                             ui.label(f"{ts_range} · [{terms}]").classes("jd-meta font-medium")
+                            for warn in hit.get("match_warnings") or []:
+                                ui.label(warn).classes("text-amber-700 text-xs")
                             ui.label(snippet).classes("text-sm")
                         yt = youtube_timestamp_url(
                             video_url or "",
@@ -767,6 +775,26 @@ def _render_last_job_output(job: dict[str, Any] | None) -> None:
             ).classes("jd-meta")
             if seg.get("segment_warning"):
                 ui.label(str(seg["segment_warning"])).classes("text-amber-800 text-sm mt-1")
+        cl = job.get("claims_summary") or {}
+        if cl:
+            ui.label("Claims extraction:").classes("jd-meta font-bold mt-2")
+            ui.label(
+                f"checked_segments: {cl.get('checked_segments_count') if cl.get('checked_segments_count') is not None else '—'} · "
+                f"claims_created: {cl.get('claims_created_count') if cl.get('claims_created_count') is not None else '—'}"
+            ).classes("jd-meta")
+            applied = cl.get("min_score_applied")
+            if applied is None and cl.get("min_score") is not None:
+                ui.label(
+                    "min_score: per-video (all pending jaga-related segments)"
+                ).classes("jd-meta")
+            else:
+                ui.label(
+                    f"min_score applied: {applied if applied is not None else '—'}"
+                ).classes("jd-meta")
+            if cl.get("jaga_below_min_score_warning"):
+                ui.label(str(cl["jaga_below_min_score_warning"])).classes(
+                    "text-amber-800 text-sm mt-1"
+                )
         if job.get("command"):
             ui.label("command:").classes("jd-meta font-bold mt-1")
             ui.label(job["command"]).classes("jd-job-out text-gray-700")
@@ -847,6 +875,11 @@ async def run_video_step(
     if get_running_job(video_id):
         ui.notify("Job already running for this video", type="warning")
         _refresh_workflow_ui(ctx)
+        return
+
+    blocked = gemini_step_blocked(step)
+    if blocked:
+        ui.notify(blocked, type="warning")
         return
 
     cmd = [PYTHON, str(SCRIPTS_DIR / script_args[0]), *script_args[1:]]
@@ -1140,6 +1173,11 @@ def build_videos_tab(ctx: AppContext) -> None:
                         ui.label(f"Ostatnie discovery: {last.get('status') or '—'}").classes(
                             "jd-meta"
                         )
+                    gemini_ok = is_gemini_configured()
+                    gemini_cls = "text-green-700 font-medium" if gemini_ok else "text-amber-800 font-medium"
+                    ui.label(
+                        f"Gemini API: {'configured' if gemini_ok else 'missing'}"
+                    ).classes(gemini_cls)
                 _render_discovery_output(last)
 
     render_discovery_bar()
@@ -1255,6 +1293,8 @@ def build_videos_tab(ctx: AppContext) -> None:
         )
         next_label, _, next_hint = determine_next_step(video)
         last_status = (last_job or {}).get("status") or "—"
+        gemini_ok = is_gemini_configured()
+        gemini_claims_blocked = not gemini_ok and next_label == "claims"
 
         with ui.card().classes(card_classes):
             # --- Header ---
@@ -1324,7 +1364,7 @@ def build_videos_tab(ctx: AppContext) -> None:
 
             # --- Bottom: primary actions ---
             run_props = "color=primary"
-            if workflow_locked:
+            if workflow_locked or gemini_claims_blocked:
                 run_props += " disable"
 
             def _next_step_handler(v: dict[str, Any] = video) -> Any:
@@ -1348,6 +1388,8 @@ def build_videos_tab(ctx: AppContext) -> None:
 
             if paused and not editorial_locked:
                 ui.label("Run next step wymaga Resume.").classes("text-xs text-amber-700 mt-1")
+            if gemini_claims_blocked and not editorial_locked:
+                ui.label(GEMINI_MISSING_MESSAGE).classes("text-xs text-amber-700 mt-1")
 
             def _manual_handler(v: dict[str, Any], workflow_step: str) -> Any:
                 async def _run() -> None:
@@ -1374,7 +1416,12 @@ def build_videos_tab(ctx: AppContext) -> None:
                     ui.button(
                         "Extract Gemini",
                         on_click=_manual_handler(video, "claims"),
-                    ).props(f"{adv} color=purple")
+                    ).props(
+                        f"{adv} color=purple"
+                        + (" disable" if not gemini_ok else "")
+                    )
+                    if not gemini_ok:
+                        ui.label(GEMINI_MISSING_MESSAGE).classes("jd-meta w-full")
                     ui.button(
                         "Refresh status",
                         icon="refresh",

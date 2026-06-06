@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import traceback
@@ -10,6 +11,11 @@ from pathlib import Path
 from typing import Any
 
 from common import connect_db
+
+GEMINI_API_KEY_ENV = "GEMINI_API_KEY"
+GEMINI_MISSING_MESSAGE = (
+    "GEMINI_API_KEY missing. Add it to .env or export it before starting panel."
+)
 
 WORKFLOW_STEPS = (
     ("discovery", "Discovery"),
@@ -337,6 +343,12 @@ def enrich_job(job: dict[str, Any] | None) -> dict[str, Any] | None:
         enriched["segment_summary"] = segment_summary_from_stdout(
             enriched.get("stdout") or ""
         )
+    if enriched.get("step") == "claims" or (
+        payload and "checked_segments_count" in payload
+    ):
+        enriched["claims_summary"] = claims_summary_from_stdout(
+            enriched.get("stdout") or ""
+        )
     return enriched
 
 
@@ -390,15 +402,31 @@ def classify_job_result(
     payload = parse_stdout_json(stdout)
     skip_reason = None
     if payload:
+        jaga_warning = payload.get("jaga_below_min_score_warning")
+        if isinstance(jaga_warning, str) and jaga_warning.strip():
+            return "skipped", jaga_warning.strip(), jaga_warning.strip()
         skip_reason = payload.get("skip_reason")
         if isinstance(skip_reason, str):
             skip_reason = skip_reason.strip() or None
         checked = payload.get("checked_videos_count")
+        if checked is None:
+            checked = payload.get("checked_segments_count")
         if checked == 0 or skip_reason:
             msg = f"Skipped: {skip_reason}" if skip_reason else "Skipped: no work performed"
             return "skipped", msg, skip_reason
 
     return "success", None, None
+
+
+def is_gemini_configured() -> bool:
+    return bool(os.environ.get(GEMINI_API_KEY_ENV, "").strip())
+
+
+def gemini_step_blocked(step: str) -> str | None:
+    """Return user message if Gemini step cannot run (never log the key)."""
+    if step == "claims" and not is_gemini_configured():
+        return GEMINI_MISSING_MESSAGE
+    return None
 
 
 def run_subprocess_and_finish_job(
@@ -414,6 +442,7 @@ def run_subprocess_and_finish_job(
         result = subprocess.run(
             cmd,
             cwd=str(cwd),
+            env=os.environ.copy(),
             capture_output=True,
             text=True,
             timeout=timeout_seconds,
@@ -780,6 +809,8 @@ def search_transcript_cues_by_terms(
     limit: int = 200,
 ) -> list[dict[str, Any]]:
     """Search raw transcript_cues for debug terms (no Gemini, read-only)."""
+    from term_disambiguation import debug_term_match
+
     search_terms = list(terms or DEBUG_TRANSCRIPT_TERMS)
     conn = connect_db()
     try:
@@ -799,10 +830,18 @@ def search_transcript_cues_by_terms(
     for row in rows:
         cue = dict(row)
         text = cue.get("text") or ""
-        matched = [t for t in search_terms if _debug_term_matches(t, text)]
+        matched: list[str] = []
+        warnings: list[str] = []
+        for t in search_terms:
+            ok, warning = debug_term_match(t, text)
+            if not ok:
+                continue
+            matched.append(t)
+            if warning and warning not in warnings:
+                warnings.append(warning)
         if not matched:
             continue
-        hits.append({**cue, "matched_terms": matched})
+        hits.append({**cue, "matched_terms": matched, "match_warnings": warnings})
         if len(hits) >= limit:
             break
     return hits
@@ -814,6 +853,21 @@ def youtube_timestamp_url(url: str, start_seconds: float) -> str:
         return ""
     sep = "&" if "?" in base else "?"
     return f"{base}{sep}t={int(start_seconds)}"
+
+
+def claims_summary_from_stdout(stdout: str) -> dict[str, Any]:
+    payload = parse_stdout_json(stdout) or {}
+    return {
+        "checked_segments_count": payload.get("checked_segments_count"),
+        "claims_created_count": payload.get("claims_created_count"),
+        "min_score": payload.get("min_score"),
+        "min_score_applied": payload.get("min_score_applied"),
+        "pending_jaga_segments_total": payload.get("pending_jaga_segments_total"),
+        "pending_jaga_segments_above_min_score": payload.get(
+            "pending_jaga_segments_above_min_score"
+        ),
+        "jaga_below_min_score_warning": payload.get("jaga_below_min_score_warning"),
+    }
 
 
 def segment_summary_from_stdout(stdout: str) -> dict[str, Any]:
