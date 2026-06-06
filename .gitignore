@@ -28,3 +28,6 @@ clips/
 
 # Local DB backups
 backups/
+
+# YouTube cookies (never commit)
+secrets/

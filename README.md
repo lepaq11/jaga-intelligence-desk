@@ -73,6 +73,7 @@ tymczasowej bazy w katalogu systemowym (`tempfile`), nigdy `data/jaga.sqlite` �
 czyszczą produkcyjnej bazy. Subprocesy testowe dostają zmienną `JAGA_DB_PATH`.
 
 W `.gitignore` ignorowane są m.in.: `data/`, `logs/`, `transcripts/raw/`, `exports/`,
+`secrets/` (cookies YouTube),
 `clips/`, `backups/`, `.env`, `.venv/`, `.DS_Store`.
 
 ## Wymagania
@@ -147,7 +148,13 @@ pliki VTT do `transcripts/raw/`. Następnie aktualizuje bazę:
 
 - `transcript_status = 'downloaded'` + `transcript_path` — gdy znaleziono plik VTT,
 - `transcript_status = 'no_transcript'` — gdy film nie ma napisów,
-- `transcript_status = 'error'` — gdy wystąpił inny błąd.
+- `transcript_status = 'download_error'` — gdy yt-dlp nie zapisał VTT (VM / bot-check),
+- `transcript_status = 'error'` — nieoczekiwany błąd skryptu.
+
+Na VM / Google Cloud YouTube często wymaga cookies i solvera JS (EJS). Skrypt
+automatycznie dodaje `--remote-components ejs:github` i `--ignore-no-formats-error`
+oraz używa `secrets/youtube-cookies.txt`, jeśli plik istnieje — patrz sekcja
+[YouTube downloads on VM / cookies](#youtube-downloads-on-vm--cookies).
 
 ```bash
 python scripts/download_subtitles.py --limit 3
@@ -186,6 +193,9 @@ Przykładowy output (stdout):
   "downloaded_count": 2,
   "no_transcript_count": 1,
   "error_count": 0,
+  "cookies_used": true,
+  "remote_components_enabled": true,
+  "ignore_no_formats_error": true,
   "results": [
     {
       "video_id": "abc123",
@@ -199,6 +209,9 @@ Przykładowy output (stdout):
         "transcripts/raw/abc123.pl-orig.vtt",
         "transcripts/raw/abc123.pl.vtt"
       ],
+      "cookies_used": true,
+      "remote_components_enabled": true,
+      "ignore_no_formats_error": true,
       "skipped_existing": false
     }
   ]
@@ -206,6 +219,33 @@ Przykładowy output (stdout):
 ```
 
 Logi trafiają na stderr oraz do `logs/download_subtitles.log`.
+
+### YouTube downloads on VM / cookies
+
+Na VM (np. Google Cloud) YouTube często zwraca bot-check (`Sign in to confirm
+you're not a bot`) albo wymaga solvera challenge (`n challenge solving failed`).
+
+**Opcjonalne cookies:** wyeksportuj sesję z przeglądarki do pliku Netscape cookies i
+zapisz jako `secrets/youtube-cookies.txt`. Katalog `secrets/` jest w `.gitignore` —
+**nie commituj** tego pliku.
+
+Skrypt `download_subtitles.py`:
+
+- automatycznie dodaje `--cookies secrets/youtube-cookies.txt`, gdy plik istnieje i
+  jest niepusty / czytelny (bez logowania zawartości),
+- zawsze używa `--remote-components ejs:github` (solver JS; na VM zwykle potrzebny
+  Deno + ten komponent),
+- zawsze używa `--ignore-no-formats-error` (pobieramy tylko napisy, nie wideo).
+
+Ręczny test na VM:
+
+```bash
+python scripts/download_subtitles.py --video-id k4xjYOFUo8c --force
+ls -lh transcripts/raw | grep k4xjYOFUo8c
+```
+
+Przy sukcesie JSON powinien zawierać m.in. `downloaded_count: 1`, `cookies_used: true`,
+`remote_components_enabled: true`, `transcript_path` wskazujący na `.vtt`.
 
 Sprawdzenie stanu bazy:
 

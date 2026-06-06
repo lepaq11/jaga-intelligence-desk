@@ -8,13 +8,18 @@ VTT file is saved, stores its project-relative path in ``transcript_path``.
 
 Polish material prefers ``pl-orig`` (original captions) over plain ``pl``.
 
-Only stdout carries the JSON result. All logs go to stderr / the log file so
-the JSON stays clean and parseable by n8n.
+On VM / Google Cloud, optionally place Netscape cookies at
+``secrets/youtube-cookies.txt``. The script adds ``--cookies`` when that file
+exists, plus ``--remote-components ejs:github`` and ``--ignore-no-formats-error``
+for subtitle-only downloads.
+
+Only stdout carries the JSON result.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -34,12 +39,14 @@ DEFAULT_LIMIT = 5
 YT_DLP_TIMEOUT_SECONDS = 120
 
 SUB_LANGS = "pl-orig,pl.*,pl,en-orig,en.*,en"
+COOKIES_PATH = PROJECT_ROOT / "secrets" / "youtube-cookies.txt"
+REMOTE_COMPONENTS = "ejs:github"
+NO_VTT_AFTER_SUCCESS_MSG = "yt-dlp finished but no VTT file was created"
 
 NO_SUBTITLE_MARKERS = (
     "no subtitles",
     "there are no subtitles",
     "no automatic captions",
-    "requested format is not available",
 )
 
 DOWNLOAD_ELIGIBLE_STATUSES = (
@@ -151,11 +158,45 @@ def download_skip_reason(
     )
 
 
-def run_yt_dlp_subs(url: str) -> subprocess.CompletedProcess:
-    """Run yt-dlp to fetch only subtitles (no video) into transcripts/raw/."""
+def resolve_cookies() -> tuple[bool, str | None]:
+    """Return (use_cookies, warning). Never reads or logs cookie contents."""
+    if not COOKIES_PATH.exists():
+        return False, None
+    if not COOKIES_PATH.is_file():
+        rel = COOKIES_PATH.relative_to(PROJECT_ROOT).as_posix()
+        return False, f"{rel} exists but is not a regular file — cookies will not be used"
+    try:
+        if COOKIES_PATH.stat().st_size == 0:
+            return False, "secrets/youtube-cookies.txt is empty — cookies will not be used"
+        if not os.access(COOKIES_PATH, os.R_OK):
+            return False, (
+                "secrets/youtube-cookies.txt is not readable — cookies will not be used"
+            )
+    except OSError as exc:
+        return False, f"Cannot access secrets/youtube-cookies.txt — cookies will not be used ({exc})"
+    return True, None
+
+
+def yt_dlp_diagnostics(*, cookies_used: bool) -> dict[str, Any]:
+    return {
+        "cookies_used": cookies_used,
+        "remote_components_enabled": True,
+        "ignore_no_formats_error": True,
+    }
+
+
+def build_yt_dlp_cmd(url: str) -> tuple[list[str], dict[str, Any]]:
+    """Build yt-dlp command for subtitles-only download."""
+    cookies_used, cookies_warning = resolve_cookies()
+    if cookies_warning:
+        logger.warning(cookies_warning)
+
     output_template = str(RAW_TRANSCRIPTS_DIR / "%(id)s.%(ext)s")
     cmd = [
         "yt-dlp",
+        "--remote-components",
+        REMOTE_COMPONENTS,
+        "--ignore-no-formats-error",
         "--skip-download",
         "--write-subs",
         "--write-auto-subs",
@@ -165,16 +206,27 @@ def run_yt_dlp_subs(url: str) -> subprocess.CompletedProcess:
         "vtt/best",
         "-o",
         output_template,
-        url,
     ]
+    if cookies_used:
+        cmd.extend(["--cookies", str(COOKIES_PATH)])
+    cmd.append(url)
+    return cmd, yt_dlp_diagnostics(cookies_used=cookies_used)
+
+
+def run_yt_dlp_subs(url: str) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
+    """Run yt-dlp to fetch only subtitles (no video) into transcripts/raw/."""
+    cmd, diagnostics = build_yt_dlp_cmd(url)
     logger.info("Running: %s", " ".join(cmd))
-    return subprocess.run(
+    result = subprocess.run(
         cmd,
         capture_output=True,
         text=True,
         timeout=YT_DLP_TIMEOUT_SECONDS,
         check=False,
     )
+    if result.stderr:
+        logger.debug("yt-dlp stderr: %s", result.stderr.strip())
+    return result, diagnostics
 
 
 def list_vtt_files_for_video(video_id: str) -> list[Path]:
@@ -244,10 +296,11 @@ def result_from_existing(
     vtt: Path,
     *,
     skipped_existing: bool = True,
+    diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     lang = lang_rank_and_code(vtt, video["video_id"])[1]
     rel = relative_path(vtt)
-    return {
+    payload = {
         "video_id": video["video_id"],
         "title": video.get("title"),
         "url": video.get("url"),
@@ -258,6 +311,10 @@ def result_from_existing(
         "downloaded_files": downloaded_files_relative(video["video_id"]),
         "skipped_existing": skipped_existing,
     }
+    payload.update(
+        diagnostics or yt_dlp_diagnostics(cookies_used=resolve_cookies()[0])
+    )
+    return payload
 
 
 def should_skip_yt_dlp(video: dict[str, Any], *, force: bool) -> bool:
@@ -281,6 +338,8 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
     selected_sub_lang: str | None = None
     downloaded_files: list[str] = downloaded_files_relative(video_id)
     skipped_existing = False
+    error_message: str | None = None
+    diagnostics = yt_dlp_diagnostics(cookies_used=False)
 
     try:
         if should_skip_yt_dlp(video, force=force):
@@ -299,7 +358,7 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
                 update_video(conn, video_id, status, transcript_path)
                 return result_from_existing(video, vtt, skipped_existing=True)
 
-        result = run_yt_dlp_subs(video["url"])
+        result, diagnostics = run_yt_dlp_subs(video["url"])
         downloaded_files = downloaded_files_relative(video_id)
         vtt = select_best_vtt(video_id)
 
@@ -308,31 +367,42 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
             selected_sub_lang = lang_rank_and_code(vtt, video_id)[1]
             status = "downloaded"
             logger.info(
-                "Downloaded VTT for %s -> %s (lang=%s, files=%d)",
+                "Downloaded VTT for %s -> %s (lang=%s, files=%d, cookies_used=%s)",
                 video_id,
                 transcript_path,
                 selected_sub_lang,
                 len(downloaded_files),
+                diagnostics["cookies_used"],
             )
         elif result.returncode != 0 and looks_like_no_subtitles(result.stderr):
             status = "no_transcript"
             logger.info("No subtitles available for %s", video_id)
         elif result.returncode == 0:
-            status = "no_transcript"
-            logger.info("No VTT produced for %s (no subtitles)", video_id)
-        else:
-            status = "error"
+            status = "download_error"
+            error_message = NO_VTT_AFTER_SUCCESS_MSG
+            logger.warning(
+                "%s for %s (cookies_used=%s)",
+                NO_VTT_AFTER_SUCCESS_MSG,
+                video_id,
+                diagnostics["cookies_used"],
+            )
+        elif result.returncode != 0:
+            status = "download_error"
+            err_tail = (result.stderr or result.stdout or "").strip().splitlines()
+            error_message = err_tail[-1][:300] if err_tail else f"exit code {result.returncode}"
             logger.error(
                 "yt-dlp error for %s (rc=%s): %s",
                 video_id,
                 result.returncode,
-                (result.stderr or "").strip(),
+                error_message,
             )
     except subprocess.TimeoutExpired:
-        status = "error"
+        status = "download_error"
+        error_message = "yt-dlp timed out"
         logger.error("yt-dlp timed out for %s", video_id)
     except Exception as exc:  # noqa: BLE001
         status = "error"
+        error_message = str(exc)
         logger.exception("Unexpected error for %s: %s", video_id, exc)
 
     try:
@@ -340,7 +410,7 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
     except Exception as exc:  # noqa: BLE001
         logger.exception("Failed to update DB for %s: %s", video_id, exc)
 
-    return {
+    payload: dict[str, Any] = {
         "video_id": video_id,
         "title": video.get("title"),
         "url": video.get("url"),
@@ -351,6 +421,10 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
         "downloaded_files": downloaded_files,
         "skipped_existing": skipped_existing,
     }
+    payload.update(diagnostics)
+    if error_message:
+        payload["error_message"] = error_message
+    return payload
 
 
 def build_summary(
@@ -359,13 +433,19 @@ def build_summary(
     video_id: str | None = None,
     skip_reason: str | None = None,
 ) -> dict[str, Any]:
+    cookies_used, _ = resolve_cookies()
     summary: dict[str, Any] = {
         "checked_videos_count": len(results),
         "downloaded_count": sum(r["transcript_status"] == "downloaded" for r in results),
         "no_transcript_count": sum(
             r["transcript_status"] == "no_transcript" for r in results
         ),
-        "error_count": sum(r["transcript_status"] == "error" for r in results),
+        "error_count": sum(
+            r["transcript_status"] in ("error", "download_error") for r in results
+        ),
+        "cookies_used": cookies_used,
+        "remote_components_enabled": True,
+        "ignore_no_formats_error": True,
         "results": results,
     }
     if video_id:
@@ -377,6 +457,7 @@ def build_summary(
         summary["transcript_path"] = first.get("transcript_path")
         summary["selected_sub_lang"] = first.get("selected_sub_lang")
         summary["downloaded_files"] = first.get("downloaded_files")
+        summary["cookies_used"] = bool(first.get("cookies_used", cookies_used))
     return summary
 
 
