@@ -87,6 +87,25 @@ def migrate_segments_columns(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def migrate_claims_columns(conn: sqlite3.Connection) -> None:
+    """Ensure optional editorial columns exist on transcript_claims (idempotent)."""
+    columns = _table_columns(conn, "transcript_claims")
+    if not columns:
+        logger.info("Migration checked: transcript_claims (table missing)")
+        return
+    if "validation_warning" not in columns:
+        conn.execute("ALTER TABLE transcript_claims ADD COLUMN validation_warning TEXT")
+        conn.commit()
+        logger.info("Migration applied: added transcript_claims.validation_warning")
+    logger.info("Migration checked: transcript_claims.validation_warning")
+    columns = _table_columns(conn, "transcript_claims")
+    if "updated_at" not in columns:
+        conn.execute("ALTER TABLE transcript_claims ADD COLUMN updated_at TEXT")
+        conn.commit()
+        logger.info("Migration applied: added transcript_claims.updated_at")
+    logger.info("Migration checked: transcript_claims.updated_at")
+
+
 def load_channels(conn: sqlite3.Connection) -> int:
     """Insert/update channels from channels.yaml. Returns count processed."""
     config = load_yaml(CHANNELS_CONFIG_PATH)
@@ -145,6 +164,7 @@ def main() -> int:
             apply_schema(conn)
             migrate_videos_columns(conn)
             migrate_segments_columns(conn)
+            migrate_claims_columns(conn)
             migrate_workflow_jobs_table(conn)
             load_channels(conn)
         finally:

@@ -635,7 +635,7 @@ python scripts/show_claims.py --status new --video-id BYlDLrRrUV0
 ```
 
 Filtry: `--limit` (domyślnie 20), `--min-score` (domyślnie 1),
-`--action all|tweet|article|monitor|ignore`, `--status all|new|reviewed|ignored|used_tweet|used_article|needs_verification`,
+`--action all|tweet|article|monitor|ignore`, `--status all|new|needs_verification|tweet_candidate|article_candidate|rejected|used_tweet|used_article|archived` (legacy: `reviewed`, `ignored`),
 opcjonalnie `--video-id`. Sortowanie: `importance_score DESC`, `claim_id DESC`.
 
 **`export_claims.py`** — eksport do CSV lub Markdown (folder `exports/` tworzony
@@ -664,16 +664,58 @@ To warstwa redakcyjna nad SQLite — część kroków pipeline można odpalać l
 dla wybranego `video_id`. Przycisk **Backup database** w nagłówku uruchamia
 `scripts/backup_db.py`.
 
-### Zakładka Claims
+### Editorial Claims Queue
 
-- Karty claims z badgami; **topic** i **claim** są główną treścią.
-- **Cytat / oczyszczona wypowiedź** (`quote`) — ważniejsze niż `tweet_draft`: oczyszczony
-  fragment wypowiedzi z transkrypcji (docelowo 400–900 znaków), domyślnie rozwinięty.
-- **Propozycja tweeta** domyślnie zwinięta.
-- **Claim dodany** (`created_at`), **Model** (`source_model`) gdy dostępny.
-- Sekcja **Klip** z komendą `yt-dlp` i przyciskiem kopiowania (ukryta, gdy brak komendy).
-- Filtry: akcja, status, score, video ID, wyszukiwarka.
-- Zmiana statusu claimu w bazie, link YouTube z timestampem.
+Zakładka **Claims** to redakcyjna kolejka pracy — nie surowa lista wyników AI.
+Claimy są **kandydatami redakcyjnymi**, nie automatycznie faktami. Odrzucone i użyte
+rekordy **nie są kasowane**; znikają tylko z domyślnego Inboxa.
+
+#### Statusy claimów (`transcript_claims.status`)
+
+| Status | Znaczenie |
+|--------|-----------|
+| `new` | Nowy, jeszcze nieprzejrzany |
+| `needs_verification` | Wymaga sprawdzenia (np. słaby cytat, niepewny kontekst) |
+| `tweet_candidate` | Nadaje się jako potencjalny tweet |
+| `article_candidate` | Materiał / lead do artykułu |
+| `rejected` | Śmieć, fałszywy trop, nieistotne |
+| `used_tweet` | Użyty w tweecie |
+| `used_article` | Użyty w artykule |
+| `archived` | Stary wpis poza bieżącą kolejką |
+
+Kompatybilność wsteczna: stare wartości `ignored` traktowane jak `rejected` w filtrach;
+`reviewed` / `used` pozostają w bazie i są widoczne przy filtrze **Wszystkie**.
+
+#### Domyślny Inbox
+
+Domyślny filtr **Wszystkie aktywne** pokazuje tylko:
+
+`new`, `needs_verification`, `tweet_candidate`, `article_candidate`
+
+Ukrywa: `rejected`, `used_tweet`, `used_article`, `archived` (oraz legacy `ignored`).
+
+Presety nad listą: **Inbox**, **Do weryfikacji**, **Tweety**, **Artykuły**, **Top score**,
+**Ostrzeżenia**, **Użyte**, **Odrzucone**.
+
+#### `validation_warning`
+
+Gdy walidator grounding (`validate_claim_grounding`) wykryje problem, claim dostaje
+`validation_warning` (np. `ungrounded_jagiellonia_context`). W GUI: żółty/czerwony badge
+**„Wymaga weryfikacji: …”**, wyróżniona karta, sugerowany przycisk **Weryfikuj**.
+Świeżo zapisane claimy z ostrzeżeniem mają status `needs_verification`; starsze rekordy
+nie są automatycznie nadpisywane.
+
+#### UI karty claimu
+
+- Góra: status, action, score, confidence, `validation_warning`, model, daty.
+- Treść: **claim** i **cytat** (cytat ważniejszy wizualnie niż tweet draft).
+- Źródło: kanał, tytuł, timestamp, link YouTube.
+- Rozwijane: tweet draft, article angle, clip command, szczegóły techniczne.
+- Przyciski kopiowania i redakcyjne: Do tweeta, Do artykułu, Weryfikuj, Odrzuć,
+  Użyto tweet/artykuł, Archiwizuj, Przywróć nowe.
+- Zmiana statusu zapisuje `updated_at`; filtry i zakładka są utrwalane w sesji.
+
+Po aktualizacji schematu uruchom: `python scripts/init_db.py` (kolumna `updated_at`).
 
 ### Zakładka Videos
 

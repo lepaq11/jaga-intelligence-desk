@@ -112,7 +112,9 @@ CREATE TABLE IF NOT EXISTS transcript_claims (
 
     source_model      TEXT DEFAULT 'mock',
     status            TEXT DEFAULT 'new',
+    validation_warning TEXT,
     created_at        TEXT NOT NULL,
+    updated_at        TEXT,
 
     FOREIGN KEY (segment_id) REFERENCES transcript_segments(segment_id),
     FOREIGN KEY (video_id) REFERENCES videos(video_id)

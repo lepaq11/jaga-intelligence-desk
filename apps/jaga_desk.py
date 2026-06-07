@@ -69,35 +69,140 @@ from video_workflow import (  # noqa: E402
 # Constants
 # ---------------------------------------------------------------------------
 
-ACTION_OPTIONS = ["all", "tweet", "article", "monitor", "ignore"]
-STATUS_OPTIONS = [
-    "all", "new", "reviewed", "ignored",
-    "used_tweet", "used_article", "needs_verification",
-]
-STATUS_UPDATE_OPTIONS = [
-    "reviewed", "needs_verification", "ignored", "used_tweet", "used_article",
-]
-VALID_STATUS_VALUES = [s for s in STATUS_OPTIONS if s != "all"]
 CLAIMS_LIMIT = 50
 VIDEOS_LIMIT = 100
 
-ACTION_LABELS = {
-    "all": "Wszystkie", "tweet": "Tweet", "article": "Artykuł",
-    "monitor": "Obserwuj", "ignore": "Ignoruj",
+EDITORIAL_STATUSES = (
+    "new",
+    "needs_verification",
+    "tweet_candidate",
+    "article_candidate",
+    "rejected",
+    "used_tweet",
+    "used_article",
+    "archived",
+)
+ACTIVE_CLAIM_STATUSES = (
+    "new",
+    "needs_verification",
+    "tweet_candidate",
+    "article_candidate",
+)
+LEGACY_CLAIM_STATUSES = ("ignored", "reviewed", "used")
+REJECTED_CLAIM_STATUSES = ("rejected", "ignored")
+
+CLAIM_ACTION_LABELS = {
+    "all": "Wszystkie",
+    "tweet": "Tweet",
+    "article": "Artykuł",
+    "other": "Ignore / inne",
+}
+CLAIM_STATUS_FILTER_LABELS = {
+    "active": "Wszystkie aktywne",
+    "new": "Nowe",
+    "needs_verification": "Do weryfikacji",
+    "tweet_candidate": "Kandydaci na tweet",
+    "article_candidate": "Kandydaci na artykuł",
+    "rejected": "Odrzucone",
+    "used_tweet": "Użyte tweet",
+    "used_article": "Użyte artykuł",
+    "archived": "Zarchiwizowane",
+    "all": "Wszystkie",
+}
+CLAIM_CONFIDENCE_LABELS = {
+    "all": "Wszystkie",
+    "high": "high",
+    "medium": "medium",
+    "low": "low",
+}
+CLAIM_VALIDATION_LABELS = {
+    "all": "Wszystkie",
+    "no_warning": "Bez ostrzeżeń",
+    "has_warning": "Tylko z ostrzeżeniami",
+}
+CLAIM_DATE_LABELS = {
+    "all": "Wszystkie",
+    "today": "Dzisiaj",
+    "24h": "Ostatnie 24h",
+    "7d": "Ostatnie 7 dni",
+}
+CLAIM_SORT_LABELS = {
+    "verification_first": "Do weryfikacji najpierw",
+    "newest": "Najnowsze claimy",
+    "score": "Najwyższy score",
+    "oldest": "Najstarsze",
+}
+CLAIM_PRESETS = (
+    "inbox",
+    "verification",
+    "tweets",
+    "articles",
+    "top_score",
+    "warnings",
+    "used",
+    "rejected",
+)
+CLAIM_PRESET_LABELS = {
+    "inbox": "Inbox",
+    "verification": "Do weryfikacji",
+    "tweets": "Tweety",
+    "articles": "Artykuły",
+    "top_score": "Top score",
+    "warnings": "Ostrzeżenia",
+    "used": "Użyte",
+    "rejected": "Odrzucone",
 }
 STATUS_LABELS = {
-    "all": "Wszystkie", "new": "Nowe", "reviewed": "Przejrzane",
-    "ignored": "Zignorowane", "used_tweet": "Użyto (tweet)",
-    "used_article": "Użyto (artykuł)", "needs_verification": "Do weryfikacji",
+    "new": "Nowe",
+    "needs_verification": "Do weryfikacji",
+    "tweet_candidate": "Kandydat na tweet",
+    "article_candidate": "Kandydat na artykuł",
+    "rejected": "Odrzucone",
+    "used_tweet": "Użyte (tweet)",
+    "used_article": "Użyte (artykuł)",
+    "archived": "Zarchiwizowane",
+    "ignored": "Odrzucone (legacy)",
+    "reviewed": "Przejrzane (legacy)",
+    "used": "Użyte (legacy)",
 }
-STATUS_BTN_LABELS = {
-    "reviewed": "Przejrzane", "needs_verification": "Do weryfikacji",
-    "ignored": "Zignorowane", "used_tweet": "Użyto (tweet)",
-    "used_article": "Użyto (artykuł)",
+EDITORIAL_BTN_SPECS: tuple[tuple[str, str], ...] = (
+    ("tweet_candidate", "Do tweeta"),
+    ("article_candidate", "Do artykułu"),
+    ("needs_verification", "Weryfikuj"),
+    ("rejected", "Odrzuć"),
+    ("used_tweet", "Użyto tweet"),
+    ("used_article", "Użyto artykuł"),
+    ("archived", "Archiwizuj"),
+    ("new", "Przywróć nowe"),
+)
+STATUS_NOTIFY_LABELS = {
+    "new": "Przywrócono jako nowe",
+    "needs_verification": "Oznaczono do weryfikacji",
+    "tweet_candidate": "Oznaczono jako kandydat na tweet",
+    "article_candidate": "Oznaczono jako kandydat na artykuł",
+    "rejected": "Odrzucono claim",
+    "used_tweet": "Oznaczono jako użyte w tweecie",
+    "used_article": "Oznaczono jako użyte w artykule",
+    "archived": "Zarchiwizowano claim",
+}
+ACTION_LABELS = {
+    "tweet": "Tweet",
+    "article": "Artykuł",
+    "monitor": "Obserwuj",
+    "ignore": "Ignoruj",
 }
 STATUS_COLORS = {
-    "new": "blue", "reviewed": "positive", "ignored": "grey-6",
-    "used_tweet": "teal", "used_article": "purple", "needs_verification": "warning",
+    "new": "blue",
+    "needs_verification": "warning",
+    "tweet_candidate": "cyan-8",
+    "article_candidate": "green-8",
+    "rejected": "grey-7",
+    "used_tweet": "teal",
+    "used_article": "purple",
+    "archived": "blue-grey-6",
+    "ignored": "grey-7",
+    "reviewed": "positive",
+    "used": "blue-grey-6",
 }
 VIDEO_STATUS_LABELS = {
     "discovered": "Aktywne",
@@ -182,7 +287,18 @@ PAGE_CSS = """
   .jd-used_tweet { background:#ccfbf1; color:#0f766e; }
   .jd-used_article { background:#f3e8ff; color:#7e22ce; }
   .jd-needs_verification { background:#fef9c3; color:#854d0e; }
-  .jd-claim-text { font-size: 1rem; line-height: 1.65; color: #111827; }
+  .jd-tweet_candidate { background:#cffafe; color:#0e7490; }
+  .jd-article_candidate { background:#dcfce7; color:#15803d; }
+  .jd-rejected { background:#f3f4f6; color:#6b7280; }
+  .jd-archived { background:#e2e8f0; color:#475569; }
+  .jd-used { background:#e2e8f0; color:#475569; }
+  .jd-claim-text { font-size: 1.05rem; line-height: 1.65; color: #111827; font-weight: 600; }
+  .jd-claim-card-warning {
+    border-left: 4px solid #f59e0b;
+    background: #fffbeb;
+  }
+  .jd-queue-stat { font-size: 0.78rem; color: #4b5563; }
+  .jd-queue-stat strong { color: #111827; font-weight: 700; }
   .jd-source { font-size: 0.78rem; color: #9ca3af; margin-top: 2px; }
   .jd-tech-row { font-size: 0.72rem; color: #9ca3af; font-family: monospace; }
       .jd-meta { font-size: 0.75rem; color: #6b7280; }
@@ -257,6 +373,19 @@ DEFAULT_VIDEO_FILTERS: dict[str, Any] = {
     "only_claims": False,
     "added_today": False,
 }
+DEFAULT_CLAIMS_FILTERS: dict[str, Any] = {
+    "action": "all",
+    "status": "active",
+    "min_score": 0,
+    "confidence": "all",
+    "validation": "all",
+    "channel": "all",
+    "video_id": "",
+    "search": "",
+    "date_range": "all",
+    "sort": "verification_first",
+    "preset": "",
+}
 
 
 @dataclass
@@ -286,6 +415,8 @@ def _ui_state() -> dict[str, Any]:
     state = bucket[UI_STATE_BUCKET]
     if "video_filters" not in state:
         state["video_filters"] = dict(DEFAULT_VIDEO_FILTERS)
+    if "claims_filters" not in state:
+        state["claims_filters"] = dict(DEFAULT_CLAIMS_FILTERS)
     return state
 
 
@@ -334,26 +465,114 @@ def refresh_discovery_bar(ctx: AppContext) -> None:
 # ---------------------------------------------------------------------------
 
 
-def fetch_stats() -> dict[str, int]:
+def _status_in_clause(statuses: tuple[str, ...]) -> str:
+    return ", ".join(f"'{s}'" for s in statuses)
+
+
+def _claims_preset_clause(preset: str) -> tuple[str, list[Any]]:
+    active = _status_in_clause(ACTIVE_CLAIM_STATUSES)
+    rejected = _status_in_clause(REJECTED_CLAIM_STATUSES)
+    if preset == "inbox":
+        return f"c.status IN ({active})", []
+    if preset == "verification":
+        return (
+            "(c.status = 'needs_verification' OR "
+            "(c.validation_warning IS NOT NULL AND TRIM(c.validation_warning) != ''))",
+            [],
+        )
+    if preset == "tweets":
+        return "(c.status = 'tweet_candidate' OR c.action = 'tweet')", []
+    if preset == "articles":
+        return "(c.status = 'article_candidate' OR c.action = 'article')", []
+    if preset == "top_score":
+        return f"c.status IN ({active}) AND COALESCE(c.importance_score, 0) >= 7", []
+    if preset == "warnings":
+        return "(c.validation_warning IS NOT NULL AND TRIM(c.validation_warning) != '')", []
+    if preset == "used":
+        return "c.status IN ('used_tweet', 'used_article')", []
+    if preset == "rejected":
+        return f"c.status IN ({rejected})", []
+    return "", []
+
+
+def _claims_status_clause(status_filter: str) -> tuple[str, list[Any]]:
+    if status_filter == "active":
+        return f"c.status IN ({_status_in_clause(ACTIVE_CLAIM_STATUSES)})", []
+    if status_filter == "all":
+        return "", []
+    if status_filter == "rejected":
+        return f"c.status IN ({_status_in_clause(REJECTED_CLAIM_STATUSES)})", []
+    return "c.status = ?", [status_filter]
+
+
+def _claims_sort_clause(sort: str) -> str:
+    if sort == "newest":
+        return "c.created_at DESC, c.claim_id DESC"
+    if sort == "score":
+        return "COALESCE(c.importance_score, 0) DESC, c.created_at DESC, c.claim_id DESC"
+    if sort == "oldest":
+        return "c.created_at ASC, c.claim_id ASC"
+    return (
+        "CASE "
+        "WHEN c.validation_warning IS NOT NULL AND TRIM(c.validation_warning) != '' THEN 0 "
+        "WHEN c.status = 'needs_verification' THEN 1 "
+        "WHEN c.status = 'new' THEN 2 "
+        "WHEN c.status IN ('tweet_candidate', 'article_candidate') THEN 3 "
+        "ELSE 4 END, "
+        "c.created_at DESC, c.claim_id DESC"
+    )
+
+
+def fetch_queue_stats() -> dict[str, int]:
     conn = connect_db()
     try:
         row = conn.execute(
             """
-            SELECT COUNT(*) AS total,
-                SUM(CASE WHEN action = 'tweet' THEN 1 ELSE 0 END) AS tweet,
-                SUM(CASE WHEN action = 'article' THEN 1 ELSE 0 END) AS article,
-                SUM(CASE WHEN status = 'new' THEN 1 ELSE 0 END) AS new,
-                SUM(CASE WHEN status = 'needs_verification' THEN 1 ELSE 0 END) AS needs_verification
+            SELECT
+                SUM(CASE WHEN status = 'new' THEN 1 ELSE 0 END) AS new_count,
+                SUM(CASE
+                    WHEN status = 'needs_verification'
+                      OR (validation_warning IS NOT NULL AND TRIM(validation_warning) != '')
+                    THEN 1 ELSE 0 END) AS verification_count,
+                SUM(CASE WHEN status = 'tweet_candidate' THEN 1 ELSE 0 END) AS tweet_candidates,
+                SUM(CASE WHEN status = 'article_candidate' THEN 1 ELSE 0 END) AS article_candidates,
+                SUM(CASE
+                    WHEN validation_warning IS NOT NULL AND TRIM(validation_warning) != ''
+                    THEN 1 ELSE 0 END) AS warnings,
+                SUM(CASE
+                    WHEN status IN ('used_tweet', 'used_article')
+                     AND date(COALESCE(updated_at, created_at)) = date('now')
+                    THEN 1 ELSE 0 END) AS used_today,
+                SUM(CASE WHEN status IN ('rejected', 'ignored') THEN 1 ELSE 0 END) AS rejected
             FROM transcript_claims
             """
         ).fetchone()
-        return {k: int(row[k] or 0) for k in ("total", "tweet", "article", "new", "needs_verification")}
+        return {
+            "new": int(row["new_count"] or 0),
+            "verification": int(row["verification_count"] or 0),
+            "tweet_candidates": int(row["tweet_candidates"] or 0),
+            "article_candidates": int(row["article_candidates"] or 0),
+            "warnings": int(row["warnings"] or 0),
+            "used_today": int(row["used_today"] or 0),
+            "rejected": int(row["rejected"] or 0),
+        }
     finally:
         conn.close()
 
 
 def fetch_claims(
-    *, action: str, status: str, min_score: int, video_id: str, search: str,
+    *,
+    action: str,
+    status_filter: str,
+    min_score: int,
+    confidence: str,
+    validation: str,
+    channel: str,
+    video_id: str,
+    search: str,
+    date_range: str,
+    sort: str,
+    preset: str = "",
 ) -> list[dict[str, Any]]:
     sql = """
         SELECT c.claim_id, c.segment_id, c.video_id,
@@ -363,27 +582,70 @@ def fetch_claims(
             c.start_time, c.end_time, c.start_seconds, c.end_seconds,
             c.topic, c.claim, c.claim_type, c.quote, c.confidence,
             c.importance_score, c.action, c.tweet_draft, c.article_angle,
-            c.clip_command, c.status, c.validation_warning, c.created_at, c.source_model
+            c.clip_command, c.status, c.validation_warning, c.created_at,
+            c.updated_at, c.source_model, c.people, c.clubs,
+            s.matched_terms
         FROM transcript_claims c
         LEFT JOIN videos v ON v.video_id = c.video_id
+        LEFT JOIN transcript_segments s ON s.segment_id = c.segment_id
         WHERE COALESCE(c.importance_score, 0) >= ?
     """
     params: list[Any] = [min_score]
-    if action != "all":
-        sql += " AND c.action = ?"
-        params.append(action)
-    if status != "all":
-        sql += " AND c.status = ?"
-        params.append(status)
+
+    if preset:
+        preset_sql, preset_params = _claims_preset_clause(preset)
+        if preset_sql:
+            sql += f" AND ({preset_sql})"
+            params.extend(preset_params)
+    else:
+        status_sql, status_params = _claims_status_clause(status_filter)
+        if status_sql:
+            sql += f" AND {status_sql}"
+            params.extend(status_params)
+
+    if action == "tweet":
+        sql += " AND c.action = 'tweet'"
+    elif action == "article":
+        sql += " AND c.action = 'article'"
+    elif action == "other":
+        sql += " AND (c.action IS NULL OR c.action NOT IN ('tweet', 'article'))"
+
+    if confidence != "all":
+        sql += " AND LOWER(COALESCE(c.confidence, '')) = ?"
+        params.append(confidence.lower())
+
+    if validation == "no_warning":
+        sql += " AND (c.validation_warning IS NULL OR TRIM(c.validation_warning) = '')"
+    elif validation == "has_warning":
+        sql += " AND c.validation_warning IS NOT NULL AND TRIM(c.validation_warning) != ''"
+
+    if channel != "all":
+        sql += " AND COALESCE(c.channel_name, v.channel_name) = ?"
+        params.append(channel)
+
     if video_id.strip():
         sql += " AND c.video_id = ?"
         params.append(video_id.strip())
+
     if search.strip():
         term = f"%{search.strip()}%"
-        sql += " AND (c.topic LIKE ? OR c.claim LIKE ? OR c.quote LIKE ?)"
-        params.extend([term, term, term])
-    sql += " ORDER BY c.importance_score DESC, c.claim_id DESC LIMIT ?"
+        sql += (
+            " AND (c.topic LIKE ? OR c.claim LIKE ? OR c.quote LIKE ? "
+            "OR c.people LIKE ? OR c.clubs LIKE ? "
+            "OR COALESCE(c.video_title, v.title) LIKE ?)"
+        )
+        params.extend([term, term, term, term, term, term])
+
+    if date_range == "today":
+        sql += " AND date(c.created_at) = date('now')"
+    elif date_range == "24h":
+        sql += " AND c.created_at >= datetime('now', '-1 day')"
+    elif date_range == "7d":
+        sql += " AND c.created_at >= datetime('now', '-7 days')"
+
+    sql += f" ORDER BY {_claims_sort_clause(sort)} LIMIT ?"
     params.append(CLAIMS_LIMIT)
+
     conn = connect_db()
     try:
         return [dict(row) for row in conn.execute(sql, params).fetchall()]
@@ -392,12 +654,16 @@ def fetch_claims(
 
 
 def update_claim_status(claim_id: int, status: str) -> None:
-    if status not in VALID_STATUS_VALUES:
-        raise ValueError(f"Unsupported status: {status}")
+    if status not in EDITORIAL_STATUSES:
+        raise ValueError(f"Nieobsługiwany status: {status}")
     conn = connect_db()
     try:
         conn.execute(
-            "UPDATE transcript_claims SET status = ? WHERE claim_id = ?",
+            """
+            UPDATE transcript_claims
+            SET status = ?, updated_at = datetime('now')
+            WHERE claim_id = ?
+            """,
             (status, claim_id),
         )
         conn.commit()
@@ -603,6 +869,24 @@ def yt_url(claim: dict[str, Any]) -> str:
 
 def has_content(value: Any) -> bool:
     return bool(value and str(value).strip() not in ("", "-", "—"))
+
+
+async def copy_to_clipboard(text: str, *, label: str) -> None:
+    if not has_content(text):
+        ui.notify("Brak treści do skopiowania", type="warning")
+        return
+    await ui.run_javascript(
+        f"navigator.clipboard.writeText({json.dumps(str(text))})",
+        timeout=5.0,
+    )
+    ui.notify(f"Skopiowano: {label}", type="positive")
+
+
+def _claim_visual_status(claim: dict[str, Any]) -> str:
+    status = str(claim.get("status") or "new")
+    if status == "new" and has_content(claim.get("validation_warning")):
+        return "needs_verification"
+    return status
 
 
 def _badge(text: str, css: str) -> str:
@@ -1051,6 +1335,9 @@ async def run_manual_step(
 
 
 def show_claims_for_video(ctx: AppContext, video_id: str) -> None:
+    saved = _ui_state().setdefault("claims_filters", dict(DEFAULT_CLAIMS_FILTERS))
+    saved["video_id"] = video_id
+    saved["preset"] = ""
     if ctx.video_input is not None:
         ctx.video_input.set_value(video_id)
     if ctx.tabs is not None and ctx.claims_tab is not None:
@@ -1066,163 +1353,338 @@ def show_claims_for_video(ctx: AppContext, video_id: str) -> None:
 
 
 def build_claims_tab(ctx: AppContext) -> None:
-    stats_row = ui.row().classes("gap-3 mb-4 flex-wrap")
-    with ui.card().classes("w-full mb-5 p-4"):
-        with ui.row().classes("items-end gap-4 flex-wrap"):
-            action_select = ui.select(
-                {k: v for k, v in ACTION_LABELS.items()}, value="all", label="Akcja",
-            ).classes("w-44")
+    saved_filters = _ui_state().setdefault("claims_filters", dict(DEFAULT_CLAIMS_FILTERS))
+    channels = ["all"] + fetch_distinct_channels()
+    preset_active = {"value": saved_filters.get("preset") or ""}
+    suppress_filter_callback = {"value": False}
+
+    stats_row = ui.row().classes("gap-2 mb-3 flex-wrap items-center")
+    preset_row = ui.row().classes("gap-2 mb-3 flex-wrap")
+
+    with ui.card().classes("w-full mb-4 p-4"):
+        ui.label("Filtry redakcyjne").classes("text-sm font-semibold text-gray-600 mb-2")
+        with ui.row().classes("items-end gap-3 flex-wrap"):
             status_select = ui.select(
-                {k: v for k, v in STATUS_LABELS.items()}, value="all", label="Status",
+                CLAIM_STATUS_FILTER_LABELS,
+                value=saved_filters.get("status", "active"),
+                label="Status",
             ).classes("w-52")
-            min_score_select = ui.select(
-                list(range(1, 11)), value=1, label="Minimalny score",
+            action_select = ui.select(
+                CLAIM_ACTION_LABELS,
+                value=saved_filters.get("action", "all"),
+                label="Typ akcji",
             ).classes("w-40")
-            video_input = ui.input("Video ID").props("clearable").classes("w-48")
+            min_score_select = ui.select(
+                list(range(0, 11)),
+                value=int(saved_filters.get("min_score", 0)),
+                label="Minimalny score",
+            ).classes("w-36")
+            confidence_select = ui.select(
+                CLAIM_CONFIDENCE_LABELS,
+                value=saved_filters.get("confidence", "all"),
+                label="Confidence",
+            ).classes("w-36")
+            validation_select = ui.select(
+                CLAIM_VALIDATION_LABELS,
+                value=saved_filters.get("validation", "all"),
+                label="Validation",
+            ).classes("w-44")
+            channel_select = ui.select(
+                {c: c if c != "all" else "Wszystkie kanały" for c in channels},
+                value=saved_filters.get("channel", "all"),
+                label="Kanał",
+            ).classes("w-48")
+            date_select = ui.select(
+                CLAIM_DATE_LABELS,
+                value=saved_filters.get("date_range", "all"),
+                label="Data",
+            ).classes("w-40")
+            sort_select = ui.select(
+                CLAIM_SORT_LABELS,
+                value=saved_filters.get("sort", "verification_first"),
+                label="Sortowanie",
+            ).classes("w-52")
+            video_input = ui.input("Video ID").props("clearable").classes("w-44")
+            video_input.set_value(saved_filters.get("video_id", ""))
             ctx.video_input = video_input
-            search_input = ui.input("Szukaj (temat / claim / cytat)").props("clearable").classes("w-72")
-            ui.button("Odśwież", icon="refresh", on_click=lambda: refresh_claims()).props("color=primary")
+            search_input = ui.input(
+                "Szukaj w temacie / claimie / cytacie / osobach / klubach",
+            ).props("clearable").classes("w-80")
+            search_input.set_value(saved_filters.get("search", ""))
+            ui.button("Odśwież", icon="refresh", on_click=lambda: refresh_claims()).props(
+                "color=primary"
+            )
 
     claim_container = ui.column().classes("w-full gap-4")
 
+    def _persist_claim_filters() -> None:
+        saved_filters["action"] = action_select.value or "all"
+        saved_filters["status"] = status_select.value or "active"
+        saved_filters["min_score"] = int(min_score_select.value or 0)
+        saved_filters["confidence"] = confidence_select.value or "all"
+        saved_filters["validation"] = validation_select.value or "all"
+        saved_filters["channel"] = channel_select.value or "all"
+        saved_filters["video_id"] = video_input.value or ""
+        saved_filters["search"] = search_input.value or ""
+        saved_filters["date_range"] = date_select.value or "all"
+        saved_filters["sort"] = sort_select.value or "verification_first"
+        saved_filters["preset"] = preset_active["value"]
+
+    def _clear_preset() -> None:
+        preset_active["value"] = ""
+        saved_filters["preset"] = ""
+
+    def _on_filter_change(_: Any = None) -> None:
+        if suppress_filter_callback["value"]:
+            return
+        _clear_preset()
+        _persist_claim_filters()
+
+    for widget in (
+        status_select, action_select, min_score_select, confidence_select,
+        validation_select, channel_select, date_select, sort_select,
+        video_input, search_input,
+    ):
+        widget.on("update:model-value", _on_filter_change)
+
+    def _apply_preset(preset_id: str) -> None:
+        suppress_filter_callback["value"] = True
+        preset_active["value"] = preset_id
+        saved_filters["preset"] = preset_id
+        if preset_id == "inbox":
+            status_select.set_value("active")
+            action_select.set_value("all")
+            validation_select.set_value("all")
+            min_score_select.set_value(0)
+            sort_select.set_value("verification_first")
+        elif preset_id == "verification":
+            status_select.set_value("needs_verification")
+            validation_select.set_value("has_warning")
+            sort_select.set_value("verification_first")
+        elif preset_id == "tweets":
+            status_select.set_value("tweet_candidate")
+            action_select.set_value("tweet")
+        elif preset_id == "articles":
+            status_select.set_value("article_candidate")
+            action_select.set_value("article")
+        elif preset_id == "top_score":
+            status_select.set_value("active")
+            min_score_select.set_value(7)
+            sort_select.set_value("score")
+        elif preset_id == "warnings":
+            validation_select.set_value("has_warning")
+            sort_select.set_value("verification_first")
+        elif preset_id == "used":
+            status_select.set_value("all")
+            action_select.set_value("all")
+        elif preset_id == "rejected":
+            status_select.set_value("rejected")
+        _persist_claim_filters()
+        suppress_filter_callback["value"] = False
+        refresh_claims()
+
+    def render_presets() -> None:
+        preset_row.clear()
+        with preset_row:
+            for preset_id in CLAIM_PRESETS:
+                active = preset_active["value"] == preset_id
+                btn = ui.button(
+                    CLAIM_PRESET_LABELS[preset_id],
+                    on_click=lambda p=preset_id: _apply_preset(p),
+                ).props("dense")
+                if active:
+                    btn.props("color=primary")
+                else:
+                    btn.props("outline color=grey-7")
+
     def render_stats() -> None:
         stats_row.clear()
-        stats = fetch_stats()
-        for label, value, cls in [
-            ("Wszystkie", stats["total"], "text-blue-grey-800"),
-            ("Tweety", stats["tweet"], "text-blue-800"),
-            ("Artykuły", stats["article"], "text-green-800"),
-            ("Nowe", stats["new"], "text-indigo-800"),
-            ("Do weryfikacji", stats["needs_verification"], "text-amber-800"),
-        ]:
-            with stats_row:
-                with ui.card().classes("px-5 py-3"):
-                    ui.label(str(value)).classes(f"text-2xl font-bold {cls}")
-                    ui.label(label).classes("text-xs text-gray-500 mt-0.5")
+        stats = fetch_queue_stats()
+        parts = [
+            f"Nowe: <strong>{stats['new']}</strong>",
+            f"Do weryfikacji: <strong>{stats['verification']}</strong>",
+            f"Tweet candidates: <strong>{stats['tweet_candidates']}</strong>",
+            f"Article candidates: <strong>{stats['article_candidates']}</strong>",
+            f"Warnings: <strong>{stats['warnings']}</strong>",
+            f"Used today: <strong>{stats['used_today']}</strong>",
+            f"Rejected: <strong>{stats['rejected']}</strong>",
+        ]
+        with stats_row:
+            ui.html(
+                '<span class="jd-queue-stat">' + " · ".join(parts) + "</span>"
+            )
+
+    def _render_copy_row(label: str, text: str) -> None:
+        with ui.row().classes("w-full justify-end mb-1"):
+            ui.button(
+                label,
+                icon="content_copy",
+                on_click=lambda t=text, n=label: copy_to_clipboard(t, label=n),
+            ).props("dense flat")
 
     def render_claim_card(claim: dict[str, Any], index: int) -> None:
         youtube_link = yt_url(claim)
-        current_status = claim.get("status") or "new"
+        current_status = str(claim.get("status") or "new")
+        visual_status = _claim_visual_status(claim)
         action = claim.get("action") or ""
         score = claim.get("importance_score")
+        warning = claim.get("validation_warning") or ""
         topic = claim.get("topic") or f"Claim #{claim['claim_id']}"
-        badges = []
+        card_cls = "w-full"
+        if has_content(warning):
+            card_cls += " jd-claim-card-warning"
+
+        badges = [
+            _badge(
+                STATUS_LABELS.get(current_status, current_status),
+                f"jd-{current_status if current_status in STATUS_COLORS else 'archived'}",
+            ),
+        ]
         if action:
             badges.append(_badge(ACTION_LABELS.get(action, action), f"jd-{action}"))
         if score is not None:
             badges.append(_badge(f"Score {score}", "jd-score"))
-        if claim.get("claim_type"):
-            badges.append(_badge(str(claim["claim_type"]), "jd-type"))
         if claim.get("confidence"):
             badges.append(_badge(str(claim["confidence"]), "jd-confidence"))
-        if claim.get("validation_warning"):
+        if has_content(warning):
             badges.append(
-                _badge("Wymaga weryfikacji: kontekst niepewny", "jd-validation-warning")
+                _badge(f"Wymaga weryfikacji: {warning}", "jd-validation-warning")
             )
-        badges.append(_badge(STATUS_LABELS.get(current_status, current_status), f"jd-{current_status}"))
+        if has_content(claim.get("source_model")):
+            badges.append(_badge(str(claim["source_model"]), "jd-type"))
 
-        with ui.card().classes("w-full"):
+        with ui.card().classes(card_cls):
             with ui.row().classes("w-full justify-between items-start gap-2 flex-wrap"):
                 with ui.column().classes("gap-1 flex-1 min-w-0"):
-                    ui.label(f"{index}. {topic}").classes("text-lg font-bold leading-snug")
                     ui.html(" ".join(badges))
+                    meta_bits = [f"Dodano: {format_created_at(claim.get('created_at'))}"]
+                    if has_content(claim.get("updated_at")):
+                        meta_bits.append(f"Zmieniono: {format_created_at(claim['updated_at'])}")
+                    ui.label(" · ".join(meta_bits)).classes("jd-meta")
                 if youtube_link:
                     ui.link("▶ YouTube", youtube_link, new_tab=True).classes(
                         "text-blue-600 text-sm font-semibold whitespace-nowrap"
                     )
-            meta_parts = [f"Claim dodany: {format_created_at(claim.get('created_at'))}"]
-            if has_content(claim.get("source_model")):
-                meta_parts.append(f"Model: {claim['source_model']}")
-            ui.label(" · ".join(meta_parts)).classes("jd-meta mt-1")
+
             ui.separator().classes("my-2")
-            ui.label(claim.get("claim") or "").classes("jd-claim-text")
+            with ui.row().classes("w-full justify-between items-start gap-2"):
+                ui.label(claim.get("claim") or "").classes("jd-claim-text flex-1")
+                _render_copy_row("Kopiuj claim", claim.get("claim") or "")
 
             quote = claim.get("quote") or ""
             if has_content(quote):
-                with ui.expansion(
-                    "Cytat / oczyszczona wypowiedź",
-                    icon="format_quote",
-                    value=True,
-                ).classes("w-full mt-2"):
-                    ui.label(quote).classes("jd-quote-text")
+                ui.label("Cytat").classes("text-xs font-semibold text-gray-500 mt-2 uppercase")
+                with ui.row().classes("w-full justify-between items-start gap-2"):
+                    ui.label(quote).classes("jd-quote-text flex-1")
+                    _render_copy_row("Kopiuj cytat", quote)
 
             parts = []
             if claim.get("channel_name"):
-                parts.append(claim["channel_name"])
+                parts.append(str(claim["channel_name"]))
             if claim.get("video_title"):
-                parts.append(claim["video_title"])
+                parts.append(str(claim["video_title"]))
             t0, t1 = claim.get("start_time") or "", claim.get("end_time") or ""
             if t0:
                 parts.append(f"{t0}–{t1}" if t1 else t0)
             if parts:
-                ui.label(" · ".join(parts)).classes("jd-source")
+                ui.label(" · ".join(parts)).classes("jd-source mt-1")
 
             tweet_draft = claim.get("tweet_draft") or ""
             if has_content(tweet_draft):
-                with ui.expansion("Propozycja tweeta", icon="send", value=False).classes("w-full mt-1"):
+                with ui.expansion("Tweet draft", icon="send", value=False).classes("w-full mt-2"):
+                    _render_copy_row("Kopiuj tweet", tweet_draft)
                     ui.label(tweet_draft).classes("text-sm leading-relaxed text-gray-600")
 
             article_angle = claim.get("article_angle") or ""
             if has_content(article_angle):
-                with ui.expansion("Pomysł na artykuł", icon="article", value=False).classes("w-full mt-1"):
+                with ui.expansion("Article angle", icon="article", value=False).classes("w-full mt-1"):
+                    _render_copy_row("Kopiuj angle", article_angle)
                     ui.label(article_angle).classes("text-sm leading-relaxed")
+
             clip = claim.get("clip_command") or ""
             if has_content(clip):
-
-                async def copy_clip_command(cmd: str = clip) -> None:
-                    await ui.run_javascript(
-                        f"navigator.clipboard.writeText({json.dumps(cmd)})",
-                        timeout=5.0,
-                    )
-                    ui.notify("Skopiowano komendę klipu", type="positive")
-
-                with ui.expansion("Klip", icon="movie").classes("w-full mt-1"):
-                    with ui.row().classes("w-full justify-end mb-1"):
-                        ui.button(
-                            "Kopiuj komendę",
-                            icon="content_copy",
-                            on_click=copy_clip_command,
-                        ).props("dense flat")
+                with ui.expansion("Clip command", icon="movie", value=False).classes("w-full mt-1"):
+                    _render_copy_row("Kopiuj clip command", clip)
                     ui.code(clip, language="bash").classes("text-xs w-full")
-            with ui.expansion("Szczegóły techniczne", icon="info_outline").classes("w-full mt-1"):
+
+            with ui.expansion("Technical details", icon="info_outline", value=False).classes(
+                "w-full mt-1"
+            ):
                 for k, v in [
-                    ("claim_id", claim.get("claim_id")), ("segment_id", claim.get("segment_id")),
-                    ("video_id", claim.get("video_id")), ("created_at", claim.get("created_at")),
+                    ("validation_warning", warning),
+                    ("source_model", claim.get("source_model")),
+                    ("claim_id", claim.get("claim_id")),
+                    ("segment_id", claim.get("segment_id")),
+                    ("video_id", claim.get("video_id")),
+                    ("matched_terms", claim.get("matched_terms")),
+                    ("created_at", claim.get("created_at")),
+                    ("updated_at", claim.get("updated_at")),
                 ]:
-                    if v:
+                    if has_content(v):
                         ui.label(f"{k}: {v}").classes("jd-tech-row")
+
             with ui.row().classes("gap-2 mt-3 flex-wrap"):
-                for btn_status in STATUS_UPDATE_OPTIONS:
-                    active = btn_status == current_status
+                for btn_status, btn_label in EDITORIAL_BTN_SPECS:
+                    active = current_status == btn_status
+                    suggest = (
+                        btn_status == "needs_verification"
+                        and visual_status == "needs_verification"
+                        and not active
+                    )
                     btn = ui.button(
-                        STATUS_BTN_LABELS[btn_status],
+                        btn_label,
                         on_click=lambda s=btn_status, cid=claim["claim_id"]: set_status(cid, s),
                     ).props("dense")
-                    btn.props(f"color={STATUS_COLORS.get(btn_status, 'grey')}" if active else "outline color=grey-7")
+                    if active:
+                        btn.props(f"color={STATUS_COLORS.get(btn_status, 'primary')}")
+                    elif suggest:
+                        btn.props("outline color=warning")
+                    else:
+                        btn.props("outline color=grey-7")
 
     def refresh_claims() -> None:
+        _persist_claim_filters()
         render_stats()
+        render_presets()
         claim_container.clear()
         try:
             claims = fetch_claims(
-                action=action_select.value, status=status_select.value,
-                min_score=int(min_score_select.value),
-                video_id=video_input.value or "", search=search_input.value or "",
+                action=action_select.value or "all",
+                status_filter=status_select.value or "active",
+                min_score=int(min_score_select.value or 0),
+                confidence=confidence_select.value or "all",
+                validation=validation_select.value or "all",
+                channel=channel_select.value or "all",
+                video_id=video_input.value or "",
+                search=search_input.value or "",
+                date_range=date_select.value or "all",
+                sort=sort_select.value or "verification_first",
+                preset=preset_active["value"],
             )
         except Exception as exc:  # noqa: BLE001
             ui.notify(f"Błąd: {exc}", type="negative")
             return
         with claim_container:
-            ui.label(f"Wyniki: {len(claims)} claim(ów), limit {CLAIMS_LIMIT}").classes("text-xs text-gray-400")
+            preset_hint = (
+                f" · preset: {CLAIM_PRESET_LABELS.get(preset_active['value'], '')}"
+                if preset_active["value"]
+                else ""
+            )
+            ui.label(
+                f"Wyniki: {len(claims)} claim(ów), limit {CLAIMS_LIMIT}{preset_hint}"
+            ).classes("text-xs text-gray-400")
             if not claims:
-                ui.label("Brak claimów.").classes("text-gray-400 italic")
+                ui.label("Brak claimów w tej kolejce.").classes("text-gray-400 italic")
             for i, claim in enumerate(claims, 1):
                 render_claim_card(claim, i)
 
     def set_status(claim_id: int, status: str) -> None:
         try:
             update_claim_status(claim_id, status)
-            ui.notify(f"Claim #{claim_id} → {STATUS_LABELS.get(status, status)}", type="positive")
+            ui.notify(
+                STATUS_NOTIFY_LABELS.get(status, f"Status → {status}"),
+                type="positive",
+            )
             refresh_claims()
         except Exception as exc:  # noqa: BLE001
             ui.notify(str(exc), type="negative")
@@ -1718,9 +2180,29 @@ def build_prompts_tab() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _ensure_db_migrations() -> None:
+    """Idempotent schema patches so GUI queries work on pre-migration databases."""
+    from init_db import (  # noqa: PLC0415
+        migrate_claims_columns,
+        migrate_segments_columns,
+        migrate_videos_columns,
+        migrate_workflow_jobs_table,
+    )
+
+    conn = connect_db()
+    try:
+        migrate_videos_columns(conn)
+        migrate_segments_columns(conn)
+        migrate_claims_columns(conn)
+        migrate_workflow_jobs_table(conn)
+    finally:
+        conn.close()
+
+
 @ui.page("/")
 def main_page() -> None:
     ui.add_head_html(PAGE_CSS)
+    _ensure_db_migrations()
     ctx = AppContext()
 
     with ui.row().classes("items-baseline gap-3 mb-4 w-full flex-wrap"):
