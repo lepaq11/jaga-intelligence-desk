@@ -16,6 +16,9 @@ GEMINI_API_KEY_ENV = "GEMINI_API_KEY"
 GEMINI_MISSING_MESSAGE = (
     "GEMINI_API_KEY missing. Add it to .env or export it before starting panel."
 )
+LIVE_EVENT_DEFERRED_MESSAGE = (
+    "Live event has not started yet. Try again after it starts or after it ends."
+)
 
 WORKFLOW_STEPS = (
     ("discovery", "Discovery"),
@@ -31,7 +34,7 @@ GLOBAL_VIDEO_ID = "__global__"
 DISCOVER_STEP = "discover"
 
 DEFERRED_TRANSCRIPT_STATUSES = {
-    "download_deferred": ("subtitles", "not_started", "Resume download"),
+    "download_deferred": ("subtitles", "not_started", "Retry later / Resume download"),
     "parse_deferred": ("parsed", "downloaded", "Resume parse"),
     "segment_deferred": ("segmented", "parsed", "Resume segment"),
 }
@@ -402,6 +405,16 @@ def classify_job_result(
     payload = parse_stdout_json(stdout)
     skip_reason = None
     if payload:
+        results = payload.get("results") or []
+        if results:
+            first = results[0]
+            if first.get("transcript_status") == "download_deferred":
+                msg = (
+                    first.get("error_message")
+                    or LIVE_EVENT_DEFERRED_MESSAGE
+                )
+                sr = first.get("skip_reason") or "live_event_not_started"
+                return "skipped", msg, sr
         jaga_warning = payload.get("jaga_below_min_score_warning")
         if isinstance(jaga_warning, str) and jaga_warning.strip():
             return "skipped", jaga_warning.strip(), jaga_warning.strip()
@@ -543,7 +556,10 @@ def get_deferred_ui(video: dict[str, Any]) -> dict[str, Any] | None:
     if ts in DEFERRED_TRANSCRIPT_STATUSES:
         step, resume_status, label = DEFERRED_TRANSCRIPT_STATUSES[ts]
         descriptions = {
-            "download_deferred": "Pobieranie napisów wstrzymane",
+            "download_deferred": (
+                "Transmisja zaplanowana — napisy będą dostępne po starcie "
+                "lub zakończeniu live."
+            ),
             "parse_deferred": "Parsowanie VTT wstrzymane",
             "segment_deferred": "Segmentacja wstrzymana",
         }
@@ -596,11 +612,17 @@ def resume_claims_workflow(video_id: str) -> int:
 
 def determine_next_step(video: dict[str, Any]) -> tuple[str | None, list[str] | None, str | None]:
     """Return (step_key, script_args, info_message) for Run next step."""
+    ts = video.get("transcript_status") or "not_started"
+    if ts == "download_deferred":
+        return (
+            None,
+            None,
+            "Transmisja prawdopodobnie jeszcze się nie zaczęła albo napisy nie są gotowe.",
+        )
     if is_workflow_paused(video):
         return None, None, "Workflow paused — use Resume before Run next step."
 
     vid = video["video_id"]
-    ts = video.get("transcript_status") or "not_started"
     pending = int(video.get("pending_claim_segments") or 0)
     claim_count = int(video.get("claim_count") or 0)
 
