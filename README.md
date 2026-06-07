@@ -148,6 +148,7 @@ pliki VTT do `transcripts/raw/`. Następnie aktualizuje bazę:
 
 - `transcript_status = 'downloaded'` + `transcript_path` — gdy znaleziono plik VTT,
 - `transcript_status = 'no_transcript'` — gdy film nie ma napisów,
+- `transcript_status = 'download_deferred'` — zaplanowany live / premiere (napisy jeszcze niedostępne),
 - `transcript_status = 'download_error'` — gdy yt-dlp nie zapisał VTT (VM / bot-check),
 - `transcript_status = 'error'` — nieoczekiwany błąd skryptu.
 
@@ -246,6 +247,12 @@ ls -lh transcripts/raw | grep k4xjYOFUo8c
 
 Przy sukcesie JSON powinien zawierać m.in. `downloaded_count: 1`, `cookies_used: true`,
 `remote_components_enabled: true`, `transcript_path` wskazujący na `.vtt`.
+
+**Zaplanowane live / premiere:** yt-dlp może zwrócić komunikat typu
+`This live event will begin in …`. To nie jest błąd pobierania — skrypt ustawia
+`transcript_status = 'download_deferred'` i `skip_reason = 'live_event_not_started'`
+(bez zwiększania `error_count`). Po starcie transmisji użyj **Retry later / Resume download**
+w GUI albo `--force`.
 
 Sprawdzenie stanu bazy:
 

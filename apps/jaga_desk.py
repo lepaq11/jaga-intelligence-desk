@@ -121,7 +121,7 @@ TRANSCRIPT_STATUS_CHIP: dict[str, tuple[str, str]] = {
     "no_transcript": ("Brak napisów", "jd-ts-error"),
     "parse_error": ("Błąd parsowania", "jd-ts-error"),
     "segment_error": ("Błąd segmentacji", "jd-ts-error"),
-    "download_deferred": ("Wstrzymane", "jd-ts-deferred"),
+    "download_deferred": ("Zaplanowane / poczekaj", "jd-ts-deferred"),
     "parse_deferred": ("Wstrzymane", "jd-ts-deferred"),
     "segment_deferred": ("Wstrzymane", "jd-ts-deferred"),
 }
@@ -1466,7 +1466,7 @@ def build_videos_tab(ctx: AppContext) -> None:
                     with ui.row().classes("jd-video-header-badges"):
                         _render_status_chip(vs_label, vs_css)
                         _render_status_chip(ts_label, ts_css)
-                        if paused and not editorial_locked:
+                        if paused and not editorial_locked and ts != "download_deferred":
                             _render_status_chip("Wstrzymane", "jd-ts-deferred")
                         if ts.endswith("_error") or ts in ("error", "no_transcript"):
                             _render_status_chip("Uwaga", "jd-ts-error")

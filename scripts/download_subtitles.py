@@ -49,6 +49,19 @@ NO_SUBTITLE_MARKERS = (
     "no automatic captions",
 )
 
+LIVE_EVENT_NOT_STARTED_MARKERS = (
+    "this live event will begin",
+    "premieres in",
+    "live event will begin",
+    "this video is upcoming",
+    "this live event is scheduled",
+)
+
+LIVE_EVENT_NOT_STARTED_NOTE = (
+    "Live event has not started yet. Try again after it starts or after it ends."
+)
+SKIP_REASON_LIVE_EVENT = "live_event_not_started"
+
 DOWNLOAD_ELIGIBLE_STATUSES = (
     "not_started",
     "error",
@@ -151,6 +164,11 @@ def download_skip_reason(
     status = row.get("transcript_status") or ""
     if status in DOWNLOAD_ELIGIBLE_STATUSES:
         return None
+    if status == "download_deferred":
+        return (
+            "transcript_status is 'download_deferred' (scheduled live — use Resume download "
+            "or --force to retry)"
+        )
     eligible = ", ".join(DOWNLOAD_ELIGIBLE_STATUSES)
     return (
         f"transcript_status is {status!r} "
@@ -278,6 +296,15 @@ def looks_like_no_subtitles(stderr: str) -> bool:
     return any(marker in text for marker in NO_SUBTITLE_MARKERS)
 
 
+def looks_like_live_event_not_started(output: str) -> bool:
+    text = (output or "").lower()
+    return any(marker in text for marker in LIVE_EVENT_NOT_STARTED_MARKERS)
+
+
+def yt_dlp_output_text(result: subprocess.CompletedProcess[str]) -> str:
+    return f"{result.stderr or ''}\n{result.stdout or ''}"
+
+
 def update_video(conn, video_id: str, status: str, transcript_path: str | None) -> None:
     processed_at = datetime.now(timezone.utc).isoformat()
     conn.execute(
@@ -359,6 +386,7 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
                 return result_from_existing(video, vtt, skipped_existing=True)
 
         result, diagnostics = run_yt_dlp_subs(video["url"])
+        yt_output = yt_dlp_output_text(result)
         downloaded_files = downloaded_files_relative(video_id)
         vtt = select_best_vtt(video_id)
 
@@ -373,6 +401,17 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
                 selected_sub_lang,
                 len(downloaded_files),
                 diagnostics["cookies_used"],
+            )
+        elif looks_like_live_event_not_started(yt_output):
+            status = "download_deferred"
+            transcript_path = None
+            selected_sub_lang = None
+            downloaded_files = []
+            error_message = LIVE_EVENT_NOT_STARTED_NOTE
+            logger.info(
+                "Scheduled live for %s — deferring subtitle download (%s)",
+                video_id,
+                SKIP_REASON_LIVE_EVENT,
             )
         elif result.returncode != 0 and looks_like_no_subtitles(result.stderr):
             status = "no_transcript"
@@ -422,6 +461,11 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
         "skipped_existing": skipped_existing,
     }
     payload.update(diagnostics)
+    if status == "download_deferred":
+        payload["status"] = "deferred"
+        payload["skip_reason"] = SKIP_REASON_LIVE_EVENT
+        payload["downloaded_files"] = []
+        payload["transcript_path"] = None
     if error_message:
         payload["error_message"] = error_message
     return payload
@@ -443,6 +487,9 @@ def build_summary(
         "error_count": sum(
             r["transcript_status"] in ("error", "download_error") for r in results
         ),
+        "deferred_count": sum(
+            r["transcript_status"] == "download_deferred" for r in results
+        ),
         "cookies_used": cookies_used,
         "remote_components_enabled": True,
         "ignore_no_formats_error": True,
@@ -458,6 +505,10 @@ def build_summary(
         summary["selected_sub_lang"] = first.get("selected_sub_lang")
         summary["downloaded_files"] = first.get("downloaded_files")
         summary["cookies_used"] = bool(first.get("cookies_used", cookies_used))
+        if first.get("skip_reason"):
+            summary["skip_reason"] = first.get("skip_reason")
+        if first.get("transcript_status") == "download_deferred":
+            summary["transcript_path"] = None
     return summary
 
 
@@ -518,9 +569,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     logger.info(
-        "Done: %d checked, %d downloaded, %d no_transcript, %d error",
+        "Done: %d checked, %d downloaded, %d deferred, %d no_transcript, %d error",
         summary["checked_videos_count"],
         summary["downloaded_count"],
+        summary.get("deferred_count", 0),
         summary["no_transcript_count"],
         summary["error_count"],
     )
