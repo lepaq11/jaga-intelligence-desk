@@ -53,6 +53,10 @@ jaga-intelligence-desk/
     show_claims.py        # podgląd claims w terminalu
     export_claims.py      # eksport claims do CSV / Markdown
     backup_db.py          # kopia zapasowa data/jaga.sqlite → backups/
+    start_panel.sh        # uruchom panel NiceGUI w tmux (VM)
+    stop_panel.sh         # zatrzymaj sesję tmux jaga-panel
+    status_panel.sh       # status panelu, portu 8080, .env, cookies
+    update_vm.sh          # backup + git pull + deps + restart panelu (VM)
   backups/                # kopie bazy (ignorowane w git)
 ```
 
@@ -63,14 +67,19 @@ segmentacja, ekstrakcja Gemini, re-segmentacja wielu filmów) zrób kopię:
 
 ```bash
 python scripts/backup_db.py
+python scripts/backup_db.py --keep-last 20
 ```
 
 Skrypt tworzy `backups/jaga-YYYYMMDD-HHMMSS.sqlite` (folder `backups/` nie trafia
-do repozytorium). W panelie NiceGUI jest też przycisk **Backup database**.
+do repozytorium). Domyślnie **nie usuwa** starszych kopii. Opcja `--keep-last N`
+zostawia tylko N najnowszych plików w `backups/` (używana też przez
+`scripts/update_vm.sh` z `--keep-last 30`). Nie backupuje `.env`, cookies, VTT ani logów.
 
 **Testy** (`scripts/test_extract_claims_safety.py` i przyszłe) używają wyłącznie
 tymczasowej bazy w katalogu systemowym (`tempfile`), nigdy `data/jaga.sqlite` — nie
 czyszczą produkcyjnej bazy. Subprocesy testowe dostają zmienną `JAGA_DB_PATH`.
+
+W panelie NiceGUI jest też przycisk **Backup database**.
 
 W `.gitignore` ignorowane są m.in.: `data/`, `logs/`, `transcripts/raw/`, `exports/`,
 `secrets/` (cookies YouTube),
@@ -78,8 +87,59 @@ W `.gitignore` ignorowane są m.in.: `data/`, `logs/`, `transcripts/raw/`, `expo
 
 ## Wymagania
 
-- Python 3.9+ (testowane na Ubuntu VM)
+- Python 3.9+ (testowane na Ubuntu VM 24.04)
 - `yt-dlp`, `pyyaml`, `google-genai` i `nicegui` (instalowane z `requirements.txt`)
+- `tmux` (panel na VM), opcjonalnie Deno w `~/.deno` (solver JS dla yt-dlp)
+
+## VM operations
+
+Projekt na Google Cloud VM (Ubuntu 24.04) w katalogu `~/jaga-intelligence-desk`.
+Panel NiceGUI działa w sesji tmux `jaga-panel` na `127.0.0.1:8080`.
+
+### Start panelu
+
+```bash
+./scripts/start_panel.sh
+```
+
+Uruchamia `python apps/jaga_desk.py` w tmux, logi: `logs/panel.log`.
+Jeśli sesja już działa, skrypt nie startuje drugiej instancji.
+
+### Stop panelu
+
+```bash
+./scripts/stop_panel.sh
+```
+
+### Status panelu
+
+```bash
+./scripts/status_panel.sh
+```
+
+Pokazuje stan tmux, port 8080, obecność `.env` / `GEMINI_API_KEY` / cookies
+(bez wartości kluczy) oraz ostatnie 30 linii `logs/panel.log`.
+
+### Aktualizacja VM po pushu z Maca
+
+```bash
+./scripts/update_vm.sh
+```
+
+Workflow: sprawdzenie czystego `git status` → backup bazy (`--keep-last 30`) →
+`git pull` → `pip install` → `init_db.py` → `py_compile` → restart panelu.
+
+### Tunel z Maca
+
+```bash
+gcloud compute ssh bartek_lepak1234@n8n-bartek-serwer --zone us-central1-f -- -N -L 8081:127.0.0.1:8080
+```
+
+Potem w przeglądarce:
+
+```text
+http://127.0.0.1:8081
+```
 
 ## Instalacja
 
