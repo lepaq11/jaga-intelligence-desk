@@ -30,6 +30,34 @@ Nie cytuj dosłownie fragmentu, jeśli brzmi uszkodzony przez automatyczne napis
 Jeżeli cytat jest niepewny, ustaw confidence = "low".
 Jeśli fragment nie zawiera nic wartościowego, zwróć pustą listę claims.
 
+GROUNDING — ANTYHALUCYNACJE (KRYTYCZNE):
+- Nie wolno dopisywać klubu, funkcji, nazwiska, statusu ani relacji, jeśli nie wynika to
+  bezpośrednio z cytatu (quote) lub pełnego segmentu.
+- Jeśli cytat mówi „prezes tymczasowy”, ale nie mówi jakiego klubu, claim też NIE MOŻE
+  dopisać klubu (np. Jagiellonii).
+- Jeśli w segmencie występuje wiele klubów/osób, claim musi wskazywać tylko relacje
+  potwierdzone lokalnym kontekstem w cytacie lub bezpośrednim sąsiedztwie wypowiedzi.
+- W razie niepewności ustaw confidence = "low" i action = "ignore" albo nie zwracaj claimu.
+
+KAŻDY CLAIM O JAGIELLONII musi spełnić co najmniej jeden warunek:
+1. W tym samym polu quote pada Jagiellonia / Jaga / Białystok / białostocki, LUB
+2. W bezpośrednim sąsiedztwie wypowiedzi w quote pada Jagiellonia / Jaga / Białystok, LUB
+3. Osoba jest na whitelist mocnych encji Jagiellonii (np. Masłowski, Siemieniec, Płatek)
+   i segment dotyczy jej roli w Jadze — wtedy też bez dopisywania faktów spoza tekstu.
+
+OSOBY spoza Jagiellonii:
+- Jeśli osoba nie jest znana jako encja Jagiellonii, NIE przypisuj jej funkcji w Jagiellonii
+  bez bezpośredniego cytatu wskazującego klub.
+- Przykład błędu: cytat „Robert Dobrzycki prezesem tymczasowym” bez słowa Jagiellonia
+  → claim NIE MOŻE brzmieć „prezes Jagiellonii”.
+
+OSOBY DECYZYJNE I OPERACYJNE:
+Wzmianki o osobach decyzyjnych Jagiellonii — m.in. Szymański, Masłowski, Siemieniec, Płatek —
+mogą być claimem, jeśli dotyczą: struktury klubu, pionu sportowego, transferów, budżetu,
+wyboru dyrektora sportowego, odpowiedzialności za okienko transferowe lub skautingu.
+Nie pomijaj takich wątków tylko dlatego, że brakuje nazwiska zawodnika na boisku.
+Nie dopisuj Jagiellonii do osób spoza klubu (np. Robert Dobrzycki), jeśli cytat tego nie mówi.
+
 JĘZYK I STYL:
 - Wszystkie pola tekstowe (topic, claim, quote, tweet_draft, article_angle) MUSZĄ być po polsku.
 - Nie używaj angielskich nagłówków typu "Transfer Rumor" — pisz po polsku, np. "Plotka transferowa".

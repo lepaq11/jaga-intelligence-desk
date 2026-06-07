@@ -16,7 +16,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 from common import CONFIG_DIR, connect_db, resolve_db_path, setup_logging
-from term_disambiguation import segment_has_strong_operational_terms
+from term_disambiguation import (
+    fold_polish,
+    has_jaga_disambiguation_context,
+    segment_has_strong_operational_terms,
+)
 
 PROMPT_TEMPLATE_PATH = CONFIG_DIR / "prompts" / "extract_claims.md"
 
@@ -46,6 +50,70 @@ VALID_ACTIONS = {"ignore", "monitor", "tweet", "article"}
 JAGA_MARKERS = ("jagiellonia", "jagiellonii", "jagiellonią", "jaga", "białystok", "bialystok")
 STRONG_JAGA_TERMS = set(JAGA_MARKERS)
 DEFAULT_EXCERPT_WINDOW = 500
+
+JAGA_CLUB_IN_CLAIM_MARKERS = (
+    "jagiellonia",
+    "jagiellonii",
+    "jagiellonią",
+    "jagiellonie",
+    "jagielloniów",
+    "jagiellonię",
+)
+
+GROUNDING_EVIDENCE_MARKERS = (
+    "jagiellonia",
+    "jagiellonii",
+    "jagiellonią",
+    "jagiellonie",
+    "jagielloniów",
+    "jagiellonię",
+    "jaga",
+    "białystok",
+    "bialystok",
+    "białostock",
+    "bialostock",
+    "białostocki",
+    "bialostocki",
+)
+
+STRONG_JAGA_PERSON_ENTITIES = (
+    "masłowski",
+    "maslowski",
+    "łukasz masłowski",
+    "lukasz maslowski",
+    "siemieniec",
+    "adrian siemieniec",
+    "płatek",
+    "platek",
+    "wojtuszek",
+    "mazurek",
+    "abramowicz",
+    "imaz",
+    "romanczuk",
+    "szmyt",
+    "vital",
+    "perchel",
+    "maciej szymański",
+    "maciej szymanski",
+)
+
+JAGA_ROLE_PHRASES = (
+    "prezes",
+    "dyrektor sportowy",
+    "dyrektor sportow",
+    "pion sportowy",
+    "zarząd",
+    "zarzad",
+    "rada nadzorcza",
+)
+
+VALIDATION_WARNINGS = frozenset(
+    {
+        "ungrounded_jagiellonia_context",
+        "ambiguous_club_context",
+        "person_role_not_supported_by_quote",
+    }
+)
 
 DEFAULT_PROMPT_TEMPLATE = """Jesteś asystentem redakcyjnym serwisu JagaUpdates.
 
@@ -84,6 +152,15 @@ Nie wzmacniaj niepewnych informacji — nie podnoś spekulacji do rangi faktów.
 Nie cytuj dosłownie fragmentu, jeśli brzmi uszkodzony przez automatyczne napisy.
 Jeżeli cytat jest niepewny, ustaw confidence = "low".
 Jeśli fragment nie zawiera nic wartościowego, zwróć pustą listę claims.
+
+GROUNDING — ANTYHALUCYNACJE (KRYTYCZNE):
+- Nie wolno dopisywać klubu, funkcji, nazwiska, statusu ani relacji, jeśli nie wynika to
+  bezpośrednio z cytatu (quote) lub pełnego segmentu.
+- Jeśli cytat mówi „prezes tymczasowy”, ale nie mówi jakiego klubu, claim też NIE MOŻE
+  dopisać klubu (np. Jagiellonii).
+- W razie niepewności ustaw confidence = "low" i action = "ignore" albo nie zwracaj claimu.
+- Osoba spoza Jagiellonii (np. Robert Dobrzycki) nie może dostać funkcji w Jagiellonii
+  bez bezpośredniego cytatu wskazującego klub.
 
 JĘZYK I STYL:
 - Wszystkie pola tekstowe (topic, claim, quote, tweet_draft, article_angle) MUSZĄ być po polsku.
@@ -598,6 +675,131 @@ def _coerce_importance(value: Any) -> int:
     return max(1, min(10, score))
 
 
+def _claim_surface_text(claim: dict[str, Any]) -> str:
+    parts = [
+        claim.get("claim") or "",
+        claim.get("topic") or "",
+        claim.get("quote") or "",
+        claim.get("tweet_draft") or "",
+        claim.get("article_angle") or "",
+    ]
+    clubs_raw = claim.get("clubs")
+    if isinstance(clubs_raw, list):
+        parts.extend(str(c) for c in clubs_raw)
+    elif clubs_raw:
+        parts.append(str(clubs_raw))
+    return "\n".join(parts)
+
+
+def _text_has_any_marker(text: str, markers: tuple[str, ...]) -> bool:
+    folded = fold_polish(text or "")
+    return any(marker in folded for marker in markers)
+
+
+def claim_mentions_jaga_club(claim: dict[str, Any]) -> bool:
+    return _text_has_any_marker(_claim_surface_text(claim), JAGA_CLUB_IN_CLAIM_MARKERS)
+
+
+def evidence_supports_jaga(*, quote: str, segment_text: str) -> bool:
+    return _text_has_any_marker(f"{quote}\n{segment_text}", GROUNDING_EVIDENCE_MARKERS)
+
+
+def claim_has_strong_jaga_entity(claim: dict[str, Any]) -> bool:
+    return _text_has_any_marker(_claim_surface_text(claim), STRONG_JAGA_PERSON_ENTITIES)
+
+
+def is_known_jaga_person(name: str) -> bool:
+    folded = fold_polish(name or "")
+    if not folded:
+        return False
+    return any(entity in folded or folded in entity for entity in STRONG_JAGA_PERSON_ENTITIES)
+
+
+def _people_from_claim(claim: dict[str, Any]) -> list[str]:
+    people = _coerce_str_list(claim.get("people"))
+    for entity in _coerce_str_list(claim.get("entities")):
+        if entity not in people:
+            people.append(entity)
+    return people
+
+
+def qualifies_jaga_entity_exception(
+    claim: dict[str, Any],
+    *,
+    segment_text: str,
+    matched_terms: list[str] | None = None,
+) -> bool:
+    if not claim_has_strong_jaga_entity(claim):
+        return False
+    context_text = f"{segment_text} {' '.join(matched_terms or [])}"
+    if not has_jaga_disambiguation_context(context_text):
+        return False
+    return segment_has_strong_operational_terms(
+        {"text": segment_text, "matched_terms": matched_terms or []}
+    )
+
+
+def validate_claim_grounding(
+    claim: dict[str, Any],
+    *,
+    segment_text: str,
+    matched_terms: list[str] | None = None,
+) -> str | None:
+    """Return validation_warning code or None if claim is grounded."""
+    quote = claim.get("quote") or ""
+    segment = segment_text or ""
+
+    if claim_mentions_jaga_club(claim):
+        if evidence_supports_jaga(quote=quote, segment_text=segment):
+            return None
+        if qualifies_jaga_entity_exception(
+            claim, segment_text=segment, matched_terms=matched_terms
+        ):
+            return None
+        return "ungrounded_jagiellonia_context"
+
+    claim_text = claim.get("claim") or ""
+    folded_claim = fold_polish(claim_text)
+    folded_quote = fold_polish(quote)
+    role_in_claim = any(role in folded_claim for role in JAGA_ROLE_PHRASES)
+    role_in_quote = any(role in folded_quote for role in JAGA_ROLE_PHRASES)
+
+    if role_in_claim and role_in_quote and not evidence_supports_jaga(
+        quote=quote, segment_text=segment
+    ):
+        for person in _people_from_claim(claim):
+            if person and not is_known_jaga_person(person):
+                return "person_role_not_supported_by_quote"
+        if "jagiellon" in folded_claim:
+            return "ungrounded_jagiellonia_context"
+
+    clubs = _coerce_str_list(claim.get("clubs"))
+    if clubs and not evidence_supports_jaga(quote=quote, segment_text=segment):
+        if any("jagiellon" in fold_polish(c) for c in clubs):
+            return "ungrounded_jagiellonia_context"
+
+    return None
+
+
+def apply_grounding_validation(
+    claim: dict[str, Any],
+    *,
+    segment_text: str,
+    matched_terms: list[str] | None = None,
+) -> dict[str, Any]:
+    warning = validate_claim_grounding(
+        claim, segment_text=segment_text, matched_terms=matched_terms
+    )
+    if not warning:
+        return claim
+    updated = dict(claim)
+    updated["validation_warning"] = warning
+    updated["confidence"] = "low"
+    updated["action"] = "ignore"
+    updated["status"] = "needs_verification"
+    return updated
+
+
 def normalize_claim(raw_claim: dict[str, Any]) -> dict[str, Any]:
     """Normalize one raw claim dict into a DB-ready record."""
     claim_type = _clamp_choice(raw_claim.get("claim_type"), VALID_CLAIM_TYPES, "analysis")
@@ -672,8 +874,8 @@ def insert_claims(
                 entities, people, clubs,
                 tone, confidence, importance_score, action,
                 tweet_draft, article_angle, clip_command,
-                source_model, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)
+                source_model, status, validation_warning, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 segment["segment_id"],
@@ -700,6 +902,8 @@ def insert_claims(
                 claim["article_angle"],
                 clip_command,
                 source_model,
+                claim.get("status", "new"),
+                claim.get("validation_warning"),
                 created_at,
             ),
         )
@@ -720,8 +924,21 @@ def process_segment(
         raw_response, source_model = get_model_response(segment, opts)
         parsed = parse_model_response(raw_response)
         raw_claims = parsed["claims"][:MAX_CLAIMS_PER_SEGMENT]
-        normalized = [normalize_claim(c) for c in raw_claims if isinstance(c, dict)]
-        normalized = [c for c in normalized if c["claim"]]
+        matched_terms = parse_matched_terms(segment.get("matched_terms"))
+        segment_text = segment.get("text") or ""
+        normalized: list[dict[str, Any]] = []
+        for raw in raw_claims:
+            if not isinstance(raw, dict):
+                continue
+            item = normalize_claim(raw)
+            if not item["claim"]:
+                continue
+            item = apply_grounding_validation(
+                item,
+                segment_text=segment_text,
+                matched_terms=matched_terms,
+            )
+            normalized.append(item)
 
         delete_existing_claims(conn, segment_id)
         if normalized:

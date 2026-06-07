@@ -230,6 +230,7 @@ PAGE_CSS = """
     border: 1px solid #d1d5db; font-size: 0.85rem; margin-top: 8px;
   }
   .jd-video-header-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .jd-validation-warning { background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }
 </style>
 """
 
@@ -362,7 +363,7 @@ def fetch_claims(
             c.start_time, c.end_time, c.start_seconds, c.end_seconds,
             c.topic, c.claim, c.claim_type, c.quote, c.confidence,
             c.importance_score, c.action, c.tweet_draft, c.article_angle,
-            c.clip_command, c.status, c.created_at, c.source_model
+            c.clip_command, c.status, c.validation_warning, c.created_at, c.source_model
         FROM transcript_claims c
         LEFT JOIN videos v ON v.video_id = c.video_id
         WHERE COALESCE(c.importance_score, 0) >= ?
@@ -1114,6 +1115,10 @@ def build_claims_tab(ctx: AppContext) -> None:
             badges.append(_badge(str(claim["claim_type"]), "jd-type"))
         if claim.get("confidence"):
             badges.append(_badge(str(claim["confidence"]), "jd-confidence"))
+        if claim.get("validation_warning"):
+            badges.append(
+                _badge("Wymaga weryfikacji: kontekst niepewny", "jd-validation-warning")
+            )
         badges.append(_badge(STATUS_LABELS.get(current_status, current_status), f"jd-{current_status}"))
 
         with ui.card().classes("w-full"):

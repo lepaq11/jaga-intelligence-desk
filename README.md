@@ -75,7 +75,8 @@ do repozytorium). Domyślnie **nie usuwa** starszych kopii. Opcja `--keep-last N
 zostawia tylko N najnowszych plików w `backups/` (używana też przez
 `scripts/update_vm.sh` z `--keep-last 30`). Nie backupuje `.env`, cookies, VTT ani logów.
 
-**Testy** (`scripts/test_extract_claims_safety.py` i przyszłe) używają wyłącznie
+**Testy** (`scripts/test_extract_claims_safety.py`, `scripts/test_claim_grounding.py`
+i przyszłe) używają wyłącznie
 tymczasowej bazy w katalogu systemowym (`tempfile`), nigdy `data/jaga.sqlite` — nie
 czyszczą produkcyjnej bazy. Subprocesy testowe dostają zmienną `JAGA_DB_PATH`.
 
@@ -485,6 +486,30 @@ modelu i zapisuje claims do `transcript_claims`.
 Pole **`quote`** w claimie to oczyszczony fragment wypowiedzi z transkrypcji (nie krótki
 cytat tweetowy) — szablon promptu w `config/prompts/extract_claims.md`; w bazie obcinany
 do 1200 znaków jako limit bezpieczeństwa.
+
+#### Grounding / antyhalucynacje
+
+Claimy muszą być **bezpośrednio wspierane** przez cytat (`quote`) i pełny segment.
+Model nie może dopinać Jagiellonii do osoby lub funkcji bez dowodu w tekście
+(np. „prezes tymczasowy” bez klubu w cytacie → claim nie może brzmieć „prezes Jagiellonii”).
+
+Po odpowiedzi Gemini skrypt uruchamia `validate_claim_grounding()`:
+
+- `ungrounded_jagiellonia_context` — claim wspomina Jagiellonię, cytat/segment nie,
+- `person_role_not_supported_by_quote` — rola osoby spoza klubu przypisana do Jagi bez cytatu,
+- `ambiguous_club_context` — zarezerwowane na wieloznaczny kontekst klubów.
+
+Claim z `validation_warning` trafia do bazy ze statusem **`needs_verification`**
+(action `ignore`, confidence `low`). W panelu Claims widać badge
+**„Wymaga weryfikacji: kontekst niepewny”**.
+
+Test walidacji:
+
+```bash
+python scripts/test_claim_grounding.py
+```
+
+Szablon promptu: `config/prompts/extract_claims.md` (sekcja GROUNDING).
 
 **Zalecana kolejność testów:**
 
