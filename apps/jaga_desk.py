@@ -175,6 +175,19 @@ EDITORIAL_BTN_SPECS: tuple[tuple[str, str], ...] = (
     ("archived", "Archiwizuj"),
     ("new", "Przywróć nowe"),
 )
+ARTICLE_STATUSES = ("draft", "needs_review", "ready", "used", "archived")
+ARTICLE_STATUS_LABELS = {
+    "draft": "Szkic",
+    "needs_review": "Do przeglądu",
+    "ready": "Gotowy",
+    "used": "Użyty",
+    "archived": "Zarchiwizowany",
+}
+ARTICLE_BASKET_WARNING = (
+    "Uwaga: część claimów wymaga weryfikacji. "
+    "Nie traktuj szkicu jako gotowego tekstu bez sprawdzenia źródeł."
+)
+
 STATUS_NOTIFY_LABELS = {
     "new": "Przywrócono jako nowe",
     "needs_verification": "Oznaczono do weryfikacji",
@@ -394,8 +407,12 @@ class AppContext:
     tabs: Any = None
     claims_tab: Any = None
     videos_tab: Any = None
+    articles_tab: Any = None
     video_input: Any = None
+    article_claim_ids_input: Any = None
     refresh_claims: Callable[[], None] | None = None
+    refresh_articles: Callable[[], None] | None = None
+    refresh_article_basket: Callable[[], None] | None = None
     refresh_videos: Callable[[], None] | None = None
     refresh_video_list_fn: Callable[[], None] | None = None
     refresh_discovery_bar_fn: Callable[[], None] | None = None
@@ -417,7 +434,32 @@ def _ui_state() -> dict[str, Any]:
         state["video_filters"] = dict(DEFAULT_VIDEO_FILTERS)
     if "claims_filters" not in state:
         state["claims_filters"] = dict(DEFAULT_CLAIMS_FILTERS)
+    if "article_basket" not in state:
+        state["article_basket"] = []
     return state
+
+
+def _article_basket() -> list[int]:
+    return _ui_state().setdefault("article_basket", [])
+
+
+def article_basket_ids() -> list[int]:
+    return list(_article_basket())
+
+
+def add_to_article_basket(claim_id: int) -> bool:
+    basket = _article_basket()
+    if claim_id in basket:
+        return False
+    basket.append(int(claim_id))
+    return True
+
+
+def remove_from_article_basket(claim_id: int) -> None:
+    basket = _article_basket()
+    cid = int(claim_id)
+    if cid in basket:
+        basket.remove(cid)
 
 
 def _persist_active_tab(ctx: AppContext) -> None:
@@ -428,6 +470,8 @@ def _persist_active_tab(ctx: AppContext) -> None:
         _ui_state()["active_tab"] = "claims"
     elif tab_obj is ctx.videos_tab:
         _ui_state()["active_tab"] = "videos"
+    elif tab_obj is ctx.articles_tab:
+        _ui_state()["active_tab"] = "articles"
     else:
         _ui_state()["active_tab"] = "prompts"
 
@@ -669,6 +713,217 @@ def update_claim_status(claim_id: int, status: str) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# DB: articles
+# ---------------------------------------------------------------------------
+
+
+def fetch_article_drafts(*, status: str = "all") -> list[dict[str, Any]]:
+    sql = """
+        SELECT
+            a.article_id, a.title, a.lead, a.body, a.summary, a.angle,
+            a.status, a.source_model, a.created_at, a.updated_at,
+            COUNT(adc.claim_id) AS claim_count
+        FROM article_drafts a
+        LEFT JOIN article_draft_claims adc ON adc.article_id = a.article_id
+    """
+    params: list[Any] = []
+    if status != "all":
+        sql += " WHERE a.status = ?"
+        params.append(status)
+    sql += """
+        GROUP BY a.article_id
+        ORDER BY COALESCE(a.updated_at, a.created_at) DESC, a.article_id DESC
+        LIMIT 100
+    """
+    conn = connect_db()
+    try:
+        return [dict(row) for row in conn.execute(sql, params).fetchall()]
+    finally:
+        conn.close()
+
+
+def fetch_article_draft(article_id: int) -> dict[str, Any] | None:
+    conn = connect_db()
+    try:
+        row = conn.execute(
+            """
+            SELECT article_id, title, lead, body, summary, angle, status,
+                   source_model, created_at, updated_at, exported_at
+            FROM article_drafts WHERE article_id = ?
+            """,
+            (article_id,),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def fetch_draft_claim_ids(article_id: int) -> list[int]:
+    conn = connect_db()
+    try:
+        rows = conn.execute(
+            """
+            SELECT claim_id FROM article_draft_claims
+            WHERE article_id = ?
+            ORDER BY position ASC, claim_id ASC
+            """,
+            (article_id,),
+        ).fetchall()
+        return [int(r[0]) for r in rows]
+    finally:
+        conn.close()
+
+
+def fetch_claims_by_ids(claim_ids: list[int]) -> list[dict[str, Any]]:
+    if not claim_ids:
+        return []
+    placeholders = ",".join("?" * len(claim_ids))
+    conn = connect_db()
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT c.claim_id, c.topic, c.claim, c.quote, c.article_angle,
+                COALESCE(c.channel_name, v.channel_name) AS channel_name,
+                COALESCE(c.video_title, v.title) AS video_title,
+                COALESCE(c.video_url, v.url) AS video_url,
+                c.start_time, c.end_time, c.start_seconds, c.end_seconds,
+                c.status, c.confidence, c.validation_warning
+            FROM transcript_claims c
+            LEFT JOIN videos v ON v.video_id = c.video_id
+            WHERE c.claim_id IN ({placeholders})
+            ORDER BY c.claim_id ASC
+            """,
+            claim_ids,
+        ).fetchall()
+        by_id = {int(r["claim_id"]): dict(r) for r in rows}
+        return [by_id[cid] for cid in claim_ids if cid in by_id]
+    finally:
+        conn.close()
+
+
+def claims_need_editorial_warning(claim_ids: list[int]) -> bool:
+    if not claim_ids:
+        return False
+    placeholders = ",".join("?" * len(claim_ids))
+    conn = connect_db()
+    try:
+        row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS n FROM transcript_claims
+            WHERE claim_id IN ({placeholders})
+              AND (
+                (validation_warning IS NOT NULL AND TRIM(validation_warning) != '')
+                OR LOWER(COALESCE(confidence, '')) = 'low'
+                OR status = 'needs_verification'
+              )
+            """,
+            claim_ids,
+        ).fetchone()
+        return int(row["n"] or 0) > 0
+    finally:
+        conn.close()
+
+
+def update_article_draft_fields(
+    article_id: int,
+    *,
+    title: str,
+    lead: str,
+    body: str,
+    summary: str,
+    angle: str,
+    status: str,
+) -> None:
+    if status not in ARTICLE_STATUSES:
+        raise ValueError(f"Nieobsługiwany status artykułu: {status}")
+    conn = connect_db()
+    try:
+        conn.execute(
+            """
+            UPDATE article_drafts
+            SET title = ?, lead = ?, body = ?, summary = ?, angle = ?,
+                status = ?, updated_at = datetime('now')
+            WHERE article_id = ?
+            """,
+            (title, lead, body, summary, angle, status, article_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def set_article_status(article_id: int, status: str) -> None:
+    if status not in ARTICLE_STATUSES:
+        raise ValueError(f"Nieobsługiwany status artykułu: {status}")
+    conn = connect_db()
+    try:
+        conn.execute(
+            """
+            UPDATE article_drafts
+            SET status = ?, updated_at = datetime('now')
+            WHERE article_id = ?
+            """,
+            (status, article_id),
+        )
+        if status == "used":
+            rows = conn.execute(
+                "SELECT claim_id FROM article_draft_claims WHERE article_id = ?",
+                (article_id,),
+            ).fetchall()
+            for row in rows:
+                conn.execute(
+                    """
+                    UPDATE transcript_claims
+                    SET status = 'used_article', updated_at = datetime('now')
+                    WHERE claim_id = ?
+                      AND COALESCE(status, 'new') != 'rejected'
+                    """,
+                    (int(row[0]),),
+                )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def format_article_sources(claims: list[dict[str, Any]]) -> str:
+    lines = ["Źródła:"]
+    for idx, claim in enumerate(claims, 1):
+        url = yt_url(claim) or claim.get("video_url") or ""
+        lines.append(
+            f"{idx}. {claim.get('channel_name') or '—'}, "
+            f"„{claim.get('video_title') or '—'}”, "
+            f"{claim.get('start_time') or '—'}–{claim.get('end_time') or '—'}, "
+            f"{url}"
+        )
+    return "\n".join(lines)
+
+
+def format_full_article(draft: dict[str, Any]) -> str:
+    parts = []
+    if has_content(draft.get("title")):
+        parts.append(str(draft["title"]))
+    if has_content(draft.get("lead")):
+        parts.append(str(draft["lead"]))
+    if has_content(draft.get("body")):
+        parts.append(str(draft["body"]))
+    return "\n\n".join(parts)
+
+
+def go_to_articles_with_basket(ctx: AppContext) -> None:
+    ids = article_basket_ids()
+    if not ids:
+        ui.notify("Koszyk jest pusty", type="warning")
+        return
+    if ctx.tabs is not None and ctx.articles_tab is not None:
+        ctx.tabs.set_value(ctx.articles_tab)
+    if ctx.article_claim_ids_input is not None:
+        ctx.article_claim_ids_input.set_value(",".join(str(i) for i in ids))
+    if ctx.refresh_articles:
+        ctx.refresh_articles()
+    ui.notify(f"Przeniesiono {len(ids)} claimów do Articles", type="info")
 
 
 # ---------------------------------------------------------------------------
@@ -1551,6 +1806,294 @@ def show_claims_for_video(ctx: AppContext, video_id: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Articles tab
+# ---------------------------------------------------------------------------
+
+
+def open_article_editor(ctx: AppContext, article_id: int) -> None:
+    draft = fetch_article_draft(article_id)
+    if not draft:
+        ui.notify(f"Szkic #{article_id} nie istnieje", type="negative")
+        return
+    claim_ids = fetch_draft_claim_ids(article_id)
+    claims = fetch_claims_by_ids(claim_ids)
+
+    with ui.dialog() as dialog, ui.card().classes("w-full max-w-4xl p-4 gap-2"):
+        ui.label(f"Article #{article_id}").classes("text-lg font-bold")
+        title_in = ui.input("Title", value=draft.get("title") or "").classes("w-full")
+        status_in = ui.select(
+            ARTICLE_STATUS_LABELS,
+            value=draft.get("status") or "draft",
+            label="Status",
+        ).classes("w-48")
+        lead_in = ui.textarea("Lead", value=draft.get("lead") or "").classes("w-full").props(
+            "rows=3"
+        )
+        body_in = ui.textarea("Body", value=draft.get("body") or "").classes("w-full").props(
+            "rows=16"
+        )
+        summary_in = ui.textarea("Summary", value=draft.get("summary") or "").classes(
+            "w-full"
+        ).props("rows=2")
+        angle_in = ui.input("Angle", value=draft.get("angle") or "").classes("w-full")
+
+        ui.label("Powiązane claimy").classes("text-sm font-semibold mt-2")
+        for claim in claims:
+            warn = " ⚠" if has_content(claim.get("validation_warning")) else ""
+            ui.label(
+                f"#{claim['claim_id']}{warn}: {(claim.get('claim') or '')[:120]}"
+            ).classes("text-xs text-gray-600")
+
+        ui.label("Źródła").classes("text-sm font-semibold mt-2")
+        sources_text = format_article_sources(claims)
+        ui.label(sources_text).classes("text-xs whitespace-pre-wrap text-gray-600")
+
+        def _save() -> None:
+            try:
+                update_article_draft_fields(
+                    article_id,
+                    title=title_in.value or "",
+                    lead=lead_in.value or "",
+                    body=body_in.value or "",
+                    summary=summary_in.value or "",
+                    angle=angle_in.value or "",
+                    status=status_in.value or "draft",
+                )
+                ui.notify("Zapisano szkic", type="positive")
+                if ctx.refresh_articles:
+                    ctx.refresh_articles()
+                dialog.close()
+            except Exception as exc:  # noqa: BLE001
+                ui.notify(str(exc), type="negative")
+
+        def _set_status(st: str) -> None:
+            try:
+                set_article_status(article_id, st)
+                status_in.set_value(st)
+                ui.notify(f"Status → {ARTICLE_STATUS_LABELS.get(st, st)}", type="positive")
+                if ctx.refresh_articles:
+                    ctx.refresh_articles()
+                if st == "used" and ctx.refresh_claims:
+                    ctx.refresh_claims()
+            except Exception as exc:  # noqa: BLE001
+                ui.notify(str(exc), type="negative")
+
+        with ui.row().classes("gap-2 mt-3 flex-wrap"):
+            ui.button("Save changes", icon="save", on_click=_save).props("color=primary")
+            ui.button(
+                "Copy full article",
+                icon="content_copy",
+                on_click=lambda: copy_to_clipboard(format_full_article({
+                    "title": title_in.value,
+                    "lead": lead_in.value,
+                    "body": body_in.value,
+                }), label="artykuł"),
+            ).props("outline")
+            ui.button(
+                "Copy sources",
+                icon="content_copy",
+                on_click=lambda: copy_to_clipboard(sources_text, label="źródła"),
+            ).props("outline")
+            ui.button("Mark ready", on_click=lambda: _set_status("ready")).props("outline")
+            ui.button("Mark used", on_click=lambda: _set_status("used")).props("outline")
+            ui.button("Archive", on_click=lambda: _set_status("archived")).props("flat")
+            ui.button("Close", on_click=dialog.close).props("flat")
+    dialog.open()
+
+
+def build_articles_tab(ctx: AppContext) -> None:
+    saved = _ui_state().setdefault("articles_ui", {})
+    create_result = ui.column().classes("w-full gap-2 mt-3")
+    warning_banner = ui.column().classes("w-full")
+    drafts_container = ui.column().classes("w-full gap-3 mt-4")
+
+    with ui.card().classes("w-full p-4 mb-4"):
+        ui.label("Create from claims").classes("text-lg font-bold")
+        claim_ids_in = ui.input(
+            "Claim IDs",
+            value=saved.get("claim_ids", ""),
+            placeholder="12,15,18",
+        ).classes("w-full")
+        ctx.article_claim_ids_input = claim_ids_in
+        with ui.row().classes("gap-3 w-full flex-wrap"):
+            title_in = ui.input(
+                "Roboczy tytuł",
+                value=saved.get("working_title", ""),
+            ).classes("flex-1 min-w-48")
+            angle_in = ui.input(
+                "Angle / kierunek tekstu",
+                value=saved.get("working_angle", ""),
+            ).classes("flex-1 min-w-48")
+
+        def _parse_ids() -> list[int]:
+            raw = (claim_ids_in.value or "").strip()
+            if not raw:
+                return []
+            return [int(x.strip()) for x in raw.split(",") if x.strip()]
+
+        def _render_warning() -> None:
+            warning_banner.clear()
+            ids = _parse_ids()
+            if ids and claims_need_editorial_warning(ids):
+                with warning_banner:
+                    ui.label(ARTICLE_BASKET_WARNING).classes(
+                        "jd-deferred-banner w-full"
+                    )
+
+        def _persist_create_fields() -> None:
+            saved["claim_ids"] = claim_ids_in.value or ""
+            saved["working_title"] = title_in.value or ""
+            saved["working_angle"] = angle_in.value or ""
+
+        async def _run_draft(*, save: bool) -> None:
+            ids = _parse_ids()
+            if not ids:
+                ui.notify("Podaj co najmniej jeden claim_id", type="warning")
+                return
+            if not save and not is_gemini_configured():
+                provider = "mock"
+            elif save and not is_gemini_configured():
+                ui.notify(GEMINI_MISSING_MESSAGE, type="warning")
+                return
+            else:
+                provider = "gemini"
+            _persist_create_fields()
+            args = [
+                "--claim-ids",
+                ",".join(str(i) for i in ids),
+                "--provider",
+                provider,
+            ]
+            if title_in.value:
+                args.extend(["--title", title_in.value])
+            if angle_in.value:
+                args.extend(["--angle", angle_in.value])
+            args.append("--save" if save else "--dry-run")
+            code, payload, stderr = await run_script_json("create_article_draft.py", args)
+            create_result.clear()
+            if payload.get("error"):
+                ui.notify(str(payload["error"]), type="negative")
+                return
+            with create_result:
+                ui.label(payload.get("title") or "(bez tytułu)").classes("text-lg font-bold")
+                if has_content(payload.get("lead")):
+                    ui.label("Lead").classes("text-xs font-semibold text-gray-500 uppercase")
+                    ui.label(payload["lead"]).classes("text-sm leading-relaxed")
+                if has_content(payload.get("body")):
+                    ui.label("Body").classes("text-xs font-semibold text-gray-500 uppercase mt-2")
+                    with ui.element("div").classes(
+                        "w-full max-h-96 overflow-auto border rounded p-3 bg-gray-50 text-sm"
+                    ):
+                        ui.label(payload["body"]).classes("whitespace-pre-wrap")
+                notes = payload.get("verification_notes") or []
+                if notes:
+                    ui.label("Verification notes").classes(
+                        "text-xs font-semibold text-amber-800 uppercase mt-2"
+                    )
+                    for note in notes:
+                        ui.label(f"• {note}").classes("text-xs text-amber-900")
+                src_notes = payload.get("source_notes") or []
+                if src_notes:
+                    ui.label("Source notes").classes(
+                        "text-xs font-semibold text-gray-500 uppercase mt-2"
+                    )
+                    for note in src_notes:
+                        ui.label(f"• {note}").classes("text-xs text-gray-600")
+            if save and payload.get("article_created"):
+                ui.notify(f"Szkic zapisany: #{payload.get('article_id')}", type="positive")
+                refresh_drafts()
+                if ctx.refresh_claims:
+                    ctx.refresh_claims()
+            elif not save:
+                ui.notify("Podgląd szkicu gotowy", type="info")
+            if stderr:
+                print(f"create_article_draft stderr: {stderr[:400]}")
+
+        with ui.row().classes("gap-2 mt-2 flex-wrap"):
+            ui.button(
+                "Preview draft",
+                icon="visibility",
+                on_click=lambda: _run_draft(save=False),
+            ).props("outline color=primary")
+            create_props = "color=primary"
+            if not is_gemini_configured():
+                create_props += " disable"
+            ui.button(
+                "Create draft",
+                icon="auto_awesome",
+                on_click=lambda: _run_draft(save=True),
+            ).props(create_props)
+
+        claim_ids_in.on("update:model-value", lambda _: (_render_warning(), _persist_create_fields()))
+
+    def refresh_drafts() -> None:
+        _render_warning()
+        drafts_container.clear()
+        try:
+            drafts = fetch_article_drafts()
+        except Exception as exc:  # noqa: BLE001
+            ui.notify(str(exc), type="negative")
+            return
+        with drafts_container:
+            ui.label(f"Zapisane szkice: {len(drafts)}").classes("text-sm font-semibold")
+            if not drafts:
+                ui.label("Brak szkiców — utwórz pierwszy z claimów.").classes(
+                    "text-gray-400 italic"
+                )
+                return
+            for draft in drafts:
+                aid = int(draft["article_id"])
+                with ui.card().classes("w-full"):
+                    ui.label(draft.get("title") or f"Szkic #{aid}").classes("font-semibold")
+                    ui.label(
+                        f"Status: {ARTICLE_STATUS_LABELS.get(draft.get('status') or 'draft', draft.get('status'))} · "
+                        f"Claimy: {draft.get('claim_count', 0)} · "
+                        f"Utworzono: {format_created_at(draft.get('created_at'))} · "
+                        f"Zmieniono: {format_created_at(draft.get('updated_at'))}"
+                    ).classes("jd-meta")
+                    with ui.row().classes("gap-2 mt-2 flex-wrap"):
+                        ui.button(
+                            "Open",
+                            on_click=lambda a=aid: open_article_editor(ctx, a),
+                        ).props("dense color=primary")
+                        ui.button(
+                            "Copy article",
+                            icon="content_copy",
+                            on_click=lambda d=draft: copy_to_clipboard(
+                                format_full_article(d), label="artykuł"
+                            ),
+                        ).props("dense outline")
+                        def _mark_ready(aid: int = aid) -> None:
+                            set_article_status(aid, "ready")
+                            refresh_drafts()
+                            ui.notify("Oznaczono jako gotowy", type="positive")
+
+                        def _mark_used(aid: int = aid) -> None:
+                            set_article_status(aid, "used")
+                            refresh_drafts()
+                            if ctx.refresh_claims:
+                                ctx.refresh_claims()
+                            ui.notify("Oznaczono jako użyty", type="positive")
+
+                        def _archive(aid: int = aid) -> None:
+                            set_article_status(aid, "archived")
+                            refresh_drafts()
+                            ui.notify("Zarchiwizowano", type="info")
+
+                        ui.button("Mark ready", on_click=_mark_ready).props("dense outline")
+                        ui.button("Mark used", on_click=_mark_used).props("dense outline")
+                        ui.button("Archive", on_click=_archive).props("dense flat")
+
+    def refresh_articles() -> None:
+        _persist_create_fields()
+        _render_warning()
+        refresh_drafts()
+
+    ctx.refresh_articles = refresh_articles
+    refresh_articles()
+
+
+# ---------------------------------------------------------------------------
 # Claims tab
 # ---------------------------------------------------------------------------
 
@@ -1563,6 +2106,29 @@ def build_claims_tab(ctx: AppContext) -> None:
 
     stats_row = ui.row().classes("gap-2 mb-3 flex-wrap items-center")
     preset_row = ui.row().classes("gap-2 mb-3 flex-wrap")
+    basket_row = ui.row().classes("gap-2 mb-3 flex-wrap items-center w-full")
+
+    def render_basket() -> None:
+        basket_row.clear()
+        ids = article_basket_ids()
+        with basket_row:
+            ui.label(f"Article basket: {len(ids)} claim(ów)").classes(
+                "text-sm font-semibold text-gray-700"
+            )
+            if ids:
+                ui.label(", ".join(f"#{i}" for i in ids)).classes("text-xs text-gray-500")
+            ui.button(
+                "Create article from basket",
+                icon="newspaper",
+                on_click=lambda: go_to_articles_with_basket(ctx),
+            ).props("dense color=teal" + (" disable" if not ids else ""))
+            if ids:
+
+                def _clear_basket() -> None:
+                    _article_basket().clear()
+                    render_basket()
+
+                ui.button("Wyczyść koszyk", on_click=_clear_basket).props("dense flat")
 
     with ui.card().classes("w-full mb-4 p-4"):
         ui.label("Filtry redakcyjne").classes("text-sm font-semibold text-gray-600 mb-2")
@@ -1826,7 +2392,26 @@ def build_claims_tab(ctx: AppContext) -> None:
                     if has_content(v):
                         ui.label(f"{k}: {v}").classes("jd-tech-row")
 
-            with ui.row().classes("gap-2 mt-3 flex-wrap"):
+            with ui.row().classes("gap-2 mt-3 flex-wrap items-center"):
+                cid = int(claim["claim_id"])
+                in_basket = cid in article_basket_ids()
+
+                def _toggle_basket(claim_id: int = cid) -> None:
+                    if claim_id in article_basket_ids():
+                        remove_from_article_basket(claim_id)
+                        ui.notify(f"Claim #{claim_id} usunięty z koszyka", type="info")
+                    elif add_to_article_basket(claim_id):
+                        ui.notify(f"Claim #{claim_id} dodany do koszyka", type="positive")
+                    render_basket()
+                    refresh_claims()
+
+                ui.button(
+                    "Usuń z koszyka" if in_basket else "Add to article basket",
+                    icon="shopping_basket",
+                    on_click=_toggle_basket,
+                ).props(
+                    "dense outline color=teal" if not in_basket else "dense flat color=grey"
+                )
                 for btn_status, btn_label in EDITORIAL_BTN_SPECS:
                     active = current_status == btn_status
                     suggest = (
@@ -1849,6 +2434,7 @@ def build_claims_tab(ctx: AppContext) -> None:
         _persist_claim_filters()
         render_stats()
         render_presets()
+        render_basket()
         claim_container.clear()
         try:
             claims = fetch_claims(
@@ -1893,6 +2479,8 @@ def build_claims_tab(ctx: AppContext) -> None:
             ui.notify(str(exc), type="negative")
 
     ctx.refresh_claims = refresh_claims
+    ctx.refresh_article_basket = render_basket
+    render_basket()
     refresh_claims()
 
 
@@ -2391,6 +2979,7 @@ def build_prompts_tab() -> None:
 def _ensure_db_migrations() -> None:
     """Idempotent schema patches so GUI queries work on pre-migration databases."""
     from init_db import (  # noqa: PLC0415
+        migrate_article_tables,
         migrate_claims_columns,
         migrate_segments_columns,
         migrate_videos_columns,
@@ -2403,6 +2992,7 @@ def _ensure_db_migrations() -> None:
         migrate_segments_columns(conn)
         migrate_claims_columns(conn)
         migrate_workflow_jobs_table(conn)
+        migrate_article_tables(conn)
     finally:
         conn.close()
 
@@ -2441,27 +3031,32 @@ def main_page() -> None:
         ).classes("ml-auto")
 
     with ui.tabs().classes("w-full") as tabs:
-        claims_tab = ui.tab("Claims", icon="article")
         videos_tab = ui.tab("Videos", icon="video_library")
+        claims_tab = ui.tab("Claims", icon="article")
+        articles_tab = ui.tab("Articles", icon="newspaper")
         prompts_tab = ui.tab("Prompts", icon="description")
 
     ctx.tabs = tabs
     ctx.claims_tab = claims_tab
     ctx.videos_tab = videos_tab
+    ctx.articles_tab = articles_tab
 
     saved_tab = _ui_state().get("active_tab", DEFAULT_ACTIVE_TAB)
     tab_by_key = {
-        "claims": claims_tab,
         "videos": videos_tab,
+        "claims": claims_tab,
+        "articles": articles_tab,
         "prompts": prompts_tab,
     }
     initial_tab = tab_by_key.get(saved_tab, videos_tab)
 
     with ui.tab_panels(tabs, value=initial_tab).classes("w-full"):
-        with ui.tab_panel(claims_tab):
-            build_claims_tab(ctx)
         with ui.tab_panel(videos_tab):
             build_videos_tab(ctx)
+        with ui.tab_panel(claims_tab):
+            build_claims_tab(ctx)
+        with ui.tab_panel(articles_tab):
+            build_articles_tab(ctx)
         with ui.tab_panel(prompts_tab):
             build_prompts_tab()
 

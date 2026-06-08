@@ -154,3 +154,32 @@ ON workflow_jobs(video_id);
 
 CREATE INDEX IF NOT EXISTS idx_workflow_jobs_status
 ON workflow_jobs(status);
+
+CREATE TABLE IF NOT EXISTS article_drafts (
+    article_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    title         TEXT,
+    lead          TEXT,
+    body          TEXT,
+    summary       TEXT,
+    angle         TEXT,
+    status        TEXT DEFAULT 'draft',
+    source_model  TEXT,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT,
+    exported_at   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_article_drafts_status
+ON article_drafts(status);
+
+CREATE TABLE IF NOT EXISTS article_draft_claims (
+    article_id  INTEGER NOT NULL,
+    claim_id    INTEGER NOT NULL,
+    position    INTEGER DEFAULT 0,
+    PRIMARY KEY (article_id, claim_id),
+    FOREIGN KEY (article_id) REFERENCES article_drafts(article_id),
+    FOREIGN KEY (claim_id) REFERENCES transcript_claims(claim_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_article_draft_claims_claim_id
+ON article_draft_claims(claim_id);

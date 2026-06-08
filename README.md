@@ -783,6 +783,59 @@ Dla ponownej ekstrakcji: `--force` (gdy `claims_status` to `processed` / `no_cla
 
 Claimy z manual segmentu trafiają do redakcyjnej kolejki Inbox tak jak zwykłe claimy.
 
+### Article Workspace
+
+Zakładka **Articles** to redakcyjne narzędzie do tworzenia **roboczych szkiców artykułów**
+z zapisanych claimów (`transcript_claims`). Szkic **nie jest** gotowym opublikowanym
+artykułem — to materiał roboczy do dalszej redakcji. Eksport do WordPress / publikacja
+to osobny etap.
+
+#### Koszyk claimów (Claims → Articles)
+
+W zakładce **Claims** na każdej karcie: **Add to article basket**. Nad listą widać koszyk
+(liczba claimów, lista ID). **Create article from basket** przełącza na **Articles** i
+wypełnia pole Claim IDs. Koszyk jest w `app.storage.user` i nie resetuje się przy zmianie
+filtrów.
+
+#### Generowanie szkicu
+
+**Articles → Create from claims:**
+
+1. Pole `Claim IDs` (np. `12,15,18`), opcjonalnie roboczy tytuł i angle.
+2. **Preview draft** — `--dry-run` (bez zapisu; bez Gemini używa mock).
+3. **Create draft** — zapis do `article_drafts` + `article_draft_claims`.
+
+CLI:
+
+```bash
+python scripts/create_article_draft.py --claim-ids 1,2,3 --provider mock --dry-run
+python scripts/create_article_draft.py --claim-ids 1,2,3 --provider gemini --save
+```
+
+Prompt: `config/prompts/article_draft.md`.
+
+#### Statusy szkiców (`article_drafts.status`)
+
+| Status | Znaczenie |
+|--------|-----------|
+| `draft` | Nowy szkic |
+| `needs_review` | Do przeglądu redakcyjnego |
+| `ready` | Gotowy do użycia |
+| `used` | Wykorzystany (powiązane claimy → `used_article`) |
+| `archived` | Zarchiwizowany |
+
+#### `validation_warning`
+
+Jeśli w koszyku są claimy z `validation_warning`, `confidence=low` lub statusem
+`needs_verification`, GUI pokazuje ostrzeżenie przed generowaniem. Prompt Gemini traktuje
+takie claimy ostrożnie — nie jako pewnik.
+
+Po `init_db` / aktualizacji schematu:
+
+```bash
+python scripts/init_db.py
+```
+
 ### Zakładka Videos
 
 Centrum operacyjne do pracy **po konkretnym filmie**: pełny łańcuch
