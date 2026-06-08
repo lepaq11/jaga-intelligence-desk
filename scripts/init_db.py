@@ -157,6 +157,17 @@ def migrate_article_tables(conn: sqlite3.Connection) -> None:
         """
     )
     conn.commit()
+    columns = _table_columns(conn, "article_drafts")
+    if columns:
+        if "draft_key" not in columns:
+            conn.execute("ALTER TABLE article_drafts ADD COLUMN draft_key TEXT")
+            conn.commit()
+            logger.info("Migration applied: added article_drafts.draft_key")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_article_drafts_draft_key "
+            "ON article_drafts(draft_key)"
+        )
+        conn.commit()
     logger.info("Migration checked: article_drafts")
     logger.info("Migration checked: article_draft_claims")
 

@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS article_drafts (
     summary       TEXT,
     angle         TEXT,
     status        TEXT DEFAULT 'draft',
+    draft_key     TEXT,
     source_model  TEXT,
     created_at    TEXT NOT NULL,
     updated_at    TEXT,

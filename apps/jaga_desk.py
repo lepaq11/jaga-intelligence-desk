@@ -6,7 +6,7 @@ import asyncio
 import json
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -29,6 +29,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from common import connect_db  # noqa: E402
+from create_article_draft import compute_draft_key  # noqa: E402
 from video_workflow import (  # noqa: E402
     DISCOVER_STEP,
     GLOBAL_VIDEO_ID,
@@ -187,6 +188,42 @@ ARTICLE_BASKET_WARNING = (
     "Uwaga: część claimów wymaga weryfikacji. "
     "Nie traktuj szkicu jako gotowego tekstu bez sprawdzenia źródeł."
 )
+ACTIVE_ARTICLE_STATUSES = ("draft", "needs_review", "ready")
+ARTICLE_DRAFT_FILTER_LABELS = {
+    "active": "Aktywne",
+    "draft": "Draft",
+    "needs_review": "Needs review",
+    "ready": "Ready",
+    "used": "Used",
+    "archived": "Archived",
+    "all": "Wszystkie",
+}
+ARTICLE_RESEARCH_STATUS_LABELS = {
+    "active": "Aktywne",
+    "article_candidate": "Article candidates",
+    "tweet_candidate": "Tweet candidates",
+    "new": "Nowe",
+    "all_non_rejected": "Wszystkie (bez odrzuconych)",
+}
+ARTICLE_RESEARCH_DATE_LABELS = {
+    "24h": "Ostatnie 24h",
+    "7d": "Ostatnie 7 dni",
+    "30d": "Ostatnie 30 dni",
+    "all": "Wszystkie",
+}
+ARTICLE_RESEARCH_VALIDATION_LABELS = {
+    "no_warning": "Bez ostrzeżeń",
+    "all": "Wszystkie",
+    "has_warning": "Tylko z ostrzeżeniami",
+}
+ARTICLE_DRAFT_STATUS_CHIP: dict[str, tuple[str, str]] = {
+    "draft": ("Draft", "jd-draft"),
+    "needs_review": ("Do przeglądu", "jd-needs_review"),
+    "ready": ("Gotowy", "jd-ready"),
+    "used": ("Użyty", "jd-used"),
+    "archived": ("Zarchiwizowany", "jd-archived"),
+}
+CREATE_DRAFT_COOLDOWN_SECONDS = 60
 
 STATUS_NOTIFY_LABELS = {
     "new": "Przywrócono jako nowe",
@@ -305,6 +342,11 @@ PAGE_CSS = """
   .jd-rejected { background:#f3f4f6; color:#6b7280; }
   .jd-archived { background:#e2e8f0; color:#475569; }
   .jd-used { background:#e2e8f0; color:#475569; }
+  .jd-draft { background:#e0e7ff; color:#3730a3; }
+  .jd-needs_review { background:#fef9c3; color:#854d0e; }
+  .jd-ready { background:#dcfce7; color:#166534; }
+  .jd-duplicate { background:#fee2e2; color:#991b1b; }
+  .jd-gen-warning { background:#fffbeb; border-left:4px solid #f59e0b; padding:8px 12px; border-radius:6px; font-size:0.85rem; color:#92400e; }
   .jd-claim-text { font-size: 1.05rem; line-height: 1.65; color: #111827; font-weight: 600; }
   .jd-claim-card-warning {
     border-left: 4px solid #f59e0b;
@@ -720,19 +762,23 @@ def update_claim_status(claim_id: int, status: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def fetch_article_drafts(*, status: str = "all") -> list[dict[str, Any]]:
+def fetch_article_drafts(*, status_filter: str = "active") -> list[dict[str, Any]]:
     sql = """
         SELECT
             a.article_id, a.title, a.lead, a.body, a.summary, a.angle,
-            a.status, a.source_model, a.created_at, a.updated_at,
+            a.status, a.draft_key, a.source_model, a.created_at, a.updated_at,
             COUNT(adc.claim_id) AS claim_count
         FROM article_drafts a
         LEFT JOIN article_draft_claims adc ON adc.article_id = a.article_id
     """
     params: list[Any] = []
-    if status != "all":
+    if status_filter == "active":
+        placeholders = ",".join("?" * len(ACTIVE_ARTICLE_STATUSES))
+        sql += f" WHERE a.status IN ({placeholders})"
+        params.extend(ACTIVE_ARTICLE_STATUSES)
+    elif status_filter != "all":
         sql += " WHERE a.status = ?"
-        params.append(status)
+        params.append(status_filter)
     sql += """
         GROUP BY a.article_id
         ORDER BY COALESCE(a.updated_at, a.created_at) DESC, a.article_id DESC
@@ -745,18 +791,98 @@ def fetch_article_drafts(*, status: str = "all") -> list[dict[str, Any]]:
         conn.close()
 
 
+def fetch_duplicate_draft_keys() -> set[str]:
+    conn = connect_db()
+    try:
+        rows = conn.execute(
+            """
+            SELECT draft_key FROM article_drafts
+            WHERE draft_key IS NOT NULL AND TRIM(draft_key) != ''
+              AND COALESCE(status, 'draft') != 'archived'
+            GROUP BY draft_key
+            HAVING COUNT(*) > 1
+            """
+        ).fetchall()
+        return {str(r[0]) for r in rows}
+    finally:
+        conn.close()
+
+
+def draft_duplicate_flags(drafts: list[dict[str, Any]]) -> dict[int, bool]:
+    flags: dict[int, bool] = {}
+    dup_keys = fetch_duplicate_draft_keys()
+    title_groups: dict[str, list[tuple[int, tuple[int, ...]]]] = {}
+    for draft in drafts:
+        aid = int(draft["article_id"])
+        dk = str(draft.get("draft_key") or "").strip()
+        if dk and dk in dup_keys:
+            flags[aid] = True
+        title = str(draft.get("title") or "").strip()
+        if title:
+            cids = tuple(fetch_draft_claim_ids(aid))
+            title_groups.setdefault(title, []).append((aid, cids))
+    for entries in title_groups.values():
+        by_claims: dict[tuple[int, ...], list[int]] = {}
+        for aid, cids in entries:
+            by_claims.setdefault(cids, []).append(aid)
+        for aids in by_claims.values():
+            if len(aids) > 1:
+                for a in aids:
+                    flags[a] = True
+    return flags
+
+
+def draft_cooldown_active(draft_key: str, saved: dict[str, Any]) -> bool:
+    last = saved.get("last_create_draft") or {}
+    if last.get("draft_key") != draft_key:
+        return False
+    ts = last.get("timestamp")
+    if not ts:
+        return False
+    try:
+        then = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        now = datetime.now(timezone.utc)
+        if then.tzinfo is None:
+            then = then.replace(tzinfo=timezone.utc)
+        return (now - then).total_seconds() < CREATE_DRAFT_COOLDOWN_SECONDS
+    except ValueError:
+        return False
+
+
 def fetch_article_draft(article_id: int) -> dict[str, Any] | None:
     conn = connect_db()
     try:
         row = conn.execute(
             """
             SELECT article_id, title, lead, body, summary, angle, status,
-                   source_model, created_at, updated_at, exported_at
+                   draft_key, source_model, created_at, updated_at, exported_at
             FROM article_drafts WHERE article_id = ?
             """,
             (article_id,),
         ).fetchone()
         return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def archive_similar_duplicates(article_id: int) -> int:
+    draft = fetch_article_draft(article_id)
+    if not draft or not draft.get("draft_key"):
+        return 0
+    conn = connect_db()
+    try:
+        cur = conn.execute(
+            """
+            UPDATE article_drafts
+            SET status = 'archived', updated_at = datetime('now')
+            WHERE draft_key = ?
+              AND article_id != ?
+              AND COALESCE(status, 'draft') != 'archived'
+            """,
+            (draft["draft_key"], article_id),
+        )
+        conn.commit()
+        return int(cur.rowcount)
     finally:
         conn.close()
 
@@ -802,6 +928,128 @@ def fetch_claims_by_ids(claim_ids: list[int]) -> list[dict[str, Any]]:
         return [by_id[cid] for cid in claim_ids if cid in by_id]
     finally:
         conn.close()
+
+
+def fill_claim_ids_from_basket(widget: Any) -> None:
+    if widget is not None:
+        widget.set_value(",".join(str(i) for i in article_basket_ids()))
+
+
+def build_generation_warnings(claim_ids: list[int]) -> list[str]:
+    warnings: list[str] = []
+    if len(claim_ids) < 2:
+        warnings.append("Artykuł z jednego claimu może być zbyt cienki.")
+    if len(claim_ids) > 12:
+        warnings.append("Dużo claimów — szkic może być chaotyczny.")
+    claims = fetch_claims_by_ids(claim_ids)
+    titles = {str(c.get("video_title") or "").strip() for c in claims if c.get("video_title")}
+    topics = {str(c.get("topic") or "").strip()[:50] for c in claims if c.get("topic")}
+    if len(titles) > 4 or len(topics) > 6:
+        warnings.append(
+            "Claimy mogą dotyczyć różnych wątków. Szkic może wyjść niespójny."
+        )
+    if claims_need_editorial_warning(claim_ids):
+        warnings.append(ARTICLE_BASKET_WARNING)
+    return warnings
+
+
+def _research_status_clause(status_filter: str) -> tuple[str, list[Any]]:
+    if status_filter == "active":
+        statuses = ("new", "needs_verification", "tweet_candidate", "article_candidate")
+        ph = ",".join("?" * len(statuses))
+        return f"c.status IN ({ph})", list(statuses)
+    if status_filter == "all_non_rejected":
+        return (
+            "c.status NOT IN ('rejected', 'archived', 'ignored', 'used_article')",
+            [],
+        )
+    return "c.status = ?", [status_filter]
+
+
+def search_claims_for_article(
+    query: str,
+    *,
+    date_range: str = "all",
+    status_filter: str = "active",
+    min_score: int = 0,
+    validation: str = "all",
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    tokens = [t.lower() for t in query.split() if len(t.strip()) >= 2]
+    if not tokens:
+        return []
+
+    sql = """
+        SELECT
+            c.claim_id, c.topic, c.claim, c.quote, c.article_angle,
+            c.entities, c.people, c.clubs,
+            COALESCE(c.channel_name, v.channel_name) AS channel_name,
+            COALESCE(c.video_title, v.title) AS video_title,
+            COALESCE(c.video_url, v.url) AS video_url,
+            c.start_time, c.end_time, c.start_seconds,
+            c.status, c.confidence, c.importance_score,
+            c.validation_warning, c.created_at
+        FROM transcript_claims c
+        LEFT JOIN videos v ON v.video_id = c.video_id
+        WHERE COALESCE(c.importance_score, 0) >= ?
+    """
+    params: list[Any] = [min_score]
+    status_sql, status_params = _research_status_clause(status_filter)
+    sql += f" AND {status_sql}"
+    params.extend(status_params)
+
+    if validation == "no_warning":
+        sql += " AND (c.validation_warning IS NULL OR TRIM(c.validation_warning) = '')"
+    elif validation == "has_warning":
+        sql += " AND c.validation_warning IS NOT NULL AND TRIM(c.validation_warning) != ''"
+
+    if date_range == "24h":
+        sql += " AND c.created_at >= datetime('now', '-1 day')"
+    elif date_range == "7d":
+        sql += " AND c.created_at >= datetime('now', '-7 days')"
+    elif date_range == "30d":
+        sql += " AND c.created_at >= datetime('now', '-30 days')"
+
+    sql += " ORDER BY c.importance_score DESC, c.created_at DESC LIMIT 300"
+
+    conn = connect_db()
+    try:
+        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+    finally:
+        conn.close()
+
+    scored: list[dict[str, Any]] = []
+    for row in rows:
+        blob = " ".join(
+            str(row.get(f) or "")
+            for f in (
+                "topic", "claim", "quote", "article_angle", "entities",
+                "people", "clubs", "channel_name", "video_title",
+            )
+        ).lower()
+        match_score = sum(1 for t in tokens if t in blob)
+        if match_score == 0:
+            continue
+        row["match_score"] = match_score
+        row["has_warning"] = bool(
+            row.get("validation_warning") and str(row["validation_warning"]).strip()
+        )
+        scored.append(row)
+
+    scored.sort(
+        key=lambda r: (
+            1 if r.get("has_warning") else 0,
+            -int(r.get("match_score") or 0),
+            -int(r.get("importance_score") or 0),
+            str(r.get("created_at") or ""),
+        ),
+    )
+    return scored[:limit]
+
+
+def draft_has_warning_claims(article_id: int) -> bool:
+    claim_ids = fetch_draft_claim_ids(article_id)
+    return claims_need_editorial_warning(claim_ids)
 
 
 def claims_need_editorial_warning(claim_ids: list[int]) -> bool:
@@ -1903,9 +2151,495 @@ def open_article_editor(ctx: AppContext, article_id: int) -> None:
 
 def build_articles_tab(ctx: AppContext) -> None:
     saved = _ui_state().setdefault("articles_ui", {})
-    create_result = ui.column().classes("w-full gap-2 mt-3")
-    warning_banner = ui.column().classes("w-full")
-    drafts_container = ui.column().classes("w-full gap-3 mt-4")
+    gen: dict[str, Any] = {"running": False}
+    last_search_results: list[dict[str, Any]] = []
+    research_selected: set[int] = set()
+    draft_filter = {"value": saved.get("draft_filter", "active")}
+
+    def _parse_ids_from(text: str) -> list[int]:
+        raw = (text or "").strip()
+        if not raw:
+            return []
+        return [int(x.strip()) for x in raw.split(",") if x.strip()]
+
+    def _parse_ids() -> list[int]:
+        return _parse_ids_from(claim_ids_in.value or "")
+
+    def _persist_create_fields() -> None:
+        saved["claim_ids"] = claim_ids_in.value or ""
+        saved["working_title"] = title_in.value or ""
+        saved["working_angle"] = angle_in.value or ""
+
+    def _render_basket() -> None:
+        basket_container.clear()
+        ids = article_basket_ids()
+        with basket_container:
+            if not ids:
+                ui.label(
+                    "No claims in article basket. Add claims from Claims or use "
+                    "Find claims for article."
+                ).classes("text-sm text-gray-500 italic")
+                return
+            ui.label(f"Koszyk artykułu: {len(ids)} claimów").classes("text-sm font-semibold")
+            ui.label(", ".join(f"#{i}" for i in ids)).classes("text-xs text-gray-600")
+
+            def _clear() -> None:
+                _article_basket().clear()
+                _render_basket()
+                if ctx.refresh_article_basket:
+                    ctx.refresh_article_basket()
+                ui.notify("Koszyk wyczyszczony", type="info")
+
+            def _remove_one(cid: int) -> None:
+                remove_from_article_basket(cid)
+                _render_basket()
+                if ctx.refresh_article_basket:
+                    ctx.refresh_article_basket()
+
+            with ui.row().classes("gap-2 flex-wrap mt-1"):
+                ui.button(
+                    "Fill Claim IDs from basket",
+                    icon="playlist_add",
+                    on_click=lambda: fill_claim_ids_from_basket(claim_ids_in),
+                ).props("dense outline color=primary")
+                ui.button("Clear basket", on_click=_clear).props("dense flat")
+            with ui.row().classes("gap-1 flex-wrap"):
+                for cid in ids:
+
+                    def _rm(c: int = cid) -> None:
+                        _remove_one(c)
+
+                    ui.button(f"Remove #{cid}", on_click=_rm).props("dense flat size=sm")
+
+    def _render_warnings() -> None:
+        warning_banner.clear()
+        ids = _parse_ids()
+        if not ids:
+            return
+        warnings = build_generation_warnings(ids)
+        if not warnings:
+            return
+        with warning_banner:
+            for msg in warnings:
+                ui.html(f'<div class="jd-gen-warning">{msg}</div>')
+
+    def _set_gen_running(running: bool) -> None:
+        gen["running"] = running
+        if running:
+            preview_btn.disable()
+            create_btn.disable()
+            gen_status_row.set_visibility(True)
+            gen_status_label.set_text("Generuję szkic artykułu…")
+            gen_spinner.set_visibility(True)
+        else:
+            preview_btn.enable()
+            if is_gemini_configured():
+                create_btn.enable()
+            else:
+                create_btn.disable()
+            gen_status_row.set_visibility(False)
+            gen_spinner.set_visibility(False)
+
+    def _save_last_generation(
+        *,
+        command: str,
+        provider: str,
+        status: str,
+        started_at: str,
+        finished_at: str,
+        code: int,
+        payload: dict[str, Any],
+        stderr: str,
+    ) -> None:
+        saved["last_generation"] = {
+            "command": command,
+            "provider": provider,
+            "status": status,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "code": code,
+            "payload": payload,
+            "stderr": stderr[:4000] if stderr else "",
+        }
+        _render_last_generation()
+
+    def _render_last_generation() -> None:
+        last_gen_container.clear()
+        info = saved.get("last_generation")
+        if not info:
+            return
+        with last_gen_container:
+            ui.label("Last article generation output").classes("text-sm font-semibold")
+            status = info.get("status") or "unknown"
+            status_color = {
+                "success": "text-green-700",
+                "duplicate": "text-amber-700",
+                "error": "text-red-700",
+                "preview": "text-blue-700",
+            }.get(status, "text-gray-700")
+            ui.label(
+                f"Status: {status} · Provider: {info.get('provider', '—')} · "
+                f"Start: {format_created_at(info.get('started_at'))} · "
+                f"Koniec: {format_created_at(info.get('finished_at'))}"
+            ).classes(f"text-xs {status_color}")
+            ui.label(info.get("command") or "").classes("text-xs font-mono text-gray-500")
+            payload = info.get("payload") or {}
+            if payload.get("error"):
+                ui.label(str(payload["error"])).classes("text-sm text-red-700")
+            elif payload:
+                preview = json.dumps(payload, ensure_ascii=False, indent=2)
+                if len(preview) > 3000:
+                    preview = preview[:3000] + "\n…"
+                with ui.element("pre").classes(
+                    "w-full max-h-48 overflow-auto text-xs bg-gray-50 border rounded p-2"
+                ):
+                    ui.label(preview)
+            stderr = info.get("stderr") or ""
+            if stderr:
+                with ui.element("pre").classes(
+                    "w-full max-h-32 overflow-auto text-xs text-red-800 bg-red-50 border rounded p-2"
+                ):
+                    ui.label(stderr[:2000])
+
+    def _render_draft_preview(payload: dict[str, Any], *, duplicate: bool = False) -> None:
+        create_result.clear()
+        with create_result:
+            if duplicate:
+                ui.label("Duplikat szkicu").classes("text-sm font-semibold text-amber-800")
+            ui.label(payload.get("title") or "(bez tytułu)").classes("text-lg font-bold")
+            if has_content(payload.get("lead")):
+                ui.label("Lead").classes("text-xs font-semibold text-gray-500 uppercase")
+                ui.label(payload["lead"]).classes("text-sm leading-relaxed")
+            if has_content(payload.get("body")):
+                ui.label("Body").classes("text-xs font-semibold text-gray-500 uppercase mt-2")
+                with ui.element("div").classes(
+                    "w-full max-h-96 overflow-auto border rounded p-3 bg-gray-50 text-sm"
+                ):
+                    ui.label(payload["body"]).classes("whitespace-pre-wrap")
+            notes = payload.get("verification_notes") or []
+            if notes:
+                ui.label("Verification notes").classes(
+                    "text-xs font-semibold text-amber-800 uppercase mt-2"
+                )
+                for note in notes:
+                    ui.label(f"• {note}").classes("text-xs text-amber-900")
+            src_notes = payload.get("source_notes") or []
+            if src_notes:
+                ui.label("Source notes").classes(
+                    "text-xs font-semibold text-gray-500 uppercase mt-2"
+                )
+                for note in src_notes:
+                    ui.label(f"• {note}").classes("text-xs text-gray-600")
+            if duplicate and payload.get("existing_article_id"):
+                eid = int(payload["existing_article_id"])
+                ui.button(
+                    "Open existing draft",
+                    icon="open_in_new",
+                    on_click=lambda: open_article_editor(ctx, eid),
+                ).props("color=primary outline mt-2")
+
+    async def _run_draft(*, save: bool) -> None:
+        if gen["running"]:
+            ui.notify("Article generation already running", type="warning")
+            return
+        ids = _parse_ids()
+        if not ids:
+            ui.notify("Podaj co najmniej jeden claim_id", type="warning")
+            return
+        if not save and not is_gemini_configured():
+            provider = "mock"
+        elif save and not is_gemini_configured():
+            ui.notify(GEMINI_MISSING_MESSAGE, type="warning")
+            return
+        else:
+            provider = "gemini"
+        draft_key = compute_draft_key(ids, title_in.value or "", angle_in.value or "")
+        if save and draft_cooldown_active(draft_key, saved):
+            ui.notify(
+                "Poczekaj 60 s przed ponownym utworzeniem tego samego szkicu",
+                type="warning",
+            )
+            return
+        _persist_create_fields()
+        args = [
+            "--claim-ids",
+            ",".join(str(i) for i in ids),
+            "--provider",
+            provider,
+        ]
+        if title_in.value:
+            args.extend(["--title", title_in.value])
+        if angle_in.value:
+            args.extend(["--angle", angle_in.value])
+        args.append("--save" if save else "--dry-run")
+        command = f"create_article_draft.py {' '.join(args)}"
+        started_at = datetime.now(timezone.utc).isoformat()
+        _set_gen_running(True)
+        try:
+            code, payload, stderr = await run_script_json("create_article_draft.py", args)
+        finally:
+            _set_gen_running(False)
+        finished_at = datetime.now(timezone.utc).isoformat()
+        if payload.get("error"):
+            _save_last_generation(
+                command=command,
+                provider=provider,
+                status="error",
+                started_at=started_at,
+                finished_at=finished_at,
+                code=code,
+                payload=payload,
+                stderr=stderr,
+            )
+            create_result.clear()
+            ui.notify(str(payload["error"]), type="negative")
+            return
+        if payload.get("duplicate"):
+            _render_draft_preview(payload, duplicate=True)
+            _save_last_generation(
+                command=command,
+                provider=provider,
+                status="duplicate",
+                started_at=started_at,
+                finished_at=finished_at,
+                code=code,
+                payload=payload,
+                stderr=stderr,
+            )
+            ui.notify(
+                f"Taki szkic już istnieje: #{payload.get('existing_article_id')}",
+                type="warning",
+            )
+            return
+        _render_draft_preview(payload)
+        if save and payload.get("article_created"):
+            saved["last_create_draft"] = {
+                "draft_key": draft_key,
+                "timestamp": finished_at,
+            }
+            _save_last_generation(
+                command=command,
+                provider=provider,
+                status="success",
+                started_at=started_at,
+                finished_at=finished_at,
+                code=code,
+                payload=payload,
+                stderr=stderr,
+            )
+            ui.notify(f"Szkic zapisany: #{payload.get('article_id')}", type="positive")
+            refresh_drafts()
+            if ctx.refresh_claims:
+                ctx.refresh_claims()
+        else:
+            _save_last_generation(
+                command=command,
+                provider=provider,
+                status="preview",
+                started_at=started_at,
+                finished_at=finished_at,
+                code=code,
+                payload=payload,
+                stderr=stderr,
+            )
+            ui.notify("Podgląd szkicu gotowy", type="info")
+
+    def _render_research_results(results: list[dict[str, Any]]) -> None:
+        nonlocal last_search_results
+        last_search_results = results
+        research_selected.clear()
+        research_results.clear()
+        with research_results:
+            if not results:
+                ui.label("Brak wyników — zmień zapytanie lub filtry.").classes(
+                    "text-sm text-gray-400 italic"
+                )
+                return
+            ui.label(f"Znaleziono: {len(results)}").classes("text-xs font-semibold text-gray-600")
+            for claim in results:
+                cid = int(claim["claim_id"])
+                warn = claim.get("has_warning") or has_content(claim.get("validation_warning"))
+                with ui.card().classes("w-full p-2"):
+                    with ui.row().classes("gap-2 items-start w-full"):
+                        cb = ui.checkbox("", value=False)
+
+                        def _on_sel(e: Any, c: int = cid) -> None:
+                            if e.value:
+                                research_selected.add(c)
+                            else:
+                                research_selected.discard(c)
+
+                        cb.on("update:model-value", _on_sel)
+                        with ui.column().classes("flex-1 gap-0"):
+                            with ui.row().classes("gap-2 items-center flex-wrap"):
+                                ui.label(f"#{cid}").classes("font-mono text-sm font-bold")
+                                ui.label(f"score {claim.get('importance_score', 0)}").classes(
+                                    "text-xs text-gray-500"
+                                )
+                                if claim.get("match_score"):
+                                    ui.label(f"match {claim['match_score']}").classes(
+                                        "text-xs text-gray-500"
+                                    )
+                                _render_status_chip(
+                                    str(claim.get("status") or "new"),
+                                    f"jd-{claim.get('status') or 'new'}",
+                                )
+                                if warn:
+                                    ui.html(_badge("⚠ warning", "jd-needs_verification"))
+                            claim_text = (claim.get("claim") or "")[:200]
+                            ui.label(claim_text).classes("text-sm")
+                            quote = (claim.get("quote") or "")[:160]
+                            if quote:
+                                ui.label(f"„{quote}…”").classes("text-xs text-gray-500 italic")
+                            src = " · ".join(
+                                x
+                                for x in (
+                                    claim.get("channel_name"),
+                                    (claim.get("video_title") or "")[:60],
+                                    claim.get("start_time"),
+                                )
+                                if x
+                            )
+                            if src:
+                                ui.label(src).classes("jd-source")
+
+                        def _add_one(c: int = cid) -> None:
+                            if add_to_article_basket(c):
+                                ui.notify(f"Dodano #{c} do koszyka", type="positive")
+                            else:
+                                ui.notify(f"#{c} już w koszyku", type="info")
+                            _render_basket()
+                            if ctx.refresh_article_basket:
+                                ctx.refresh_article_basket()
+
+                        ui.button("Add to basket", on_click=_add_one).props("dense flat")
+
+    def _run_claim_search() -> None:
+        query = (research_query.value or "").strip()
+        if not query:
+            ui.notify("Wpisz temat artykułu", type="warning")
+            return
+        try:
+            results = search_claims_for_article(
+                query,
+                date_range=research_date.value or "all",
+                status_filter=research_status.value or "active",
+                min_score=int(research_min_score.value or 0),
+                validation=research_validation.value or "all",
+                limit=int(research_limit.value or 30),
+            )
+        except Exception as exc:  # noqa: BLE001
+            ui.notify(str(exc), type="negative")
+            return
+        _render_research_results(results)
+
+    def _add_selected_to_basket() -> None:
+        if not research_selected:
+            ui.notify("Zaznacz co najmniej jeden claim", type="warning")
+            return
+        added = 0
+        for cid in sorted(research_selected):
+            if add_to_article_basket(cid):
+                added += 1
+        _render_basket()
+        if ctx.refresh_article_basket:
+            ctx.refresh_article_basket()
+        ui.notify(f"Dodano {added} claimów do koszyka", type="positive")
+
+    def _add_top10_to_basket() -> None:
+        if not last_search_results:
+            ui.notify("Najpierw wyszukaj claimy", type="warning")
+            return
+        added = 0
+        for claim in last_search_results[:10]:
+            if add_to_article_basket(int(claim["claim_id"])):
+                added += 1
+        _render_basket()
+        if ctx.refresh_article_basket:
+            ctx.refresh_article_basket()
+        ui.notify(f"Dodano top {added} do koszyka", type="positive")
+
+    def _use_selected_as_claim_ids() -> None:
+        if research_selected:
+            ids = sorted(research_selected)
+        elif last_search_results:
+            ids = [int(c["claim_id"]) for c in last_search_results[:10]]
+        else:
+            ui.notify("Brak wybranych claimów", type="warning")
+            return
+        claim_ids_in.set_value(",".join(str(i) for i in ids))
+        _render_warnings()
+        _persist_create_fields()
+
+    with ui.card().classes("w-full p-4 mb-4"):
+        ui.label("Article basket").classes("text-lg font-bold")
+        basket_container = ui.column().classes("w-full gap-2")
+
+    with ui.card().classes("w-full p-4 mb-4"):
+        ui.label("Find claims for article").classes("text-lg font-bold")
+        research_query = ui.input(
+            "Temat artykułu / search query",
+            value=saved.get("research_query", ""),
+            placeholder="przyszłość Jagiellonii po Masłowskim",
+        ).classes("w-full")
+        with ui.row().classes("gap-3 flex-wrap items-end w-full"):
+            research_date = ui.select(
+                ARTICLE_RESEARCH_DATE_LABELS,
+                value=saved.get("research_date", "all"),
+                label="Zakres dat",
+            ).classes("min-w-36")
+            research_status = ui.select(
+                ARTICLE_RESEARCH_STATUS_LABELS,
+                value=saved.get("research_status", "active"),
+                label="Statusy",
+            ).classes("min-w-44")
+            research_validation = ui.select(
+                ARTICLE_RESEARCH_VALIDATION_LABELS,
+                value=saved.get("research_validation", "all"),
+                label="Validation",
+            ).classes("min-w-36")
+            research_min_score = ui.number(
+                "Min score",
+                value=saved.get("research_min_score", 0),
+                min=0,
+                max=100,
+            ).classes("w-24")
+            research_limit = ui.number(
+                "Limit wyników",
+                value=saved.get("research_limit", 30),
+                min=1,
+                max=100,
+            ).classes("w-28")
+        with ui.row().classes("gap-2 mt-2 flex-wrap"):
+            ui.button("Search claims", icon="search", on_click=_run_claim_search).props(
+                "color=primary"
+            )
+            ui.button(
+                "Add selected to basket",
+                icon="add_shopping_cart",
+                on_click=_add_selected_to_basket,
+            ).props("outline")
+            ui.button(
+                "Add top 10 to basket",
+                icon="playlist_add",
+                on_click=_add_top10_to_basket,
+            ).props("outline")
+            ui.button(
+                "Use selected as Claim IDs",
+                icon="input",
+                on_click=_use_selected_as_claim_ids,
+            ).props("outline color=teal")
+
+        def _persist_research() -> None:
+            saved["research_query"] = research_query.value or ""
+            saved["research_date"] = research_date.value or "all"
+            saved["research_status"] = research_status.value or "active"
+            saved["research_validation"] = research_validation.value or "all"
+            saved["research_min_score"] = int(research_min_score.value or 0)
+            saved["research_limit"] = int(research_limit.value or 30)
+
+        research_query.on("update:model-value", lambda _: _persist_research())
+        research_results = ui.column().classes("w-full gap-2 mt-2")
 
     with ui.card().classes("w-full p-4 mb-4"):
         ui.label("Create from claims").classes("text-lg font-bold")
@@ -1925,132 +2659,102 @@ def build_articles_tab(ctx: AppContext) -> None:
                 value=saved.get("working_angle", ""),
             ).classes("flex-1 min-w-48")
 
-        def _parse_ids() -> list[int]:
-            raw = (claim_ids_in.value or "").strip()
-            if not raw:
-                return []
-            return [int(x.strip()) for x in raw.split(",") if x.strip()]
-
-        def _render_warning() -> None:
-            warning_banner.clear()
-            ids = _parse_ids()
-            if ids and claims_need_editorial_warning(ids):
-                with warning_banner:
-                    ui.label(ARTICLE_BASKET_WARNING).classes(
-                        "jd-deferred-banner w-full"
-                    )
-
-        def _persist_create_fields() -> None:
-            saved["claim_ids"] = claim_ids_in.value or ""
-            saved["working_title"] = title_in.value or ""
-            saved["working_angle"] = angle_in.value or ""
-
-        async def _run_draft(*, save: bool) -> None:
-            ids = _parse_ids()
-            if not ids:
-                ui.notify("Podaj co najmniej jeden claim_id", type="warning")
-                return
-            if not save and not is_gemini_configured():
-                provider = "mock"
-            elif save and not is_gemini_configured():
-                ui.notify(GEMINI_MISSING_MESSAGE, type="warning")
-                return
-            else:
-                provider = "gemini"
-            _persist_create_fields()
-            args = [
-                "--claim-ids",
-                ",".join(str(i) for i in ids),
-                "--provider",
-                provider,
-            ]
-            if title_in.value:
-                args.extend(["--title", title_in.value])
-            if angle_in.value:
-                args.extend(["--angle", angle_in.value])
-            args.append("--save" if save else "--dry-run")
-            code, payload, stderr = await run_script_json("create_article_draft.py", args)
-            create_result.clear()
-            if payload.get("error"):
-                ui.notify(str(payload["error"]), type="negative")
-                return
-            with create_result:
-                ui.label(payload.get("title") or "(bez tytułu)").classes("text-lg font-bold")
-                if has_content(payload.get("lead")):
-                    ui.label("Lead").classes("text-xs font-semibold text-gray-500 uppercase")
-                    ui.label(payload["lead"]).classes("text-sm leading-relaxed")
-                if has_content(payload.get("body")):
-                    ui.label("Body").classes("text-xs font-semibold text-gray-500 uppercase mt-2")
-                    with ui.element("div").classes(
-                        "w-full max-h-96 overflow-auto border rounded p-3 bg-gray-50 text-sm"
-                    ):
-                        ui.label(payload["body"]).classes("whitespace-pre-wrap")
-                notes = payload.get("verification_notes") or []
-                if notes:
-                    ui.label("Verification notes").classes(
-                        "text-xs font-semibold text-amber-800 uppercase mt-2"
-                    )
-                    for note in notes:
-                        ui.label(f"• {note}").classes("text-xs text-amber-900")
-                src_notes = payload.get("source_notes") or []
-                if src_notes:
-                    ui.label("Source notes").classes(
-                        "text-xs font-semibold text-gray-500 uppercase mt-2"
-                    )
-                    for note in src_notes:
-                        ui.label(f"• {note}").classes("text-xs text-gray-600")
-            if save and payload.get("article_created"):
-                ui.notify(f"Szkic zapisany: #{payload.get('article_id')}", type="positive")
-                refresh_drafts()
-                if ctx.refresh_claims:
-                    ctx.refresh_claims()
-            elif not save:
-                ui.notify("Podgląd szkicu gotowy", type="info")
-            if stderr:
-                print(f"create_article_draft stderr: {stderr[:400]}")
+        warning_banner = ui.column().classes("w-full")
+        gen_status_row = ui.row().classes("gap-2 items-center mt-2")
+        gen_status_row.set_visibility(False)
+        with gen_status_row:
+            gen_spinner = ui.spinner(size="md", color="primary")
+            gen_spinner.set_visibility(False)
+            gen_status_label = ui.label("").classes("text-sm text-primary font-medium")
 
         with ui.row().classes("gap-2 mt-2 flex-wrap"):
-            ui.button(
+            preview_btn = ui.button(
                 "Preview draft",
                 icon="visibility",
                 on_click=lambda: _run_draft(save=False),
             ).props("outline color=primary")
-            create_props = "color=primary"
-            if not is_gemini_configured():
-                create_props += " disable"
-            ui.button(
+            create_btn = ui.button(
                 "Create draft",
                 icon="auto_awesome",
                 on_click=lambda: _run_draft(save=True),
-            ).props(create_props)
+            ).props("color=primary")
+            if not is_gemini_configured():
+                create_btn.disable()
 
-        claim_ids_in.on("update:model-value", lambda _: (_render_warning(), _persist_create_fields()))
+        create_result = ui.column().classes("w-full gap-2 mt-3")
+
+        claim_ids_in.on(
+            "update:model-value",
+            lambda _: (_render_warnings(), _persist_create_fields()),
+        )
+
+    with ui.card().classes("w-full p-4 mb-4"):
+        ui.label("Last article generation output").classes("text-lg font-bold")
+        last_gen_container = ui.column().classes("w-full gap-2 mt-2")
+
+    with ui.card().classes("w-full p-4 mb-4"):
+        drafts_container = ui.column().classes("w-full gap-3")
 
     def refresh_drafts() -> None:
-        _render_warning()
         drafts_container.clear()
         try:
-            drafts = fetch_article_drafts()
+            drafts = fetch_article_drafts(status_filter=draft_filter["value"])
+            dup_flags = draft_duplicate_flags(drafts)
         except Exception as exc:  # noqa: BLE001
             ui.notify(str(exc), type="negative")
             return
         with drafts_container:
-            ui.label(f"Zapisane szkice: {len(drafts)}").classes("text-sm font-semibold")
+            with ui.row().classes("gap-3 items-center flex-wrap w-full"):
+                ui.label("Zapisane szkice").classes("text-lg font-bold")
+                status_filter_sel = ui.select(
+                    ARTICLE_DRAFT_FILTER_LABELS,
+                    value=draft_filter["value"],
+                    label="Filtr",
+                ).classes("w-40")
+
+                def _on_filter_change(e: Any) -> None:
+                    draft_filter["value"] = e.value or "active"
+                    saved["draft_filter"] = draft_filter["value"]
+                    refresh_drafts()
+
+                status_filter_sel.on("update:model-value", _on_filter_change)
+                ui.label(f"({len(drafts)})").classes("text-sm text-gray-500")
             if not drafts:
-                ui.label("Brak szkiców — utwórz pierwszy z claimów.").classes(
-                    "text-gray-400 italic"
-                )
+                ui.label("Brak szkiców w tym filtrze.").classes("text-gray-400 italic")
                 return
             for draft in drafts:
                 aid = int(draft["article_id"])
-                with ui.card().classes("w-full"):
-                    ui.label(draft.get("title") or f"Szkic #{aid}").classes("font-semibold")
+                st = str(draft.get("status") or "draft")
+                chip_label, chip_css = ARTICLE_DRAFT_STATUS_CHIP.get(
+                    st, (ARTICLE_STATUS_LABELS.get(st, st), "jd-draft")
+                )
+                card_cls = "w-full"
+                if draft_has_warning_claims(aid):
+                    card_cls += " jd-claim-card-warning"
+                with ui.card().classes(card_cls):
+                    with ui.row().classes("gap-2 items-center flex-wrap"):
+                        ui.label(draft.get("title") or f"Szkic #{aid}").classes(
+                            "font-semibold text-base flex-1"
+                        )
+                        _render_status_chip(chip_label, chip_css)
+                        if dup_flags.get(aid):
+                            ui.html(_badge("Possible duplicate", "jd-duplicate"))
                     ui.label(
-                        f"Status: {ARTICLE_STATUS_LABELS.get(draft.get('status') or 'draft', draft.get('status'))} · "
                         f"Claimy: {draft.get('claim_count', 0)} · "
                         f"Utworzono: {format_created_at(draft.get('created_at'))} · "
                         f"Zmieniono: {format_created_at(draft.get('updated_at'))}"
                     ).classes("jd-meta")
+                    preview = (draft.get("lead") or draft.get("summary") or "").strip()
+                    if preview:
+                        ui.label(preview[:240] + ("…" if len(preview) > 240 else "")).classes(
+                            "text-sm text-gray-700 mt-1"
+                        )
+                    if has_content(draft.get("angle")):
+                        ui.label(f"Angle: {draft['angle']}").classes("text-xs text-gray-500")
+                    if draft_has_warning_claims(aid):
+                        ui.label(
+                            "⚠ Szkic zawiera claimy z ostrzeżeniami / niską pewnością"
+                        ).classes("text-xs text-amber-800 font-medium mt-1")
                     with ui.row().classes("gap-2 mt-2 flex-wrap"):
                         ui.button(
                             "Open",
@@ -2063,30 +2767,46 @@ def build_articles_tab(ctx: AppContext) -> None:
                                 format_full_article(d), label="artykuł"
                             ),
                         ).props("dense outline")
-                        def _mark_ready(aid: int = aid) -> None:
-                            set_article_status(aid, "ready")
+
+                        def _mark_ready(a: int = aid) -> None:
+                            set_article_status(a, "ready")
                             refresh_drafts()
                             ui.notify("Oznaczono jako gotowy", type="positive")
 
-                        def _mark_used(aid: int = aid) -> None:
-                            set_article_status(aid, "used")
+                        def _mark_used(a: int = aid) -> None:
+                            set_article_status(a, "used")
                             refresh_drafts()
                             if ctx.refresh_claims:
                                 ctx.refresh_claims()
                             ui.notify("Oznaczono jako użyty", type="positive")
 
-                        def _archive(aid: int = aid) -> None:
-                            set_article_status(aid, "archived")
+                        def _archive(a: int = aid) -> None:
+                            set_article_status(a, "archived")
                             refresh_drafts()
                             ui.notify("Zarchiwizowano", type="info")
+
+                        def _archive_dupes(a: int = aid) -> None:
+                            n = archive_similar_duplicates(a)
+                            refresh_drafts()
+                            ui.notify(
+                                f"Zarchiwizowano {n} podobnych duplikatów",
+                                type="info" if n else "warning",
+                            )
 
                         ui.button("Mark ready", on_click=_mark_ready).props("dense outline")
                         ui.button("Mark used", on_click=_mark_used).props("dense outline")
                         ui.button("Archive", on_click=_archive).props("dense flat")
+                        if dup_flags.get(aid):
+                            ui.button(
+                                "Archive similar duplicates",
+                                on_click=_archive_dupes,
+                            ).props("dense flat color=orange")
 
     def refresh_articles() -> None:
         _persist_create_fields()
-        _render_warning()
+        _render_basket()
+        _render_warnings()
+        _render_last_generation()
         refresh_drafts()
 
     ctx.refresh_articles = refresh_articles

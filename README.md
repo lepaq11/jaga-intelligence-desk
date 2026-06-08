@@ -790,12 +790,27 @@ z zapisanych claimów (`transcript_claims`). Szkic **nie jest** gotowym opubliko
 artykułem — to materiał roboczy do dalszej redakcji. Eksport do WordPress / publikacja
 to osobny etap.
 
-#### Koszyk claimów (Claims → Articles)
+#### Koszyk claimów
 
-W zakładce **Claims** na każdej karcie: **Add to article basket**. Nad listą widać koszyk
-(liczba claimów, lista ID). **Create article from basket** przełącza na **Articles** i
-wypełnia pole Claim IDs. Koszyk jest w `app.storage.user` i nie resetuje się przy zmianie
-filtrów.
+Koszyk trzymany jest w `app.storage.user["article_basket"]` (nie resetuje się przy
+zmianie filtrów).
+
+- **Claims** — na każdej karcie: **Add to article basket**; nad listą widać licznik i
+  **Create article from basket** (przełącza na Articles i wypełnia Claim IDs).
+- **Articles → Article basket** — liczba claimów, lista ID, **Fill Claim IDs from basket**,
+  **Clear basket**, **Remove claim**.
+
+#### Wyszukiwanie claimów z całej bazy
+
+**Articles → Find claims for article** — wpisz temat (np. „Masłowski dyrektor sportowy
+Jagiellonia”), ustaw zakres dat, statusy, min score, validation i limit. **Search claims**
+szuka po polach `topic`, `claim`, `quote`, `article_angle`, `entities`, `people`, `clubs`,
+`video_title`, `channel_name` (SQLite LIKE + scoring tokenów).
+
+Przyciski: **Add selected to basket**, **Add top 10 to basket**, **Use selected as Claim IDs**.
+
+Domyślnie ukryte są claimy `rejected`, `archived`, `used_article` (zależnie od filtra
+statusów).
 
 #### Generowanie szkicu
 
@@ -805,30 +820,57 @@ filtrów.
 2. **Preview draft** — `--dry-run` (bez zapisu; bez Gemini używa mock).
 3. **Create draft** — zapis do `article_drafts` + `article_draft_claims`.
 
+**Status generowania:** po kliknięciu Preview/Create przyciski są wyłączone, widać spinner
+„Generuję szkic artykułu…”. Ponowny klik podczas generowania jest ignorowany. Po Create
+obowiązuje **cooldown 60 s** na ten sam zestaw claimów + tytuł + angle (blokada UI, bez
+`sleep()`). Sekcja **Last article generation output** pokazuje komendę, provider, status,
+czas i JSON/stderr.
+
+**Ostrzeżenia redakcyjne** (nie blokują generowania): mniej niż 2 claimy, więcej niż 12 claimów,
+różne wątki/tematy, claimy z `validation_warning` / `confidence=low` / `needs_verification`.
+
 CLI:
 
 ```bash
 python scripts/create_article_draft.py --claim-ids 1,2,3 --provider mock --dry-run
 python scripts/create_article_draft.py --claim-ids 1,2,3 --provider gemini --save
+python scripts/create_article_draft.py --claim-ids 1,2,3 --provider mock --save --force
 ```
 
 Prompt: `config/prompts/article_draft.md`.
+
+#### Deduplikacja szkiców (`draft_key`)
+
+Kolumna `article_drafts.draft_key` = SHA256 z posortowanych `claim_ids`, tytułu i angle.
+Przy `--save` skrypt sprawdza, czy istnieje aktywny szkic (status ≠ `archived`) z tym samym
+kluczem — jeśli tak, nie tworzy duplikatu i zwraca JSON z `duplicate: true` i
+`existing_article_id`. GUI pokazuje „Taki szkic już istnieje: #123” i **Open existing draft**.
+`--force` wymusza utworzenie mimo duplikatu.
+
+W liście szkiców badge **Possible duplicate** i przycisk **Archive similar duplicates**
+(dla tego samego `draft_key` lub tytułu + claimów).
+
+#### Lista szkiców
+
+Karty z tytułem, badge statusu, liczbą claimów, datami, lead/summary, angle i ostrzeżeniami.
+Filtry: **Aktywne** (domyślnie: draft + needs_review + ready), Draft, Needs review, Ready,
+Used, Archived, Wszystkie. Domyślnie ukryte są `used` i `archived`.
 
 #### Statusy szkiców (`article_drafts.status`)
 
 | Status | Znaczenie |
 |--------|-----------|
 | `draft` | Nowy szkic |
-| `needs_review` | Do przeglądu redakcyjnego |
+| `needs_review` | Do przeglądu redakcyjnego (np. claimy z ostrzeżeniami) |
 | `ready` | Gotowy do użycia |
 | `used` | Wykorzystany (powiązane claimy → `used_article`) |
 | `archived` | Zarchiwizowany |
 
 #### `validation_warning`
 
-Jeśli w koszyku są claimy z `validation_warning`, `confidence=low` lub statusem
-`needs_verification`, GUI pokazuje ostrzeżenie przed generowaniem. Prompt Gemini traktuje
-takie claimy ostrożnie — nie jako pewnik.
+Jeśli wybrane claimy mają `validation_warning`, `confidence=low` lub status
+`needs_verification`, GUI pokazuje ostrzeżenie przed generowaniem. Prompt traktuje takie
+claimy ostrożnie — nie jako pewnik; szkic może dostać status `needs_review`.
 
 Po `init_db` / aktualizacji schematu:
 
