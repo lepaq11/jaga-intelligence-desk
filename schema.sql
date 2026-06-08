@@ -64,6 +64,9 @@ CREATE TABLE IF NOT EXISTS transcript_segments (
     relevance_score   INTEGER DEFAULT 0,
     matched_terms     TEXT,
     claims_status     TEXT DEFAULT 'pending',
+    segment_source    TEXT DEFAULT 'auto',
+    manual_timestamp  TEXT,
+    manual_note       TEXT,
     created_at        TEXT NOT NULL,
     UNIQUE(video_id, start_time, end_time, text),
     FOREIGN KEY (video_id) REFERENCES videos(video_id)

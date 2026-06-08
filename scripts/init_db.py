@@ -77,14 +77,32 @@ def migrate_workflow_jobs_table(conn: sqlite3.Connection) -> None:
 
 
 def migrate_segments_columns(conn: sqlite3.Connection) -> None:
-    """Ensure claims_status exists on already-created transcript_segments tables."""
+    """Ensure optional columns exist on already-created transcript_segments tables."""
     columns = _table_columns(conn, "transcript_segments")
-    if columns and "claims_status" not in columns:
+    if not columns:
+        logger.info("Migration checked: transcript_segments (table missing)")
+        return
+    if "claims_status" not in columns:
         conn.execute(
             "ALTER TABLE transcript_segments ADD COLUMN claims_status TEXT DEFAULT 'pending'"
         )
         logger.info("Migration applied: added transcript_segments.claims_status")
+    columns = _table_columns(conn, "transcript_segments")
+    if "segment_source" not in columns:
+        conn.execute(
+            "ALTER TABLE transcript_segments ADD COLUMN segment_source TEXT DEFAULT 'auto'"
+        )
+        logger.info("Migration applied: added transcript_segments.segment_source")
+    columns = _table_columns(conn, "transcript_segments")
+    if "manual_timestamp" not in columns:
+        conn.execute("ALTER TABLE transcript_segments ADD COLUMN manual_timestamp TEXT")
+        logger.info("Migration applied: added transcript_segments.manual_timestamp")
+    columns = _table_columns(conn, "transcript_segments")
+    if "manual_note" not in columns:
+        conn.execute("ALTER TABLE transcript_segments ADD COLUMN manual_note TEXT")
+        logger.info("Migration applied: added transcript_segments.manual_note")
     conn.commit()
+    logger.info("Migration checked: transcript_segments editorial columns")
 
 
 def migrate_claims_columns(conn: sqlite3.Connection) -> None:

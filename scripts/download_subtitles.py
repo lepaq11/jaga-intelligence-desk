@@ -3,7 +3,8 @@
 
 Picks videos from SQLite where ``transcript_status = 'not_started'`` and runs
 yt-dlp in subtitles-only mode (no video download). For each video it updates
-the row with one of: ``downloaded``, ``no_transcript`` or ``error`` and, when a
+the row with one of: ``downloaded``, ``no_transcript``, ``download_deferred`` or
+``download_error`` and, when a
 VTT file is saved, stores its project-relative path in ``transcript_path``.
 
 Polish material prefers ``pl-orig`` (original captions) over plain ``pl``.
@@ -45,8 +46,31 @@ NO_VTT_AFTER_SUCCESS_MSG = "yt-dlp finished but no VTT file was created"
 
 NO_SUBTITLE_MARKERS = (
     "no subtitles",
+    "there are no subtitles for the requested languages",
     "there are no subtitles",
-    "no automatic captions",
+    "has no automatic captions",
+)
+
+SKIP_REASON_NO_SUBTITLES = "no_requested_subtitles"
+SKIP_REASON_DEFERRED_SUBS = "only_live_chat_or_subtitles_not_ready"
+
+LIVE_STREAM_HINTS = (
+    "#live",
+    " live ",
+    "live stream",
+    "stream",
+    "na żywo",
+    "transmisja",
+    "premiere",
+)
+
+DOWNLOADABLE_SUB_MARKERS = (
+    ".pl.vtt",
+    ".en.vtt",
+    "pl-orig",
+    "en-orig",
+    "writing video subtitles",
+    "downloading subtitles",
 )
 
 LIVE_EVENT_NOT_STARTED_MARKERS = (
@@ -101,7 +125,7 @@ def get_video_row(conn, video_id: str) -> dict[str, Any] | None:
     cur = conn.execute(
         """
         SELECT video_id, title, url, channel_id, channel_name,
-               transcript_status, transcript_path
+               transcript_status, transcript_path, source_kind, discovered_at
         FROM videos
         WHERE video_id = ?
         """,
@@ -128,7 +152,7 @@ def get_videos_to_process(
         cur = conn.execute(
             f"""
             SELECT video_id, title, url, channel_id, channel_name,
-                   transcript_status, transcript_path
+                   transcript_status, transcript_path, source_kind, discovered_at
             FROM videos
             WHERE video_id = ?
               AND transcript_status IN ({placeholders})
@@ -139,7 +163,7 @@ def get_videos_to_process(
         cur = conn.execute(
             f"""
             SELECT video_id, title, url, channel_id, channel_name,
-                   transcript_status, transcript_path
+                   transcript_status, transcript_path, source_kind, discovered_at
             FROM videos
             WHERE transcript_status IN ({placeholders})
             LIMIT ?
@@ -291,18 +315,98 @@ def downloaded_files_relative(video_id: str) -> list[str]:
     return [relative_path(p) for p in list_vtt_files_for_video(video_id)]
 
 
-def looks_like_no_subtitles(stderr: str) -> bool:
-    text = (stderr or "").lower()
-    return any(marker in text for marker in NO_SUBTITLE_MARKERS)
+def yt_dlp_output_text(result: subprocess.CompletedProcess[str]) -> str:
+    return f"{result.stdout or ''}\n{result.stderr or ''}"
+
+
+def only_live_chat_available(output: str) -> bool:
+    """True when yt-dlp lists subtitles but only live_chat (json)."""
+    lower = (output or "").lower()
+    if "live_chat" not in lower:
+        return False
+    if "available subtitles" not in lower and "available automatic captions" not in lower:
+        return False
+    if any(marker in lower for marker in DOWNLOADABLE_SUB_MARKERS):
+        return False
+    for line in lower.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if "available subtitles" in stripped or "available automatic captions" in stripped:
+            continue
+        if "live_chat" in stripped:
+            continue
+        if any(tok in stripped for tok in ("vtt", "srt", "pl-orig", "en-orig", "polish", "polski")):
+            return False
+    return True
+
+
+def has_no_subtitle_indicators(output: str) -> bool:
+    lower = (output or "").lower()
+    if any(marker in lower for marker in NO_SUBTITLE_MARKERS):
+        return True
+    return only_live_chat_available(output)
+
+
+def looks_like_live_or_stream(video: dict[str, Any], output: str) -> bool:
+    blob = " ".join(
+        str(video.get(key) or "")
+        for key in ("title", "url", "source_kind", "channel_name")
+    )
+    lower = f"{blob}\n{output or ''}".lower()
+    if (video.get("source_kind") or "").lower() in {"streams", "live", "stream"}:
+        return True
+    if "live_chat" in lower:
+        return True
+    return any(hint in lower for hint in LIVE_STREAM_HINTS)
+
+
+def build_subtitle_diagnostic(output: str, *, skip_reason: str) -> str:
+    lower = (output or "").lower()
+    if skip_reason == SKIP_REASON_LIVE_EVENT:
+        return LIVE_EVENT_NOT_STARTED_NOTE
+    if "has no automatic captions" in lower:
+        return "yt-dlp: video has no automatic captions for requested languages."
+    if "there are no subtitles for the requested languages" in lower:
+        return "yt-dlp: no subtitles for requested languages."
+    if only_live_chat_available(output):
+        return "yt-dlp: only live_chat subtitles available (not downloadable VTT)."
+    if "no subtitles" in lower:
+        return "yt-dlp: no subtitles available."
+    if skip_reason == SKIP_REASON_DEFERRED_SUBS:
+        return "Subtitles not ready yet or only live_chat metadata available."
+    return "yt-dlp finished without VTT; requested subtitle languages unavailable."
+
+
+def classify_missing_vtt(
+    video: dict[str, Any],
+    output: str,
+) -> tuple[str, str, str] | None:
+    """Map missing VTT + yt-dlp output to status, skip_reason, diagnostic."""
+    if looks_like_live_event_not_started(output):
+        return (
+            "download_deferred",
+            SKIP_REASON_LIVE_EVENT,
+            build_subtitle_diagnostic(output, skip_reason=SKIP_REASON_LIVE_EVENT),
+        )
+    if not has_no_subtitle_indicators(output):
+        return None
+    if only_live_chat_available(output) or looks_like_live_or_stream(video, output):
+        return (
+            "download_deferred",
+            SKIP_REASON_DEFERRED_SUBS,
+            build_subtitle_diagnostic(output, skip_reason=SKIP_REASON_DEFERRED_SUBS),
+        )
+    return (
+        "no_transcript",
+        SKIP_REASON_NO_SUBTITLES,
+        build_subtitle_diagnostic(output, skip_reason=SKIP_REASON_NO_SUBTITLES),
+    )
 
 
 def looks_like_live_event_not_started(output: str) -> bool:
     text = (output or "").lower()
     return any(marker in text for marker in LIVE_EVENT_NOT_STARTED_MARKERS)
-
-
-def yt_dlp_output_text(result: subprocess.CompletedProcess[str]) -> str:
-    return f"{result.stderr or ''}\n{result.stdout or ''}"
 
 
 def update_video(conn, video_id: str, status: str, transcript_path: str | None) -> None:
@@ -366,6 +470,9 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
     downloaded_files: list[str] = downloaded_files_relative(video_id)
     skipped_existing = False
     error_message: str | None = None
+    skip_reason: str | None = None
+    subtitle_diagnostic: str | None = None
+    raw_subtitles_status: str | None = None
     diagnostics = yt_dlp_diagnostics(cookies_used=False)
 
     try:
@@ -402,39 +509,41 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
                 len(downloaded_files),
                 diagnostics["cookies_used"],
             )
-        elif looks_like_live_event_not_started(yt_output):
-            status = "download_deferred"
-            transcript_path = None
-            selected_sub_lang = None
-            downloaded_files = []
-            error_message = LIVE_EVENT_NOT_STARTED_NOTE
-            logger.info(
-                "Scheduled live for %s — deferring subtitle download (%s)",
-                video_id,
-                SKIP_REASON_LIVE_EVENT,
-            )
-        elif result.returncode != 0 and looks_like_no_subtitles(result.stderr):
-            status = "no_transcript"
-            logger.info("No subtitles available for %s", video_id)
-        elif result.returncode == 0:
-            status = "download_error"
-            error_message = NO_VTT_AFTER_SUCCESS_MSG
-            logger.warning(
-                "%s for %s (cookies_used=%s)",
-                NO_VTT_AFTER_SUCCESS_MSG,
-                video_id,
-                diagnostics["cookies_used"],
-            )
-        elif result.returncode != 0:
-            status = "download_error"
-            err_tail = (result.stderr or result.stdout or "").strip().splitlines()
-            error_message = err_tail[-1][:300] if err_tail else f"exit code {result.returncode}"
-            logger.error(
-                "yt-dlp error for %s (rc=%s): %s",
-                video_id,
-                result.returncode,
-                error_message,
-            )
+        else:
+            classified = classify_missing_vtt(video, yt_output)
+            if classified:
+                status, skip_reason, subtitle_diagnostic = classified
+                transcript_path = None
+                selected_sub_lang = None
+                downloaded_files = []
+                raw_subtitles_status = skip_reason
+                logger.info(
+                    "%s: no VTT — %s (%s)",
+                    video_id,
+                    status,
+                    skip_reason,
+                )
+            elif result.returncode == 0:
+                status = "download_error"
+                error_message = NO_VTT_AFTER_SUCCESS_MSG
+                logger.warning(
+                    "%s for %s (cookies_used=%s)",
+                    NO_VTT_AFTER_SUCCESS_MSG,
+                    video_id,
+                    diagnostics["cookies_used"],
+                )
+            elif result.returncode != 0:
+                status = "download_error"
+                err_tail = (result.stderr or result.stdout or "").strip().splitlines()
+                error_message = (
+                    err_tail[-1][:300] if err_tail else f"exit code {result.returncode}"
+                )
+                logger.error(
+                    "yt-dlp error for %s (rc=%s): %s",
+                    video_id,
+                    result.returncode,
+                    error_message,
+                )
     except subprocess.TimeoutExpired:
         status = "download_error"
         error_message = "yt-dlp timed out"
@@ -463,9 +572,17 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
     payload.update(diagnostics)
     if status == "download_deferred":
         payload["status"] = "deferred"
-        payload["skip_reason"] = SKIP_REASON_LIVE_EVENT
         payload["downloaded_files"] = []
         payload["transcript_path"] = None
+    if status in ("download_deferred", "no_transcript"):
+        payload["downloaded_files"] = []
+        payload["transcript_path"] = None
+        if skip_reason:
+            payload["skip_reason"] = skip_reason
+        if subtitle_diagnostic:
+            payload["subtitle_diagnostic"] = subtitle_diagnostic
+        if raw_subtitles_status:
+            payload["raw_subtitles_status"] = raw_subtitles_status
     if error_message:
         payload["error_message"] = error_message
     return payload
@@ -507,8 +624,13 @@ def build_summary(
         summary["cookies_used"] = bool(first.get("cookies_used", cookies_used))
         if first.get("skip_reason"):
             summary["skip_reason"] = first.get("skip_reason")
-        if first.get("transcript_status") == "download_deferred":
+        if first.get("subtitle_diagnostic"):
+            summary["subtitle_diagnostic"] = first.get("subtitle_diagnostic")
+        if first.get("raw_subtitles_status"):
+            summary["raw_subtitles_status"] = first.get("raw_subtitles_status")
+        if first.get("transcript_status") in ("download_deferred", "no_transcript"):
             summary["transcript_path"] = None
+            summary["downloaded_files"] = []
     return summary
 
 

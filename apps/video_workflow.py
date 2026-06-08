@@ -411,9 +411,14 @@ def classify_job_result(
             if first.get("transcript_status") == "download_deferred":
                 msg = (
                     first.get("error_message")
+                    or first.get("subtitle_diagnostic")
                     or LIVE_EVENT_DEFERRED_MESSAGE
                 )
                 sr = first.get("skip_reason") or "live_event_not_started"
+                return "skipped", msg, sr
+            if first.get("transcript_status") == "no_transcript":
+                msg = first.get("subtitle_diagnostic") or "No subtitles available for this video."
+                sr = first.get("skip_reason") or "no_requested_subtitles"
                 return "skipped", msg, sr
         jaga_warning = payload.get("jaga_below_min_score_warning")
         if isinstance(jaga_warning, str) and jaga_warning.strip():

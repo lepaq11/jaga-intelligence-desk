@@ -1334,6 +1334,209 @@ async def run_manual_step(
     await run_video_step(ctx, video_id, step, script_args, label)
 
 
+def fetch_cue_count(video_id: str) -> int:
+    conn = connect_db()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM transcript_cues WHERE video_id = ?",
+            (video_id,),
+        ).fetchone()
+        return int(row["n"] or 0)
+    finally:
+        conn.close()
+
+
+async def run_script_json(script_name: str, args: list[str]) -> tuple[int, dict[str, Any], str]:
+    """Run a scripts/*.py CLI and parse JSON stdout."""
+    cmd = [PYTHON, str(SCRIPTS_DIR / script_name), *args]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        cwd=str(PROJECT_ROOT),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout_b, stderr_b = await proc.communicate()
+    stdout = (stdout_b or b"").decode("utf-8", errors="replace").strip()
+    stderr = (stderr_b or b"").decode("utf-8", errors="replace").strip()
+    try:
+        payload = json.loads(stdout) if stdout else {}
+    except json.JSONDecodeError:
+        payload = {"error": stdout or stderr or "script failed"}
+    if not isinstance(payload, dict):
+        payload = {"result": payload}
+    return proc.returncode or 0, payload, stderr
+
+
+def open_manual_segment_dialog(ctx: AppContext, video: dict[str, Any]) -> None:
+    video_id = video["video_id"]
+    cue_count = fetch_cue_count(video_id)
+    last_segment_id: dict[str, int | None] = {"value": None}
+
+    with ui.dialog() as dialog, ui.card().classes("w-full max-w-3xl p-4 gap-2"):
+        ui.label(f"Manual segment — {video_id}").classes("text-lg font-bold")
+        if cue_count <= 0:
+            ui.label(
+                "No transcript cues. Run Download subtitles and Parse first."
+            ).classes("text-red-700 font-medium")
+        else:
+            ui.label(f"Cues in database: {cue_count}").classes("jd-meta")
+
+        timestamp_in = ui.input("Timestamp", value="01:00:00").classes("w-full")
+        with ui.row().classes("gap-3 w-full flex-wrap"):
+            window_before_in = ui.number(
+                "Window before (s)", value=120, min=0, max=3600,
+            ).classes("w-40")
+            window_after_in = ui.number(
+                "Window after (s)", value=120, min=0, max=3600,
+            ).classes("w-40")
+        note_in = ui.input("Note (optional)", placeholder="Masłowski / dyrektor sportowy").classes(
+            "w-full"
+        )
+
+        status_label = ui.label("").classes("jd-meta w-full")
+        preview_panel = ui.column().classes(
+            "w-full max-h-80 overflow-auto border rounded p-3 bg-gray-50"
+        )
+
+        def _base_args() -> list[str]:
+            return [
+                "--video-id",
+                video_id,
+                "--timestamp",
+                (timestamp_in.value or "").strip(),
+                "--window-before",
+                str(int(window_before_in.value or 120)),
+                "--window-after",
+                str(int(window_after_in.value or 120)),
+            ] + (
+                ["--note", note_in.value.strip()]
+                if (note_in.value or "").strip()
+                else []
+            )
+
+        async def do_preview() -> None:
+            if cue_count <= 0:
+                ui.notify(
+                    "No transcript cues. Run Download subtitles and Parse first.",
+                    type="warning",
+                )
+                return
+            status_label.set_text("Preview…")
+            preview_panel.clear()
+            code, payload, stderr = await run_script_json(
+                "manual_segment.py", [*_base_args(), "--preview"]
+            )
+            if payload.get("message") and code != 0:
+                status_label.set_text(str(payload["message"]))
+                ui.notify(str(payload["message"]), type="warning")
+                return
+            if payload.get("error"):
+                status_label.set_text(str(payload["error"]))
+                ui.notify(str(payload["error"]), type="negative")
+                return
+            with preview_panel:
+                ui.label(
+                    f"{payload.get('start_time', '—')} → {payload.get('end_time', '—')} · "
+                    f"cue_count={payload.get('cue_count', 0)} · "
+                    f"chars={payload.get('char_count', 0)} · "
+                    f"words={payload.get('word_count', 0)}"
+                ).classes("text-sm font-medium text-gray-700 mb-2")
+                ui.label(payload.get("preview_text") or "(empty)").classes(
+                    "text-sm leading-relaxed whitespace-pre-wrap"
+                )
+            status_label.set_text("Preview ready.")
+            if stderr:
+                print(f"manual_segment preview stderr: {stderr[:500]}")
+
+        async def do_create(*, extract_gemini: bool) -> None:
+            if cue_count <= 0:
+                ui.notify(
+                    "No transcript cues. Run Download subtitles and Parse first.",
+                    type="warning",
+                )
+                return
+            if extract_gemini and not is_gemini_configured():
+                ui.notify(GEMINI_MISSING_MESSAGE, type="warning")
+                return
+            status_label.set_text("Creating segment…")
+            code, payload, stderr = await run_script_json(
+                "manual_segment.py", [*_base_args(), "--create"]
+            )
+            if payload.get("error"):
+                status_label.set_text(str(payload["error"]))
+                ui.notify(str(payload["error"]), type="negative")
+                return
+            segment_id = payload.get("segment_id")
+            if not segment_id:
+                msg = payload.get("message") or "Segment was not created."
+                status_label.set_text(msg)
+                ui.notify(msg, type="warning")
+                return
+            last_segment_id["value"] = int(segment_id)
+            created = bool(payload.get("segment_created"))
+            if created:
+                ui.notify(f"Manual segment created: {segment_id}", type="positive")
+            elif payload.get("segment_refreshed"):
+                ui.notify(f"Existing segment refreshed: {segment_id}", type="info")
+            else:
+                ui.notify(
+                    payload.get("message") or f"Using existing segment {segment_id}",
+                    type="info",
+                )
+            refresh_video_card(ctx, video_id, reason="manual segment created")
+            status_label.set_text(
+                f"segment_id={segment_id} · claims_status={payload.get('claims_status', 'pending')}"
+            )
+            if extract_gemini:
+                await run_video_step(
+                    ctx,
+                    video_id,
+                    "claims",
+                    [
+                        "extract_claims.py",
+                        "--segment-id",
+                        str(segment_id),
+                        "--provider",
+                        "gemini",
+                    ],
+                    f"Extract Gemini (segment {segment_id})",
+                )
+                status_label.set_text(
+                    f"segment_id={segment_id} · Gemini extraction started (see Last command output)"
+                )
+
+        with ui.row().classes("gap-2 mt-3 flex-wrap w-full"):
+            ui.button("Preview", icon="visibility", on_click=do_preview).props(
+                "outline color=primary"
+            )
+            ui.button(
+                "Create segment",
+                icon="add",
+                on_click=lambda: do_create(extract_gemini=False),
+            ).props("color=primary")
+            extract_props = "color=purple"
+            if not is_gemini_configured():
+                extract_props += " disable"
+            ui.button(
+                "Create + Extract Gemini",
+                icon="auto_awesome",
+                on_click=lambda: do_create(extract_gemini=True),
+            ).props(extract_props)
+            ui.button("Close", on_click=dialog.close).props("flat")
+
+        def _show_claims() -> None:
+            if last_segment_id["value"]:
+                show_claims_for_video(ctx, video_id)
+                dialog.close()
+
+        ui.button(
+            "Show claims for this video",
+            on_click=_show_claims,
+        ).props("flat dense color=teal")
+
+    dialog.open()
+
+
 def show_claims_for_video(ctx: AppContext, video_id: str) -> None:
     saved = _ui_state().setdefault("claims_filters", dict(DEFAULT_CLAIMS_FILTERS))
     saved["video_id"] = video_id
@@ -2040,6 +2243,11 @@ def build_videos_tab(ctx: AppContext) -> None:
                         "Fast segment",
                         on_click=_manual_handler(video, "segmented"),
                     ).props(f"{adv} color=teal")
+                    ui.button(
+                        "Manual segment",
+                        icon="schedule",
+                        on_click=lambda v=video: open_manual_segment_dialog(ctx, v),
+                    ).props(f"{adv} color=orange")
                     ui.button(
                         "Extract Gemini",
                         on_click=_manual_handler(video, "claims"),

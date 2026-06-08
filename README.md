@@ -717,6 +717,72 @@ nie są automatycznie nadpisywane.
 
 Po aktualizacji schematu uruchom: `python scripts/init_db.py` (kolumna `updated_at`).
 
+### Manual segment from timestamp
+
+Gdy automatyczna segmentacja nie złapie ważnego fragmentu, możesz ręcznie utworzyć
+segment z transkrypcji wokół konkretnego czasu w filmie.
+
+**Wymaganie:** muszą istnieć cue w `transcript_cues` (najpierw **Download subtitles** +
+**Parse VTT**). Skrypt **nie** zmienia `videos.transcript_status`.
+
+Kolumny segmentu ręcznego: `segment_source='manual_timestamp'`, `manual_timestamp`,
+opcjonalnie `manual_note`; `is_jaga_related=1`, `relevance_score=10`,
+`matched_terms=["manual_timestamp"]`, `claims_status='pending'`.
+
+#### CLI preview
+
+```bash
+python scripts/manual_segment.py \
+  --video-id VIDEO_ID \
+  --timestamp 01:12:30 \
+  --window-before 120 \
+  --window-after 120 \
+  --preview
+```
+
+Timestamp: sekundy (`75`, `75.5`), `MM:SS`, `HH:MM:SS[.ms]`.
+
+#### CLI create
+
+```bash
+python scripts/manual_segment.py \
+  --video-id VIDEO_ID \
+  --timestamp 01:12:30 \
+  --window-before 120 \
+  --window-after 120 \
+  --create
+```
+
+Opcjonalnie `--note "Masłowski / dyrektor sportowy"`.
+
+**Duplikaty:** bez `--force` identyczny segment (UNIQUE po `video_id/start/end/text`)
+zwraca istniejący `segment_id`. Z `--force` odświeża `claims_status=pending` na
+istniejącym rekordzie lub pozwala utworzyć kolejny segment przy nakładającym się
+manual timestamp.
+
+#### CLI create + extract
+
+```bash
+python scripts/manual_segment.py ... --create --extract --provider gemini
+# lub osobno:
+python scripts/extract_claims.py --segment-id SEGMENT_ID --provider gemini
+```
+
+`extract_claims.py --segment-id` ignoruje `--video-id`, `--limit`, `--min-score`.
+Dla ponownej ekstrakcji: `--force` (gdy `claims_status` to `processed` / `no_claims`).
+
+#### GUI
+
+**Videos** → karta filmu → **Zaawansowane akcje** → **Manual segment**:
+
+1. Wpisz timestamp i okno (before/after w sekundach).
+2. **Preview** — podgląd tekstu bez zapisu.
+3. **Create segment** — zapis do `transcript_segments`.
+4. **Create + Extract Gemini** — create, potem `extract_claims.py --segment-id …`.
+5. **Show claims for this video** — przejście do Claims z filtrem `video_id`.
+
+Claimy z manual segmentu trafiają do redakcyjnej kolejki Inbox tak jak zwykłe claimy.
+
 ### Zakładka Videos
 
 Centrum operacyjne do pracy **po konkretnym filmie**: pełny łańcuch
@@ -755,6 +821,7 @@ Przyciski workflow (subprocess lokalny, spinner + **Last command output**):
 | Download subtitles | `download_subtitles.py --video-id …` |
 | Parse VTT | `parse_vtt.py --video-id …` |
 | Fast segment | `segment_transcript.py --video-id … --only-matching-cues --match-window-seconds 60 --fast-cleanup --preview 5` |
+| Manual segment | dialog → `manual_segment.py --video-id … --timestamp … --preview` / `--create` |
 | Extract Gemini | `extract_claims.py --video-id … --limit 10 --provider gemini` |
 | Ukryj / Archiwizuj / Przywróć | status redakcyjny `videos.status` (w sekcji **Zaawansowane akcje**) |
 | Show claims | przełącza na Claims z filtrem `video_id` |

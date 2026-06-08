@@ -318,9 +318,72 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Process segments only for this video_id (optional).",
     )
+    parser.add_argument(
+        "--segment-id",
+        type=int,
+        default=None,
+        help="Process exactly this segment_id (ignores --video-id, --limit, --min-score).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-extract when claims_status is processed/no_claims (with --segment-id).",
+    )
     args = parser.parse_args(argv)
     resolve_provider(args)
     return args
+
+
+def get_segment_by_id(conn, segment_id: int) -> dict[str, Any] | None:
+    row = conn.execute(
+        """
+        SELECT
+          s.segment_id,
+          s.video_id,
+          s.start_time,
+          s.end_time,
+          s.start_seconds,
+          s.end_seconds,
+          s.text,
+          s.relevance_score,
+          s.matched_terms,
+          s.claims_status,
+          s.segment_source,
+          s.manual_timestamp,
+          v.channel_name,
+          v.title AS video_title,
+          v.url AS video_url
+        FROM transcript_segments s
+        JOIN videos v ON v.video_id = s.video_id
+        WHERE s.segment_id = ?
+        """,
+        (segment_id,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def resolve_segment_for_extraction(
+    conn,
+    segment_id: int,
+    *,
+    force: bool,
+) -> tuple[dict[str, Any] | None, str | None]:
+    segment = get_segment_by_id(conn, segment_id)
+    if not segment:
+        return None, f"Segment not found: {segment_id}"
+    text = (segment.get("text") or "").strip()
+    if not text:
+        return segment, "no_claims"
+    status = segment.get("claims_status") or "pending"
+    allowed = {"pending", "claim_error"}
+    if force:
+        allowed.update({"processed", "no_claims"})
+    if status not in allowed:
+        return (
+            None,
+            f"Segment {segment_id} has claims_status={status!r}; use --force to re-extract.",
+        )
+    return segment, None
 
 
 def get_candidate_segments(
@@ -1017,8 +1080,9 @@ def build_summary(
         "claim_error_count": sum(r["claims_status"] == "claim_error" for r in results),
         "claims_created_count": sum(r["claims_created"] for r in results),
         "video_id_filter": video_filter,
+        "segment_id_filter": getattr(args, "segment_id", None),
         "min_score": args.min_score,
-        "min_score_applied": None if video_filter else args.min_score,
+        "min_score_applied": None if (video_filter or args.segment_id) else args.min_score,
         "results": results,
     }
     if jaga_stats:
@@ -1065,38 +1129,68 @@ def main(argv: list[str] | None = None) -> int:
             conn = connect_db()
 
         try:
-            video_filter = video_id_filter_value(args)
-            jaga_stats = count_pending_jaga_segments(
-                conn, min_score=args.min_score, video_id=video_filter
-            )
-            segments = get_candidate_segments(
-                conn, args.min_score, args.limit, video_id=video_filter
-            )
+            jaga_stats: dict[str, int] | None = None
             jaga_warning: str | None = None
-            if (
-                not segments
-                and not video_filter
-                and jaga_stats["total_pending"] > 0
-                and jaga_stats["above_min_score"] == 0
-            ):
-                jaga_warning = "Jaga segments found, but below extraction min_score."
-            if video_filter:
+            segments: list[dict[str, Any]] = []
+
+            if args.segment_id is not None:
+                segment, resolve_error = resolve_segment_for_extraction(
+                    conn, args.segment_id, force=bool(args.force)
+                )
+                if resolve_error == "no_claims":
+                    results = [
+                        {
+                            "segment_id": args.segment_id,
+                            "video_id": (segment or {}).get("video_id"),
+                            "claims_created": 0,
+                            "claims_status": "no_claims",
+                        }
+                    ]
+                    summary = build_summary(results, args)
+                    print(json.dumps(summary, ensure_ascii=False, indent=2))
+                    return 0
+                if resolve_error or segment is None:
+                    print(json.dumps(error_payload(args, resolve_error or "unknown"), ensure_ascii=False, indent=2))
+                    return 1
+                segments = [segment]
                 logger.info(
-                    "Selected %d candidate segment(s) for video_id=%s "
-                    "(per-video: all pending jaga-related, limit=%d)",
-                    len(segments),
-                    video_filter,
-                    args.limit,
+                    "Selected segment_id=%s (single-segment mode, force=%s)",
+                    args.segment_id,
+                    bool(args.force),
                 )
             else:
-                logger.info(
-                    "Selected %d candidate segment(s) (min_score=%d, limit=%d)",
-                    len(segments),
-                    args.min_score,
-                    args.limit,
+                video_filter = video_id_filter_value(args)
+                jaga_stats = count_pending_jaga_segments(
+                    conn, min_score=args.min_score, video_id=video_filter
                 )
-            if jaga_warning:
-                logger.warning(jaga_warning)
+                segments = get_candidate_segments(
+                    conn, args.min_score, args.limit, video_id=video_filter
+                )
+                if (
+                    not segments
+                    and not video_filter
+                    and jaga_stats["total_pending"] > 0
+                    and jaga_stats["above_min_score"] == 0
+                ):
+                    jaga_warning = "Jaga segments found, but below extraction min_score."
+                if video_filter:
+                    logger.info(
+                        "Selected %d candidate segment(s) for video_id=%s "
+                        "(per-video: all pending jaga-related, limit=%d)",
+                        len(segments),
+                        video_filter,
+                        args.limit,
+                    )
+                else:
+                    logger.info(
+                        "Selected %d candidate segment(s) (min_score=%d, limit=%d)",
+                        len(segments),
+                        args.min_score,
+                        args.limit,
+                    )
+                if jaga_warning:
+                    logger.warning(jaga_warning)
+
             print_prompt_previews(segments, int(args.preview_prompts))
 
             if args.dry_run:
