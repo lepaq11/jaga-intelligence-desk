@@ -29,7 +29,11 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from common import connect_db  # noqa: E402
-from create_article_draft import compute_draft_key  # noqa: E402
+from create_article_draft import (  # noqa: E402
+    build_article_evidence_pack,
+    compute_draft_key,
+    fetch_claims_for_draft,
+)
 from video_workflow import (  # noqa: E402
     DISCOVER_STEP,
     GLOBAL_VIDEO_ID,
@@ -1101,6 +1105,67 @@ def fetch_latest_active_claims_for_article(
             row.get("validation_warning") and str(row["validation_warning"]).strip()
         )
     return rows
+
+
+ARTICLE_CONTEXT_BEFORE_SECONDS = 45
+ARTICLE_CONTEXT_AFTER_SECONDS = 150
+
+
+def load_claim_evidence_map(
+    claim_ids: list[int],
+    *,
+    context_before_seconds: int = ARTICLE_CONTEXT_BEFORE_SECONDS,
+    context_after_seconds: int = ARTICLE_CONTEXT_AFTER_SECONDS,
+) -> dict[int, dict[str, Any]]:
+    if not claim_ids:
+        return {}
+    conn = connect_db()
+    try:
+        claims = fetch_claims_for_draft(conn, claim_ids, include_rejected=True)
+        evidence_pack = build_article_evidence_pack(
+            conn,
+            claims,
+            context_before_seconds=context_before_seconds,
+            context_after_seconds=context_after_seconds,
+        )
+        return {int(item["claim_id"]): item for item in evidence_pack}
+    except Exception:  # noqa: BLE001
+        return {}
+    finally:
+        conn.close()
+
+
+def open_claim_context_dialog(evidence: dict[str, Any]) -> None:
+    cid = int(evidence.get("claim_id") or 0)
+    status = str(evidence.get("context_status") or "missing")
+    anchor_status = str(evidence.get("anchor_status") or "missing")
+    with ui.dialog() as dialog, ui.card().classes("w-full max-w-3xl p-4"):
+        ui.label(f"Kontekst claimu #{cid}").classes("text-lg font-bold")
+        ui.label(f"context: {status}").classes("text-sm text-gray-600")
+        ui.label(f"anchor_status: {anchor_status}").classes("text-sm text-gray-600")
+        if evidence.get("anchor_time"):
+            ui.label(f"anchor_time: {evidence['anchor_time']}").classes("text-xs text-gray-500")
+        matched = evidence.get("matched_anchor_terms") or []
+        if matched:
+            ui.label(f"matched_anchor_terms: {', '.join(str(t) for t in matched)}").classes(
+                "text-xs text-gray-500"
+            )
+        if evidence.get("context_warning"):
+            ui.label(str(evidence["context_warning"])).classes("text-sm text-amber-800")
+        if evidence.get("source_label"):
+            ui.label(str(evidence["source_label"])).classes("text-xs text-gray-500")
+        full_context = str(evidence.get("full_context") or "").strip()
+        if full_context:
+            with ui.element("pre").classes(
+                "w-full max-h-96 overflow-auto text-xs bg-gray-50 border rounded p-3 whitespace-pre-wrap"
+            ):
+                ui.label(full_context)
+        else:
+            ui.label("Brak pełnego kontekstu transkrypcji dla tego claimu.").classes(
+                "text-sm text-gray-500 italic"
+            )
+        ui.button("Close", on_click=dialog.close).props("flat")
+    dialog.open()
 
 
 def validate_claim_ids_for_article(claim_ids: list[int]) -> str | None:
@@ -2429,6 +2494,29 @@ def build_articles_tab(ctx: AppContext) -> None:
                 )
                 for note in src_notes:
                     ui.label(f"• {note}").classes("text-xs text-gray-600")
+            evidence_notes = payload.get("evidence_notes") or []
+            if evidence_notes:
+                ui.label("Evidence notes").classes(
+                    "text-xs font-semibold text-gray-500 uppercase mt-2"
+                )
+                for note in evidence_notes:
+                    ui.label(f"• {note}").classes("text-xs text-gray-600")
+            context_used = payload.get("context_used_claim_ids") or []
+            if context_used:
+                ui.label(
+                    f"Context used for claim IDs: {', '.join(str(i) for i in context_used)}"
+                ).classes("text-xs text-gray-600 mt-1")
+            evidence_summary = payload.get("evidence_summary") or []
+            if evidence_summary:
+                ui.label("Evidence summary").classes(
+                    "text-xs font-semibold text-gray-500 uppercase mt-2"
+                )
+                for item in evidence_summary[:6]:
+                    ui.label(
+                        f"• #{item.get('claim_id')}: context={item.get('context_status')} "
+                        f"segment={item.get('has_segment_text')} "
+                        f"cues={item.get('cue_count', 0)}"
+                    ).classes("text-xs text-gray-600")
             if duplicate and payload.get("existing_article_id"):
                 eid = int(payload["existing_article_id"])
                 ui.button(
@@ -2470,6 +2558,14 @@ def build_articles_tab(ctx: AppContext) -> None:
             args.extend(["--title", title_in.value])
         if angle_in.value:
             args.extend(["--angle", angle_in.value])
+        args.extend(
+            [
+                "--context-before-seconds",
+                str(ARTICLE_CONTEXT_BEFORE_SECONDS),
+                "--context-after-seconds",
+                str(ARTICLE_CONTEXT_AFTER_SECONDS),
+            ]
+        )
         args.append("--save" if save else "--dry-run")
         command = f"create_article_draft.py {' '.join(args)}"
         started_at = datetime.now(timezone.utc).isoformat()
@@ -2591,8 +2687,15 @@ def build_articles_tab(ctx: AppContext) -> None:
                 _render_empty_state_hint()
                 return
             ui.label(f"Znaleziono: {len(results)}").classes("text-xs font-semibold text-gray-600")
+            evidence_map = load_claim_evidence_map(
+                [int(c["claim_id"]) for c in results],
+                context_before_seconds=ARTICLE_CONTEXT_BEFORE_SECONDS,
+                context_after_seconds=ARTICLE_CONTEXT_AFTER_SECONDS,
+            )
             for claim in results:
                 cid = int(claim["claim_id"])
+                evidence = evidence_map.get(cid) or {}
+                context_status = str(evidence.get("context_status") or "missing")
                 warn = claim.get("has_warning") or has_content(claim.get("validation_warning"))
                 with ui.card().classes("w-full p-2"):
                     with ui.row().classes("gap-2 items-start w-full"):
@@ -2621,6 +2724,10 @@ def build_articles_tab(ctx: AppContext) -> None:
                                     )
                                 if warn:
                                     ui.html(_badge("⚠ validation warning", "jd-needs_verification"))
+                                anchor_status = str(evidence.get("anchor_status") or "missing")
+                                ui.label(
+                                    f"context: {context_status} · anchor: {anchor_status}"
+                                ).classes("text-xs text-gray-500")
                             claim_text = (claim.get("claim") or "")[:200]
                             ui.label(claim_text).classes("text-sm")
                             quote = (claim.get("quote") or "")[:160]
@@ -2650,7 +2757,16 @@ def build_articles_tab(ctx: AppContext) -> None:
                             if ctx.refresh_article_basket:
                                 ctx.refresh_article_basket()
 
-                        ui.button("Add to basket", on_click=_add_one).props("dense flat")
+                        with ui.column().classes("gap-1"):
+                            ui.button("Add to basket", on_click=_add_one).props("dense flat")
+
+                            def _show_ctx(ev: dict[str, Any] = evidence) -> None:
+                                if ev:
+                                    open_claim_context_dialog(ev)
+                                else:
+                                    ui.notify("Brak danych kontekstu dla tego claimu", type="warning")
+
+                            ui.button("Show context", on_click=_show_ctx).props("dense outline")
             _render_empty_state_hint()
 
     def _run_claim_search() -> None:
