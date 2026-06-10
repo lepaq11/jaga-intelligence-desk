@@ -1154,16 +1154,31 @@ def open_claim_context_dialog(evidence: dict[str, Any]) -> None:
             ui.label(str(evidence["context_warning"])).classes("text-sm text-amber-800")
         if evidence.get("source_label"):
             ui.label(str(evidence["source_label"])).classes("text-xs text-gray-500")
-        full_context = str(evidence.get("full_context") or "").strip()
-        if full_context:
+        if evidence.get("context_cleanup_applied"):
+            ui.label(
+                "cleanup: applied, "
+                f"raw length {evidence.get('raw_context_length', 0)} → "
+                f"clean length {evidence.get('clean_context_length', 0)}"
+            ).classes("text-xs text-gray-500")
+        clean_context = str(
+            evidence.get("clean_context") or evidence.get("full_context") or ""
+        ).strip()
+        raw_context = str(evidence.get("raw_context") or "").strip()
+        if clean_context:
             with ui.element("pre").classes(
                 "w-full max-h-96 overflow-auto text-xs bg-gray-50 border rounded p-3 whitespace-pre-wrap"
             ):
-                ui.label(full_context)
+                ui.label(clean_context)
         else:
             ui.label("Brak pełnego kontekstu transkrypcji dla tego claimu.").classes(
                 "text-sm text-gray-500 italic"
             )
+        if raw_context and raw_context != clean_context:
+            with ui.expansion("Raw context (before cleanup)", icon="article").classes("w-full"):
+                with ui.element("pre").classes(
+                    "w-full max-h-64 overflow-auto text-xs bg-gray-100 border rounded p-2 whitespace-pre-wrap"
+                ):
+                    ui.label(raw_context)
         ui.button("Close", on_click=dialog.close).props("flat")
     dialog.open()
 

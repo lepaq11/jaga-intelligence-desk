@@ -367,6 +367,122 @@ def _fetch_video_cues(
     return [dict(row) for row in conn.execute(sql, params).fetchall()]
 
 
+def dedupe_repeated_cues(cues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop consecutive cues with identical normalized text."""
+    deduped: list[dict[str, Any]] = []
+    prev_norm: str | None = None
+    for cue in cues:
+        text = str(cue.get("text") or "").strip()
+        norm = _normalize_text(text)
+        if norm and norm == prev_norm:
+            continue
+        deduped.append(cue)
+        prev_norm = norm or prev_norm
+    return deduped
+
+
+def _join_cue_texts_naive(parts: list[str]) -> str:
+    """Join cue fragments with spaces, without overlap merging."""
+    cleaned_parts = [str(part).strip() for part in parts if str(part).strip()]
+    if not cleaned_parts:
+        return ""
+    result = cleaned_parts[0]
+    for part in cleaned_parts[1:]:
+        joiner = "" if result.endswith((" ", "-", ">>")) or part.startswith((" ", ">>")) else " "
+        result = f"{result}{joiner}{part}"
+    return result.strip()
+
+
+def merge_overlapping_caption_text(parts: list[str]) -> str:
+    """Join rolling caption fragments, trimming suffix/prefix overlap."""
+    cleaned_parts = [str(part).strip() for part in parts if str(part).strip()]
+    if not cleaned_parts:
+        return ""
+    result = cleaned_parts[0]
+    for part in cleaned_parts[1:]:
+        if part == result or part in result:
+            continue
+        if result.endswith(part) or part.startswith(result):
+            if len(part) > len(result):
+                result = part
+            continue
+        overlap = 0
+        max_check = min(len(result), len(part))
+        for size in range(max_check, 3, -1):
+            if result[-size:].lower() == part[:size].lower():
+                overlap = size
+                break
+        if overlap:
+            result += part[overlap:]
+        else:
+            joiner = "" if result.endswith((" ", "-", ">>")) or part.startswith((" ", ">>")) else " "
+            result = f"{result}{joiner}{part}"
+    return result.strip()
+
+
+def collapse_repeated_phrases(text: str) -> str:
+    """Collapse immediate repeated sentences and short phrase chunks."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+
+    sentences = re.split(r"(?<=[.!?…])\s+", text)
+    deduped_sentences: list[str] = []
+    prev_norm: str | None = None
+    for sentence in sentences:
+        chunk = sentence.strip()
+        if not chunk:
+            continue
+        norm = _normalize_text(chunk)
+        if norm and norm == prev_norm:
+            continue
+        deduped_sentences.append(chunk)
+        prev_norm = norm
+    text = " ".join(deduped_sentences)
+
+    words = text.split()
+    if len(words) < 8:
+        return text
+
+    min_words = 4
+    max_words = 14
+    out: list[str] = []
+    idx = 0
+    while idx < len(words):
+        collapsed = False
+        for size in range(min(max_words, len(words) - idx), min_words - 1, -1):
+            if idx + 2 * size > len(words):
+                continue
+            left = [word.lower() for word in words[idx : idx + size]]
+            right = [word.lower() for word in words[idx + size : idx + 2 * size]]
+            if left == right:
+                out.extend(words[idx : idx + size])
+                idx += 2 * size
+                collapsed = True
+                break
+        if not collapsed:
+            out.append(words[idx])
+            idx += 1
+    return " ".join(out).strip()
+
+
+def clean_context_text(raw_text: str, *, cue_parts: list[str] | None = None) -> str:
+    """Technical cleanup for overlapping auto-caption fragments."""
+    if cue_parts:
+        texts = [str(part).strip() for part in cue_parts if str(part).strip()]
+        if not texts:
+            return ""
+        merged = merge_overlapping_caption_text(texts)
+        return collapse_repeated_phrases(merged)
+    text = (raw_text or "").strip()
+    if not text:
+        return ""
+    merged = merge_overlapping_caption_text(re.split(r"(?<=[.!?…])\s+", text))
+    if merged != text:
+        text = merged
+    return collapse_repeated_phrases(text)
+
+
 def _trim_leading_unrelated_cues(
     rows: list[dict[str, Any]],
     anchor_terms: list[str],
@@ -392,7 +508,7 @@ def _cue_window_from_list(
     before_seconds: float,
     after_seconds: float,
     anchor_terms: list[str] | None = None,
-) -> tuple[str, str | None, str | None, int]:
+) -> tuple[str, str, str | None, str | None, int]:
     window_start = max(0.0, float(anchor_seconds) - before_seconds)
     window_end = float(anchor_seconds) + after_seconds
     rows = [
@@ -406,14 +522,21 @@ def _cue_window_from_list(
     if not rows:
         return (
             "",
+            "",
             _seconds_to_hhmmss(window_start),
             _seconds_to_hhmmss(window_end),
             0,
         )
-    texts = [str(row["text"]).strip() for row in rows if str(row["text"]).strip()]
+    naive_texts = [str(row["text"]).strip() for row in rows if str(row["text"]).strip()]
+    deduped_rows = dedupe_repeated_cues(rows)
+    deduped_texts = [
+        str(row["text"]).strip() for row in deduped_rows if str(row["text"]).strip()
+    ]
     start_time = str(rows[0]["start_time"] or _seconds_to_hhmmss(rows[0]["start_seconds"]))
     end_time = str(rows[-1]["end_time"] or _seconds_to_hhmmss(rows[-1]["end_seconds"]))
-    return " ".join(texts), start_time, end_time, len(rows)
+    raw_context = _join_cue_texts_naive(naive_texts)
+    clean_context = clean_context_text("", cue_parts=deduped_texts)
+    return raw_context, clean_context, start_time, end_time, len(rows)
 
 
 def _segment_excerpt_near_terms(
@@ -449,24 +572,6 @@ def _build_source_label(claim: dict[str, Any]) -> str:
         str(claim.get("start_time") or "").strip(),
     ]
     return " · ".join(p for p in parts if p) or "—"
-
-
-def _compose_full_context(
-    *,
-    cue_context: str,
-    anchor_status: str,
-    segment_text: str = "",
-    segment_excerpt: str = "",
-) -> str:
-    """Primary evidence is cue_context; segment text only on segment_fallback."""
-    cue_context = (cue_context or "").strip()
-    parts: list[str] = []
-    if cue_context:
-        parts.append(cue_context)
-    excerpt = (segment_excerpt or "").strip()
-    if anchor_status == "segment_fallback" and excerpt and excerpt not in cue_context:
-        parts.append(f"[Segment fallback excerpt]\n{excerpt}")
-    return "\n\n".join(parts)
 
 
 def resolve_context_window(
@@ -534,7 +639,8 @@ def build_article_evidence_pack(
         anchor_seconds = float(anchor["anchor_seconds"])
         matched_terms = list(anchor.get("matched_anchor_terms") or [])
 
-        cue_context = ""
+        raw_cue_context = ""
+        clean_cue_context = ""
         context_start_time = anchor.get("anchor_time")
         context_end_time = claim.get("end_time")
         cue_count = 0
@@ -544,12 +650,14 @@ def build_article_evidence_pack(
 
         if cues and anchor_status != "missing":
             try:
-                cue_context, cue_start, cue_end, cue_count = _cue_window_from_list(
-                    cues,
-                    anchor_seconds=anchor_seconds,
-                    before_seconds=context_before_seconds,
-                    after_seconds=context_after_seconds,
-                    anchor_terms=trim_terms,
+                raw_cue_context, clean_cue_context, cue_start, cue_end, cue_count = (
+                    _cue_window_from_list(
+                        cues,
+                        anchor_seconds=anchor_seconds,
+                        before_seconds=context_before_seconds,
+                        after_seconds=context_after_seconds,
+                        anchor_terms=trim_terms,
+                    )
                 )
                 if cue_count:
                     cue_context_available = True
@@ -569,7 +677,7 @@ def build_article_evidence_pack(
             warnings.append(
                 f"Brak tekstu segmentu (segment_id={claim.get('segment_id') or '—'})."
             )
-        if not cue_context:
+        if not raw_cue_context:
             warnings.append(
                 f"Brak napisów transkrypcji w oknie -{context_before_seconds}/"
                 f"+{context_after_seconds}s wokół kotwicy."
@@ -581,21 +689,32 @@ def build_article_evidence_pack(
         elif segment_text and anchor_status == "segment_fallback":
             segment_excerpt = segment_text[:500]
 
-        full_context = _compose_full_context(
-            cue_context=cue_context,
-            anchor_status=anchor_status,
-            segment_text=segment_text,
-            segment_excerpt=segment_excerpt,
-        )
+        raw_parts: list[str] = []
+        clean_parts: list[str] = []
+        if raw_cue_context:
+            raw_parts.append(raw_cue_context)
+        if clean_cue_context:
+            clean_parts.append(clean_cue_context)
+        if anchor_status == "segment_fallback" and segment_excerpt:
+            if segment_excerpt not in (raw_cue_context or ""):
+                raw_parts.append(f"[Segment fallback excerpt]\n{segment_excerpt}")
+                clean_parts.append(f"[Segment fallback excerpt]\n{segment_excerpt}")
+        raw_context = "\n\n".join(raw_parts)
+        clean_context = "\n\n".join(clean_parts) if clean_parts else clean_context_text(raw_context)
+
+        context_cleanup_applied = bool(raw_context) and raw_context.strip() != clean_context.strip()
+        raw_context_length = len(raw_context)
+        clean_context_length = len(clean_context)
+        full_context = clean_context
 
         if not full_context:
             warnings.append(
                 "Brak kontekstu transkrypcji — generator użyje tylko skróconego claimu i cytatu."
             )
             context_status = "missing"
-        elif cue_context and anchor_status in {"exact_quote", "keyword_cluster"}:
+        elif clean_cue_context and anchor_status in {"exact_quote", "keyword_cluster"}:
             context_status = "available"
-        elif cue_context or segment_excerpt:
+        elif clean_cue_context or segment_excerpt:
             context_status = "partial"
         else:
             context_status = "missing"
@@ -629,9 +748,14 @@ def build_article_evidence_pack(
             "segment_id": claim.get("segment_id"),
             "segment_text": segment_text or None,
             "segment_text_available": segment_text_available,
-            "cue_context": cue_context or None,
+            "raw_context": raw_context or None,
+            "clean_context": clean_context or None,
+            "cue_context": clean_cue_context or None,
             "cue_context_available": cue_context_available,
             "cue_count": cue_count,
+            "context_cleanup_applied": context_cleanup_applied,
+            "raw_context_length": raw_context_length,
+            "clean_context_length": clean_context_length,
             "full_context": full_context or None,
             "anchor_status": anchor_status,
             "anchor_time": anchor.get("anchor_time"),
@@ -712,8 +836,13 @@ def evidence_for_prompt(evidence_pack: list[dict[str, Any]]) -> list[dict[str, A
                 "end_time": item.get("end_time"),
                 "segment_id": item.get("segment_id"),
                 "segment_text": item.get("segment_text"),
+                "raw_context": item.get("raw_context"),
+                "clean_context": item.get("clean_context"),
                 "cue_context": item.get("cue_context"),
                 "full_context": item.get("full_context"),
+                "context_cleanup_applied": item.get("context_cleanup_applied"),
+                "raw_context_length": item.get("raw_context_length"),
+                "clean_context_length": item.get("clean_context_length"),
                 "anchor_status": item.get("anchor_status"),
                 "anchor_time": item.get("anchor_time"),
                 "anchor_reason": item.get("anchor_reason"),
@@ -840,8 +969,13 @@ def generate_mock_draft(
             if len(preview) > 900:
                 preview = preview[:900] + "…"
             body_parts.append("")
-            body_parts.append("**Kontekst transkrypcji (cue-anchored):**")
+            body_parts.append("**Kontekst transkrypcji (cleaned, cue-anchored):**")
             body_parts.append(preview)
+            if item.get("context_cleanup_applied"):
+                body_parts.append(
+                    f"_cleanup: raw {item.get('raw_context_length', 0)} → "
+                    f"clean {item.get('clean_context_length', 0)} chars_"
+                )
             body_parts.append(f"_full_context_preview start: {preview[:180]}…_")
         else:
             evidence_notes.append(
@@ -1002,6 +1136,9 @@ def summarize_evidence_pack(evidence_pack: list[dict[str, Any]]) -> list[dict[st
                 "cue_count": item.get("cue_count", 0),
                 "segment_text_available": item.get("segment_text_available"),
                 "cue_context_available": item.get("cue_context_available"),
+                "context_cleanup_applied": item.get("context_cleanup_applied"),
+                "raw_context_length": item.get("raw_context_length"),
+                "clean_context_length": item.get("clean_context_length"),
                 "has_full_context": bool(full_context),
                 "context_warning": item.get("context_warning"),
                 "full_context_preview": full_context[:500] + ("…" if len(full_context) > 500 else ""),
