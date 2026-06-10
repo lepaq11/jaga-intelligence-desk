@@ -13,11 +13,15 @@ ACTION_CHOICES = ("all", "tweet", "article", "monitor", "ignore")
 STATUS_CHOICES = (
     "all",
     "new",
-    "reviewed",
-    "ignored",
+    "needs_verification",
+    "tweet_candidate",
+    "article_candidate",
+    "rejected",
     "used_tweet",
     "used_article",
-    "needs_verification",
+    "archived",
+    "reviewed",
+    "ignored",
 )
 
 DISPLAY_FIELDS = (
