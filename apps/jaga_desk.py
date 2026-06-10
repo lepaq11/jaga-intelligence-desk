@@ -1047,6 +1047,90 @@ def search_claims_for_article(
     return scored[:limit]
 
 
+def fetch_latest_active_claims_for_article(
+    *,
+    date_range: str = "all",
+    status_filter: str = "active",
+    min_score: int = 0,
+    validation: str = "all",
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    """Return newest active claims without a text query."""
+    sql = """
+        SELECT
+            c.claim_id, c.topic, c.claim, c.quote, c.article_angle,
+            c.entities, c.people, c.clubs,
+            COALESCE(c.channel_name, v.channel_name) AS channel_name,
+            COALESCE(c.video_title, v.title) AS video_title,
+            COALESCE(c.video_url, v.url) AS video_url,
+            c.start_time, c.end_time, c.start_seconds,
+            c.status, c.confidence, c.importance_score,
+            c.validation_warning, c.created_at
+        FROM transcript_claims c
+        LEFT JOIN videos v ON v.video_id = c.video_id
+        WHERE COALESCE(c.importance_score, 0) >= ?
+    """
+    params: list[Any] = [min_score]
+    status_sql, status_params = _research_status_clause(status_filter)
+    sql += f" AND {status_sql}"
+    params.extend(status_params)
+
+    if validation == "no_warning":
+        sql += " AND (c.validation_warning IS NULL OR TRIM(c.validation_warning) = '')"
+    elif validation == "has_warning":
+        sql += " AND c.validation_warning IS NOT NULL AND TRIM(c.validation_warning) != ''"
+
+    if date_range == "24h":
+        sql += " AND c.created_at >= datetime('now', '-1 day')"
+    elif date_range == "7d":
+        sql += " AND c.created_at >= datetime('now', '-7 days')"
+    elif date_range == "30d":
+        sql += " AND c.created_at >= datetime('now', '-30 days')"
+
+    sql += " ORDER BY c.created_at DESC, c.importance_score DESC LIMIT ?"
+    params.append(limit)
+
+    conn = connect_db()
+    try:
+        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+    finally:
+        conn.close()
+
+    for row in rows:
+        row["has_warning"] = bool(
+            row.get("validation_warning") and str(row["validation_warning"]).strip()
+        )
+    return rows
+
+
+def validate_claim_ids_for_article(claim_ids: list[int]) -> str | None:
+    """Return a warning if any claim IDs are missing or rejected/archived."""
+    if not claim_ids:
+        return None
+    placeholders = ",".join("?" * len(claim_ids))
+    conn = connect_db()
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT claim_id, status FROM transcript_claims
+            WHERE claim_id IN ({placeholders})
+            """,
+            claim_ids,
+        ).fetchall()
+        found = {int(r["claim_id"]): str(r["status"] or "") for r in rows}
+    finally:
+        conn.close()
+    missing = [cid for cid in claim_ids if cid not in found]
+    invalid = [
+        cid
+        for cid, status in found.items()
+        if status in ("rejected", "archived", "ignored")
+    ]
+    if missing or invalid:
+        return "Część claimów nie istnieje lub jest odrzucona. Sprawdź listę ID."
+    return None
+
+
 def draft_has_warning_claims(article_id: int) -> bool:
     claim_ids = fetch_draft_claim_ids(article_id)
     return claims_need_editorial_warning(claim_ids)
@@ -2176,12 +2260,14 @@ def build_articles_tab(ctx: AppContext) -> None:
         with basket_container:
             if not ids:
                 ui.label(
-                    "No claims in article basket. Add claims from Claims or use "
-                    "Find claims for article."
+                    "Koszyk artykułu jest pusty. Dodaj claimy z zakładki Claims "
+                    "lub wyszukaj je poniżej."
                 ).classes("text-sm text-gray-500 italic")
+                _render_empty_state_hint()
                 return
             ui.label(f"Koszyk artykułu: {len(ids)} claimów").classes("text-sm font-semibold")
-            ui.label(", ".join(f"#{i}" for i in ids)).classes("text-xs text-gray-600")
+            claims = fetch_claims_by_ids(ids)
+            claims_by_id = {int(c["claim_id"]): c for c in claims}
 
             def _clear() -> None:
                 _article_basket().clear()
@@ -2203,20 +2289,33 @@ def build_articles_tab(ctx: AppContext) -> None:
                     on_click=lambda: fill_claim_ids_from_basket(claim_ids_in),
                 ).props("dense outline color=primary")
                 ui.button("Clear basket", on_click=_clear).props("dense flat")
-            with ui.row().classes("gap-1 flex-wrap"):
-                for cid in ids:
+            for cid in ids:
+                claim = claims_by_id.get(cid)
+                preview = (claim.get("claim") or "—")[:120] if claim else "— brak w bazie —"
+                with ui.card().classes("w-full p-2"):
+                    with ui.row().classes("gap-2 items-start w-full"):
+                        with ui.column().classes("flex-1 gap-0"):
+                            ui.label(f"#{cid}").classes("font-mono text-sm font-bold")
+                            ui.label(preview + ("…" if claim and len(claim.get("claim") or "") > 120 else "")).classes(
+                                "text-sm text-gray-700"
+                            )
 
-                    def _rm(c: int = cid) -> None:
-                        _remove_one(c)
+                        def _rm(c: int = cid) -> None:
+                            _remove_one(c)
 
-                    ui.button(f"Remove #{cid}", on_click=_rm).props("dense flat size=sm")
+                        ui.button("Remove", on_click=_rm, icon="close").props("dense flat size=sm")
+            _render_empty_state_hint()
 
     def _render_warnings() -> None:
         warning_banner.clear()
         ids = _parse_ids()
         if not ids:
             return
-        warnings = build_generation_warnings(ids)
+        warnings: list[str] = []
+        id_warning = validate_claim_ids_for_article(ids)
+        if id_warning:
+            warnings.append(id_warning)
+        warnings.extend(build_generation_warnings(ids))
         if not warnings:
             return
         with warning_banner:
@@ -2444,16 +2543,52 @@ def build_articles_tab(ctx: AppContext) -> None:
             )
             ui.notify("Podgląd szkicu gotowy", type="info")
 
+    def _render_empty_state_hint() -> None:
+        empty_hint.clear()
+        if last_search_results or article_basket_ids():
+            return
+        with empty_hint:
+            ui.label(
+                "Zacznij od wyszukania claimów albo użyj koszyka z zakładki Claims."
+            ).classes("text-sm text-gray-500 italic mt-2")
+
+    def _set_search_running(running: bool) -> None:
+        if running:
+            search_btn.disable()
+            latest_btn.disable()
+            research_search_status.set_visibility(True)
+            research_search_spinner.set_visibility(True)
+            research_search_label.set_text("Szukam claimów…")
+        else:
+            search_btn.enable()
+            latest_btn.enable()
+            research_search_status.set_visibility(False)
+            research_search_spinner.set_visibility(False)
+
+    def _research_filters() -> dict[str, Any]:
+        return {
+            "date_range": research_date.value or "all",
+            "status_filter": research_status.value or "active",
+            "min_score": int(research_min_score.value or 0),
+            "validation": research_validation.value or "all",
+            "limit": int(research_limit.value or 30),
+        }
+
     def _render_research_results(results: list[dict[str, Any]]) -> None:
         nonlocal last_search_results
         last_search_results = results
         research_selected.clear()
         research_results.clear()
         with research_results:
+            ui.label("Wyniki wyszukiwania claimów").classes(
+                "text-sm font-bold text-gray-800"
+            )
             if not results:
-                ui.label("Brak wyników — zmień zapytanie lub filtry.").classes(
-                    "text-sm text-gray-400 italic"
-                )
+                ui.label(
+                    'Brak wyników. Spróbuj krótszej frazy, np. "Masłowski", '
+                    "albo zmień Statusy na Wszystkie."
+                ).classes("text-sm text-gray-400 italic")
+                _render_empty_state_hint()
                 return
             ui.label(f"Znaleziono: {len(results)}").classes("text-xs font-semibold text-gray-600")
             for claim in results:
@@ -2473,19 +2608,19 @@ def build_articles_tab(ctx: AppContext) -> None:
                         with ui.column().classes("flex-1 gap-0"):
                             with ui.row().classes("gap-2 items-center flex-wrap"):
                                 ui.label(f"#{cid}").classes("font-mono text-sm font-bold")
-                                ui.label(f"score {claim.get('importance_score', 0)}").classes(
-                                    "text-xs text-gray-500"
-                                )
-                                if claim.get("match_score"):
-                                    ui.label(f"match {claim['match_score']}").classes(
-                                        "text-xs text-gray-500"
-                                    )
                                 _render_status_chip(
                                     str(claim.get("status") or "new"),
                                     f"jd-{claim.get('status') or 'new'}",
                                 )
+                                ui.label(
+                                    f"importance_score: {claim.get('importance_score', 0)}"
+                                ).classes("text-xs text-gray-500")
+                                if claim.get("match_score"):
+                                    ui.label(f"match: {claim['match_score']}").classes(
+                                        "text-xs text-gray-500"
+                                    )
                                 if warn:
-                                    ui.html(_badge("⚠ warning", "jd-needs_verification"))
+                                    ui.html(_badge("⚠ validation warning", "jd-needs_verification"))
                             claim_text = (claim.get("claim") or "")[:200]
                             ui.label(claim_text).classes("text-sm")
                             quote = (claim.get("quote") or "")[:160]
@@ -2505,7 +2640,10 @@ def build_articles_tab(ctx: AppContext) -> None:
 
                         def _add_one(c: int = cid) -> None:
                             if add_to_article_basket(c):
-                                ui.notify(f"Dodano #{c} do koszyka", type="positive")
+                                ui.notify(
+                                    "Dodano 1 claim do koszyka artykułu.",
+                                    type="positive",
+                                )
                             else:
                                 ui.notify(f"#{c} już w koszyku", type="info")
                             _render_basket()
@@ -2513,25 +2651,48 @@ def build_articles_tab(ctx: AppContext) -> None:
                                 ctx.refresh_article_basket()
 
                         ui.button("Add to basket", on_click=_add_one).props("dense flat")
+            _render_empty_state_hint()
 
     def _run_claim_search() -> None:
         query = (research_query.value or "").strip()
         if not query:
-            ui.notify("Wpisz temat artykułu", type="warning")
-            return
-        try:
-            results = search_claims_for_article(
-                query,
-                date_range=research_date.value or "all",
-                status_filter=research_status.value or "active",
-                min_score=int(research_min_score.value or 0),
-                validation=research_validation.value or "all",
-                limit=int(research_limit.value or 30),
+            ui.notify(
+                "Wpisz temat albo frazę do wyszukania claimów. "
+                "Możesz też użyć „Show latest active claims”.",
+                type="warning",
             )
+            return
+        _set_search_running(True)
+        try:
+            filters = _research_filters()
+            results = search_claims_for_article(query, **filters)
         except Exception as exc:  # noqa: BLE001
             ui.notify(str(exc), type="negative")
             return
+        finally:
+            _set_search_running(False)
         _render_research_results(results)
+
+    def _run_latest_active_claims() -> None:
+        _set_search_running(True)
+        try:
+            filters = _research_filters()
+            results = fetch_latest_active_claims_for_article(**filters)
+        except Exception as exc:  # noqa: BLE001
+            ui.notify(str(exc), type="negative")
+            return
+        finally:
+            _set_search_running(False)
+        _render_research_results(results)
+
+    def _notify_basket_added(added: int) -> None:
+        if added == 1:
+            ui.notify("Dodano 1 claim do koszyka artykułu.", type="positive")
+        else:
+            ui.notify(
+                f"Dodano {added} claimów do koszyka artykułu.",
+                type="positive",
+            )
 
     def _add_selected_to_basket() -> None:
         if not research_selected:
@@ -2544,7 +2705,8 @@ def build_articles_tab(ctx: AppContext) -> None:
         _render_basket()
         if ctx.refresh_article_basket:
             ctx.refresh_article_basket()
-        ui.notify(f"Dodano {added} claimów do koszyka", type="positive")
+        if added:
+            _notify_basket_added(added)
 
     def _add_top10_to_basket() -> None:
         if not last_search_results:
@@ -2557,7 +2719,8 @@ def build_articles_tab(ctx: AppContext) -> None:
         _render_basket()
         if ctx.refresh_article_basket:
             ctx.refresh_article_basket()
-        ui.notify(f"Dodano top {added} do koszyka", type="positive")
+        if added:
+            _notify_basket_added(added)
 
     def _use_selected_as_claim_ids() -> None:
         if research_selected:
@@ -2576,11 +2739,15 @@ def build_articles_tab(ctx: AppContext) -> None:
         basket_container = ui.column().classes("w-full gap-2")
 
     with ui.card().classes("w-full p-4 mb-4"):
-        ui.label("Find claims for article").classes("text-lg font-bold")
+        ui.label("Znajdź claimy w bazie do artykułu").classes("text-lg font-bold")
+        ui.label(
+            "Wpisz temat artykułu, a system wyszuka pasujące claimy w całej bazie: "
+            "claim, quote, topic, people, clubs, video_title, article_angle."
+        ).classes("text-sm text-gray-600 mb-2")
         research_query = ui.input(
             "Temat artykułu / search query",
             value=saved.get("research_query", ""),
-            placeholder="przyszłość Jagiellonii po Masłowskim",
+            placeholder="np. Masłowski dyrektor sportowy Jagiellonia",
         ).classes("w-full")
         with ui.row().classes("gap-3 flex-wrap items-end w-full"):
             research_date = ui.select(
@@ -2610,10 +2777,21 @@ def build_articles_tab(ctx: AppContext) -> None:
                 min=1,
                 max=100,
             ).classes("w-28")
+        research_search_status = ui.row().classes("gap-2 items-center mt-2")
+        research_search_status.set_visibility(False)
+        with research_search_status:
+            research_search_spinner = ui.spinner(size="sm", color="primary")
+            research_search_spinner.set_visibility(False)
+            research_search_label = ui.label("").classes("text-sm text-primary")
         with ui.row().classes("gap-2 mt-2 flex-wrap"):
-            ui.button("Search claims", icon="search", on_click=_run_claim_search).props(
-                "color=primary"
-            )
+            search_btn = ui.button(
+                "Search claims", icon="search", on_click=_run_claim_search
+            ).props("color=primary")
+            latest_btn = ui.button(
+                "Show latest active claims",
+                icon="history",
+                on_click=_run_latest_active_claims,
+            ).props("outline")
             ui.button(
                 "Add selected to basket",
                 icon="add_shopping_cart",
@@ -2640,6 +2818,7 @@ def build_articles_tab(ctx: AppContext) -> None:
 
         research_query.on("update:model-value", lambda _: _persist_research())
         research_results = ui.column().classes("w-full gap-2 mt-2")
+        empty_hint = ui.column().classes("w-full")
 
     with ui.card().classes("w-full p-4 mb-4"):
         ui.label("Create from claims").classes("text-lg font-bold")
@@ -2649,6 +2828,23 @@ def build_articles_tab(ctx: AppContext) -> None:
             placeholder="12,15,18",
         ).classes("w-full")
         ctx.article_claim_ids_input = claim_ids_in
+        with ui.row().classes("gap-2 flex-wrap"):
+            ui.button(
+                "Fill from basket",
+                icon="playlist_add",
+                on_click=lambda: fill_claim_ids_from_basket(claim_ids_in),
+            ).props("dense outline")
+
+            def _clear_claim_ids() -> None:
+                claim_ids_in.set_value("")
+                _render_warnings()
+                _persist_create_fields()
+
+            ui.button(
+                "Clear Claim IDs",
+                icon="clear",
+                on_click=_clear_claim_ids,
+            ).props("dense flat")
         with ui.row().classes("gap-3 w-full flex-wrap"):
             title_in = ui.input(
                 "Roboczy tytuł",
