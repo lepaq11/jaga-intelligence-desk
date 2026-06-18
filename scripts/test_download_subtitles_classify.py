@@ -140,9 +140,92 @@ def test_process_video_flow_mocked() -> None:
         assert res_upcoming["transcript_status"] == "download_deferred"
         assert res_upcoming["skip_reason"] == "live_event_not_started"
         
+        # Test overwriting live_status in DB
+        db_updates = []
+        class MockConnWithDB:
+            def commit(self):
+                pass
+            def execute(self, sql, params):
+                if "UPDATE videos" in sql:
+                    db_updates.append(params)
+                    
+        calls.clear()
+        # Mock metadata probe returning "was_live" when original was "live"
+        def mock_run_metadata_was_live(url):
+            calls.append(("metadata", url))
+            class MockCompletedProcess:
+                returncode = 0
+                stdout = '{"live_status": "was_live"}'
+                stderr = ""
+            return MockCompletedProcess(), {"cookies_used": False}
+            
+        download_subtitles.run_yt_dlp_metadata = mock_run_metadata_was_live
+        
+        video_stale = {"video_id": "test_stale", "url": "https://youtube.com/watch?v=stale", "live_status": "live", "transcript_status": "not_started"}
+        res_stale = download_subtitles.process_video(MockConnWithDB(), video_stale)
+        assert len(db_updates) == 1
+        # The update tuple is: (status, transcript_path, processed_at, live_status, scheduled_start, subtitle_diagnostic, skip_reason, video_id)
+        assert db_updates[0][3] == "was_live"
+
+        # Test PO token warning detection
+        db_updates.clear()
+        calls.clear()
+        def mock_run_subs_po_warning(url):
+            calls.append(("subs", url))
+            class MockCompletedProcess:
+                returncode = 0
+                stdout = ""
+                stderr = "WARNING: There are missing subtitles languages because a PO token was not provided."
+            return MockCompletedProcess(), {"cookies_used": False}
+        download_subtitles.run_yt_dlp_subs = mock_run_subs_po_warning
+        
+        video_po = {"video_id": "test_po", "url": "https://youtube.com/watch?v=po", "live_status": "was_live", "transcript_status": "not_started"}
+        res_po = download_subtitles.process_video(MockConnWithDB(), video_po)
+        assert len(db_updates) == 1
+        # Check diagnostic contains the Warning suffix
+        assert "PO token missing/required" in db_updates[0][5]
+        # Check that live_status is still "was_live"
+        assert db_updates[0][3] == "was_live"
+        
     finally:
         download_subtitles.run_yt_dlp_metadata = orig_meta
         download_subtitles.run_yt_dlp_subs = orig_subs
+
+
+def test_was_live_diagnostics() -> None:
+    video = {"title": "Testing metadata", "source_kind": "videos"}
+    
+    status, reason, diag = classify_missing_vtt(video, "", {"live_status": "was_live"})
+    assert status == "download_deferred"
+    assert reason == "post_live_captions_not_visible_to_ytdlp"
+    assert "currently live" not in diag
+    # was_live + no subtitles -> diagnostic explicitly mentions the stream has ended / captions are unavailable
+    assert "Stream has ended" in diag
+    assert "does not currently see captions/subtitles" in diag
+
+    # 2. was_live + only live_chat -> classified correctly, diagnostic says only live chat available
+    # Case A: live_chat in subtitles
+    status, reason, diag = classify_missing_vtt(video, "", {
+        "live_status": "was_live",
+        "subtitles": {"live_chat": [{"url": "http://chat"}]}
+    })
+    assert status == "download_deferred"
+    assert reason == "post_live_only_live_chat"
+    assert "Only live chat is available" in diag
+    
+    # Case B: only live chat in stdout
+    status, reason, diag = classify_missing_vtt(video, "Available subtitles:\nEnglish - live_chat json", {
+        "live_status": "was_live"
+    })
+    assert status == "download_deferred"
+    assert reason == "post_live_only_live_chat"
+    assert "Only live chat is available" in diag
+
+    # 3. is_live=True -> correctly triggers the current live diagnostic
+    status, reason, diag = classify_missing_vtt(video, "", {"is_live": True})
+    assert status == "download_deferred"
+    assert reason == SKIP_REASON_DEFERRED_SUBS
+    assert "currently live" in diag
 
 
 def main() -> int:
@@ -154,6 +237,7 @@ def main() -> int:
     test_classify_no_transcript_for_old_video()
     test_classify_deferred_for_live_chat()
     test_classify_live_event()
+    test_was_live_diagnostics()
     print("download_subtitles classify tests passed")
     return 0
 

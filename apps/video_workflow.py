@@ -659,6 +659,44 @@ def classify_video_state(video: dict[str, Any]) -> dict[str, str]:
             "description": f"Stream starts at {start_str}. Try after it ends."
         }
     
+    # 1.5 Ended Live checks (must run before live now)
+    if ts not in ("downloaded", "parsed", "segmented") and claim_count == 0:
+        if live_status in ("was_live", "post_live") or skip_reason in (
+            "post_live_only_live_chat",
+            "post_live_subtitles_unavailable",
+            "post_live_captions_not_visible_to_ytdlp",
+            "only_live_chat_or_subtitles_not_ready"
+        ):
+            diag = video.get("subtitle_diagnostic") or ""
+            if skip_reason == "post_live_only_live_chat":
+                return {
+                    "state": "post_live_only_live_chat",
+                    "label": "Only live chat available",
+                    "suggested_action": "Retry later",
+                    "description": diag or "Stream has ended. Only live chat is available (no downloadable captions/subtitles)."
+                }
+            elif skip_reason == "post_live_captions_not_visible_to_ytdlp":
+                return {
+                    "state": "post_live_captions_not_visible_to_ytdlp",
+                    "label": "Ended live — captions not visible to yt-dlp",
+                    "suggested_action": "Retry later",
+                    "description": diag or "Stream has ended, but captions not visible to yt-dlp."
+                }
+            elif skip_reason == "post_live_subtitles_unavailable" or "Stream has ended" in diag:
+                return {
+                    "state": "post_live_subtitles_unavailable",
+                    "label": "Ended live — captions unavailable",
+                    "suggested_action": "Retry later",
+                    "description": diag or "Stream has ended, but yt-dlp does not currently see captions/subtitles."
+                }
+            else:
+                return {
+                    "state": "recently_ended_waiting_for_captions",
+                    "label": "Waiting for post-live captions",
+                    "suggested_action": "Retry later",
+                    "description": diag or "Stream recently ended. Subtitles may appear later."
+                }
+
     # 2. Live now
     if live_status == "live" or live_status == "is_live" or (ts == "download_deferred" and skip_reason == "only_live_chat_or_subtitles_not_ready"):
         return {
@@ -668,31 +706,13 @@ def classify_video_state(video: dict[str, Any]) -> dict[str, str]:
             "description": "Program is currently live. Captions/transcript may be unavailable until after the stream ends."
         }
     
-    # 3. Recently ended / waiting for captions
+    # 3. Recently ended / waiting for captions fallback
     if live_status in ("was_live", "post_live") and ts not in ("downloaded", "parsed", "segmented"):
         return {
             "state": "recently_ended_waiting_for_captions",
-            "label": "Waiting for subtitles",
+            "label": "Waiting for post-live captions",
             "suggested_action": "Retry later",
             "description": "Stream recently ended. Subtitles may appear later."
-        }
-
-    # 4. Only live chat or subtitles not ready
-    if skip_reason == "only_live_chat_or_subtitles_not_ready":
-        return {
-            "state": "only_live_chat_or_subtitles_not_ready",
-            "label": "Waiting for subtitles",
-            "suggested_action": "Retry later",
-            "description": "Subtitles not ready yet or only live_chat available."
-        }
-
-    # 5. No requested subtitles
-    if ts == "no_transcript" or skip_reason == "no_requested_subtitles":
-        return {
-            "state": "no_requested_subtitles",
-            "label": "No captions",
-            "suggested_action": "Retry later",
-            "description": "No captions/subtitles available."
         }
 
     # 6. Claims ready

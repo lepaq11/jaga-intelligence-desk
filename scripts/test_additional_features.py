@@ -150,6 +150,33 @@ def test_video_state_classification() -> None:
     assert state_done["label"] == "Claims ready"
     assert state_done["suggested_action"] == "Show claims"
 
+    # 4. was_live + no subtitles -> not classified as "Live now", label "Ended live — captions not visible to yt-dlp", diagnostic mentions ended stream
+    video_was_live_no_subs = {
+        "video_id": "was_live_no_subs",
+        "live_status": "was_live",
+        "transcript_status": "download_deferred",
+        "skip_reason": "post_live_captions_not_visible_to_ytdlp",
+        "subtitle_diagnostic": "Stream has ended, but yt-dlp does not currently see captions/subtitles. YouTube may still be processing captions, or a PO token/newer yt-dlp may be required.",
+    }
+    state_was_live_no_subs = classify_video_state(video_was_live_no_subs)
+    assert state_was_live_no_subs["state"] == "post_live_captions_not_visible_to_ytdlp"
+    assert state_was_live_no_subs["label"] == "Ended live — captions not visible to yt-dlp"
+    assert "currently live" not in state_was_live_no_subs["description"]
+    assert "Stream has ended" in state_was_live_no_subs["description"]
+
+    # 5. was_live + only live_chat -> classified correctly, diagnostic says only live chat available
+    video_was_live_only_chat = {
+        "video_id": "was_live_only_chat",
+        "live_status": "was_live",
+        "transcript_status": "download_deferred",
+        "skip_reason": "post_live_only_live_chat",
+        "subtitle_diagnostic": "Stream has ended. Only live chat is available (no downloadable captions/subtitles).",
+    }
+    state_was_live_only_chat = classify_video_state(video_was_live_only_chat)
+    assert state_was_live_only_chat["state"] == "post_live_only_live_chat"
+    assert state_was_live_only_chat["label"] == "Only live chat available"
+    assert "Only live chat" in state_was_live_only_chat["description"]
+
 
 def test_stale_job_detection() -> None:
     from datetime import datetime, timezone, timedelta

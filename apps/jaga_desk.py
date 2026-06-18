@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Local NiceGUI editorial panel: claims, video workflow, prompts."""
 from __future__ import annotations
-import logging
-logger = logging.getLogger(__name__)
 
 import asyncio
 import json
@@ -4096,10 +4094,29 @@ def build_videos_tab(ctx: AppContext) -> None:
                             _render_status_chip("Upcoming", "jd-ts-deferred")
                         elif state_val == "live_now":
                             _render_status_chip("Live now", "jd-ts-not_started")
-                        elif state_val in ("recently_ended_waiting_for_captions", "only_live_chat_or_subtitles_not_ready"):
-                            _render_status_chip("Waiting for subtitles", "jd-ts-deferred")
+                        elif state_val == "post_live_only_live_chat":
+                            _render_status_chip("Only live chat available", "jd-ts-deferred")
+                        elif state_val == "post_live_subtitles_unavailable":
+                            _render_status_chip("Ended live — captions unavailable", "jd-ts-deferred")
+                        elif state_val == "post_live_captions_not_visible_to_ytdlp":
+                            _render_status_chip("Ended live — captions not visible to yt-dlp", "jd-ts-deferred")
+                        elif state_val == "recently_ended_waiting_for_captions":
+                            _render_status_chip("Waiting for post-live captions", "jd-ts-deferred")
+                        elif state_val == "no_requested_subtitles":
+                            _render_status_chip("No captions found", "jd-ts-error")
+                        elif state_val == "ready_for_pipeline":
+                            _render_status_chip("Ready for subtitles", "jd-ts-not_started")
                         
-                        if paused and not editorial_locked and ts != "download_deferred" and state_val not in ("upcoming_stream", "live_now", "recently_ended_waiting_for_captions", "only_live_chat_or_subtitles_not_ready"):
+                        deferred_states = (
+                            "upcoming_stream",
+                            "live_now",
+                            "recently_ended_waiting_for_captions",
+                            "only_live_chat_or_subtitles_not_ready",
+                            "post_live_only_live_chat",
+                            "post_live_subtitles_unavailable",
+                            "post_live_captions_not_visible_to_ytdlp"
+                        )
+                        if paused and not editorial_locked and ts != "download_deferred" and state_val not in deferred_states:
                             _render_status_chip("Wstrzymane", "jd-ts-deferred")
                         if ts.endswith("_error") or ts in ("error", "no_transcript"):
                             _render_status_chip("Uwaga", "jd-ts-error")
@@ -4183,12 +4200,22 @@ def build_videos_tab(ctx: AppContext) -> None:
             state_desc = state_info["description"]
             suggested_action = state_info["suggested_action"]
             
+            blocked_states = (
+                "upcoming_stream",
+                "live_now",
+                "no_requested_subtitles",
+                "post_live_only_live_chat",
+                "post_live_subtitles_unavailable",
+                "post_live_captions_not_visible_to_ytdlp",
+                "recently_ended_waiting_for_captions"
+            )
+            
             if state_val == "upcoming_stream":
                 _render_meta_row("➡️", "Stan", f"Blocked: stream starts later ({state_desc})")
             elif state_val == "live_now":
                 _render_meta_row("➡️", "Stan", f"Blocked: stream is currently live ({state_desc})")
-            elif state_val == "no_requested_subtitles":
-                _render_meta_row("➡️", "Stan", f"Blocked: no subtitles available ({state_desc})")
+            elif state_val in blocked_states:
+                _render_meta_row("➡️", "Stan", f"Blocked: {state_desc}")
             else:
                 _render_meta_row("➡️", "Stan", f"Next recommended action: {suggested_action} ({state_desc})")
 
@@ -4197,7 +4224,7 @@ def build_videos_tab(ctx: AppContext) -> None:
                 primary_btn_label = "Show claims"
             
             primary_props = "color=primary"
-            if state_val in ("upcoming_stream", "live_now", "no_requested_subtitles") or workflow_locked:
+            if state_val in blocked_states or workflow_locked:
                 primary_props += " disable"
                 
             if state_val == "claims_ready":
@@ -4215,7 +4242,7 @@ def build_videos_tab(ctx: AppContext) -> None:
                 return _run
 
             run_props = "outline dense color=primary"
-            if workflow_locked or gemini_claims_blocked or state_val in ("upcoming_stream", "live_now", "no_requested_subtitles"):
+            if workflow_locked or gemini_claims_blocked or state_val in blocked_states:
                 run_props += " disable"
 
             def _next_step_handler(v: dict[str, Any] = video) -> Any:

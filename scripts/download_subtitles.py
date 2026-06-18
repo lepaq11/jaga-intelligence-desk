@@ -425,17 +425,40 @@ def classify_missing_vtt(
         metadata = {}
     
     live_status = metadata.get("live_status")
-    is_upcoming = (live_status == "upcoming") or looks_like_live_event_not_started(output)
+    scheduled_start = metadata.get("scheduled_start")
+    
+    # 1. Upcoming check
+    is_future_scheduled = False
+    if scheduled_start:
+        try:
+            val = scheduled_start.replace("Z", "+00:00") if "Z" in scheduled_start else scheduled_start
+            dt = datetime.fromisoformat(val)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            if dt > datetime.now(timezone.utc):
+                is_future_scheduled = True
+        except Exception:
+            pass
+            
+    is_upcoming = (live_status in ("upcoming", "is_upcoming")) or is_future_scheduled or looks_like_live_event_not_started(output)
     if is_upcoming:
         start_val = metadata.get("release_timestamp") or metadata.get("scheduled_start")
         start_str = ""
         if start_val:
             try:
+                # If start_val is numeric timestamp
                 dt = datetime.fromtimestamp(float(start_val), tz=timezone.utc)
                 dt_warsaw = dt.astimezone(ZoneInfo("Europe/Warsaw"))
                 start_str = dt_warsaw.strftime("%H:%M")
             except Exception:
-                pass
+                # Fallback to iso string parsing
+                try:
+                    val = str(start_val).replace("Z", "+00:00") if "Z" in str(start_val) else str(start_val)
+                    dt = datetime.fromisoformat(val)
+                    dt_warsaw = dt.astimezone(ZoneInfo("Europe/Warsaw"))
+                    start_str = dt_warsaw.strftime("%H:%M")
+                except Exception:
+                    pass
         if not start_str:
             start_str = "scheduled time"
         diag = f"Stream starts at {start_str} Europe/Warsaw. Try after it ends."
@@ -445,7 +468,39 @@ def classify_missing_vtt(
             diag,
         )
 
-    is_live = (live_status in ("live", "is_live")) or (metadata.get("is_live") is True) or only_live_chat_available(output) or looks_like_live_or_stream(video, output)
+    # 2. Ended Live check (must run before live now)
+    is_was_live = (live_status in ("was_live", "post_live")) or (metadata.get("was_live") is True)
+    if is_was_live:
+        subs_dict = metadata.get("subtitles") or {}
+        autos_dict = metadata.get("automatic_captions") or {}
+        has_live_chat = ("live_chat" in subs_dict) or ("live_chat" in autos_dict) or only_live_chat_available(output)
+        
+        sub_keys = [k for k in subs_dict.keys() if k != "live_chat"]
+        auto_keys = [k for k in autos_dict.keys() if k != "live_chat"]
+        has_other_subs = len(sub_keys) > 0 or len(auto_keys) > 0
+        
+        if has_live_chat and not has_other_subs:
+            return (
+                "download_deferred",
+                "post_live_only_live_chat",
+                "Stream has ended. Only live chat is available (no downloadable captions/subtitles).",
+            )
+            
+        return (
+            "download_deferred",
+            "post_live_captions_not_visible_to_ytdlp",
+            "Stream has ended, but yt-dlp does not currently see captions/subtitles. YouTube may still be processing captions, or a PO token/newer yt-dlp may be required.",
+        )
+
+    # 3. Live now check
+    is_live = False
+    if (live_status in ("live", "is_live")) or (metadata.get("is_live") is True):
+        is_live = True
+    elif live_status not in ("none", None):
+        is_live = False
+    else:
+        is_live = only_live_chat_available(output) or looks_like_live_or_stream(video, output)
+        
     if is_live:
         return (
             "download_deferred",
@@ -453,14 +508,7 @@ def classify_missing_vtt(
             "Program is currently live. Captions/transcript may be unavailable until after the stream ends.",
         )
 
-    is_was_live = (live_status in ("was_live", "post_live")) or (metadata.get("was_live") is True)
-    if is_was_live:
-        return (
-            "download_deferred",
-            "only_live_chat_or_subtitles_not_ready",
-            "Stream recently ended. Subtitles may appear later.",
-        )
-
+    # 4. Standard no subtitles check
     if not has_no_subtitle_indicators(output):
         return None
     return (
@@ -601,7 +649,11 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
             try:
                 scheduled_start = datetime.fromtimestamp(float(scheduled_val), tz=timezone.utc).isoformat()
             except Exception:
-                scheduled_start = str(scheduled_val)
+                try:
+                    val = str(scheduled_val).replace("Z", "+00:00") if "Z" in str(scheduled_val) else str(scheduled_val)
+                    scheduled_start = datetime.fromisoformat(val).isoformat()
+                except Exception:
+                    scheduled_start = str(scheduled_val)
 
         if live_status is None:
             if metadata.get("is_live") is True:
@@ -610,12 +662,28 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
                 live_status = "was_live"
 
         # Check preflight conditions based on metadata & meta_output
-        is_upcoming = (live_status == "upcoming") or looks_like_live_event_not_started(meta_output)
+        is_was_live = (live_status in ("was_live", "post_live")) or (metadata.get("was_live") is True)
+        
+        is_future_scheduled = False
+        if scheduled_start:
+            try:
+                val = scheduled_start.replace("Z", "+00:00") if "Z" in scheduled_start else scheduled_start
+                dt = datetime.fromisoformat(val)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                if dt > datetime.now(timezone.utc):
+                    is_future_scheduled = True
+            except Exception:
+                pass
+                
+        is_upcoming = (live_status in ("upcoming", "is_upcoming")) or is_future_scheduled or looks_like_live_event_not_started(meta_output)
         
         is_live = False
-        if live_status in ("live", "is_live"):
+        if is_was_live:
+            is_live = False
+        elif (live_status in ("live", "is_live")) or (metadata.get("is_live") is True):
             is_live = True
-        elif live_status in ("was_live", "post_live"):
+        elif live_status not in ("none", None):
             is_live = False
         else:
             is_live = only_live_chat_available(meta_output) or looks_like_live_or_stream(video, meta_output)
@@ -628,7 +696,13 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
                     dt_warsaw = dt.astimezone(ZoneInfo("Europe/Warsaw"))
                     start_str = dt_warsaw.strftime("%H:%M")
                 except Exception:
-                    pass
+                    try:
+                        val = str(scheduled_val).replace("Z", "+00:00") if "Z" in str(scheduled_val) else str(scheduled_val)
+                        dt = datetime.fromisoformat(val)
+                        dt_warsaw = dt.astimezone(ZoneInfo("Europe/Warsaw"))
+                        start_str = dt_warsaw.strftime("%H:%M")
+                    except Exception:
+                        pass
             if not start_str:
                 start_str = "scheduled time"
             diag = f"Stream starts at {start_str} Europe/Warsaw. Try after it ends."
@@ -709,6 +783,25 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
         logger.exception("Unexpected error for %s: %s", video_id, exc)
 
     try:
+        # Check for PO token warning
+        output_to_check = ""
+        if "yt_output" in locals() and yt_output:
+            output_to_check += yt_output
+        if "meta_output" in locals() and meta_output:
+            output_to_check += meta_output
+            
+        po_warn = "po token" in output_to_check.lower()
+        if po_warn:
+            warning_suffix = " (Warning: PO token missing/required)"
+            if subtitle_diagnostic:
+                if warning_suffix not in subtitle_diagnostic:
+                    subtitle_diagnostic += warning_suffix
+            else:
+                subtitle_diagnostic = "Warning: PO token missing/required"
+    except Exception as check_exc:
+        logger.exception("Failed to check for PO token warning: %s", check_exc)
+
+    try:
         update_video(
             conn,
             video_id,
@@ -734,6 +827,33 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
         "skipped_existing": skipped_existing,
     }
     payload.update(diagnostics)
+
+    # Capture debug fields when no VTT is created
+    if status in ("download_deferred", "no_transcript", "download_error", "error"):
+        payload["live_status"] = live_status
+        payload["is_live"] = (metadata.get("is_live") is True) if metadata else False
+        payload["was_live"] = (metadata.get("was_live") is True) if metadata else False
+        
+        subs_dict = metadata.get("subtitles") or {} if metadata else {}
+        autos_dict = metadata.get("automatic_captions") or {} if metadata else {}
+        payload["subtitles_keys"] = list(subs_dict.keys())
+        payload["automatic_captions_keys"] = list(autos_dict.keys())
+        
+        payload["selected_sub_lang"] = selected_sub_lang
+        payload["reason_for_defer"] = skip_reason
+        
+        yt_version = None
+        if metadata and metadata.get("_version"):
+            yt_version = metadata["_version"].get("version")
+        payload["yt_dlp_version"] = yt_version
+        
+        output_to_check = ""
+        if "yt_output" in locals() and yt_output:
+            output_to_check += yt_output
+        if "meta_output" in locals() and meta_output:
+            output_to_check += meta_output
+        payload["missing_po_token_warning"] = "po token" in output_to_check.lower()
+
     if status == "download_deferred":
         payload["status"] = "deferred"
         payload["downloaded_files"] = []
