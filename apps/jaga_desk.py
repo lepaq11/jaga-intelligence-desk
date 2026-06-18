@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Local NiceGUI editorial panel: claims, video workflow, prompts."""
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import asyncio
 import json
