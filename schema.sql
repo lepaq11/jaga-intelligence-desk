@@ -25,6 +25,10 @@ CREATE TABLE IF NOT EXISTS videos (
     transcript_status TEXT DEFAULT 'not_started',
     transcript_path   TEXT,
     processed_at      TEXT,
+    live_status       TEXT,
+    scheduled_start   TEXT,
+    subtitle_diagnostic TEXT,
+    skip_reason       TEXT,
     FOREIGN KEY (channel_id) REFERENCES channels(id)
 );
 

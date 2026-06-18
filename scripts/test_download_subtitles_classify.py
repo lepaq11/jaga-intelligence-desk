@@ -14,6 +14,8 @@ from download_subtitles import (  # noqa: E402
     classify_missing_vtt,
     has_no_subtitle_indicators,
     only_live_chat_available,
+    build_yt_dlp_cmd,
+    build_yt_dlp_metadata_cmd,
 )
 
 
@@ -59,7 +61,94 @@ def test_classify_live_event() -> None:
     assert reason == SKIP_REASON_LIVE_EVENT
 
 
+def test_build_commands() -> None:
+    cmd_meta, _ = build_yt_dlp_metadata_cmd("https://youtube.com/watch?v=123")
+    assert "--dump-json" in cmd_meta
+    assert "--write-subs" not in cmd_meta
+
+    cmd_download, _ = build_yt_dlp_cmd("https://youtube.com/watch?v=123")
+    assert "--dump-json" not in cmd_download
+    assert "--write-subs" in cmd_download
+
+
+def test_classify_using_metadata() -> None:
+    video = {"title": "Testing metadata", "source_kind": "videos"}
+    # 1. Upcoming
+    status, reason, diag = classify_missing_vtt(video, "", {"live_status": "upcoming", "release_timestamp": 1781740800})
+    assert status == "download_deferred"
+    assert reason == SKIP_REASON_LIVE_EVENT
+    assert "02:00" in diag # Warsaw time check
+
+    # 2. Live
+    status, reason, diag = classify_missing_vtt(video, "", {"live_status": "live"})
+    assert status == "download_deferred"
+    assert reason == SKIP_REASON_DEFERRED_SUBS
+    assert "live" in diag.lower()
+
+
+def test_process_video_flow_mocked() -> None:
+    import download_subtitles
+    calls = []
+    
+    def mock_run_metadata(url):
+        calls.append(("metadata", url))
+        class MockCompletedProcess:
+            returncode = 0
+            stdout = '{"live_status": "none"}'
+            stderr = ""
+        return MockCompletedProcess(), {"cookies_used": False}
+        
+    def mock_run_subs(url):
+        calls.append(("subs", url))
+        class MockCompletedProcess:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        return MockCompletedProcess(), {"cookies_used": False}
+
+    orig_meta = download_subtitles.run_yt_dlp_metadata
+    orig_subs = download_subtitles.run_yt_dlp_subs
+    try:
+        download_subtitles.run_yt_dlp_metadata = mock_run_metadata
+        download_subtitles.run_yt_dlp_subs = mock_run_subs
+        
+        class MockConn:
+            def commit(self):
+                pass
+            def execute(self, *args, **kwargs):
+                pass
+        
+        # Test normal video
+        video = {"video_id": "test_normal", "url": "https://youtube.com/watch?v=normal", "transcript_status": "not_started"}
+        res = download_subtitles.process_video(MockConn(), video)
+        assert calls == [("metadata", "https://youtube.com/watch?v=normal"), ("subs", "https://youtube.com/watch?v=normal")]
+        
+        # Test upcoming video
+        calls.clear()
+        def mock_run_metadata_upcoming(url):
+            calls.append(("metadata", url))
+            class MockCompletedProcess:
+                returncode = 0
+                stdout = '{"live_status": "upcoming", "release_timestamp": 1781740800}'
+                stderr = ""
+            return MockCompletedProcess(), {"cookies_used": False}
+        download_subtitles.run_yt_dlp_metadata = mock_run_metadata_upcoming
+        
+        video_upcoming = {"video_id": "test_upcoming", "url": "https://youtube.com/watch?v=upcoming", "transcript_status": "not_started"}
+        res_upcoming = download_subtitles.process_video(MockConn(), video_upcoming)
+        assert calls == [("metadata", "https://youtube.com/watch?v=upcoming")]
+        assert res_upcoming["transcript_status"] == "download_deferred"
+        assert res_upcoming["skip_reason"] == "live_event_not_started"
+        
+    finally:
+        download_subtitles.run_yt_dlp_metadata = orig_meta
+        download_subtitles.run_yt_dlp_subs = orig_subs
+
+
 def main() -> int:
+    test_build_commands()
+    test_classify_using_metadata()
+    test_process_video_flow_mocked()
     test_has_no_subtitle_indicators()
     test_only_live_chat()
     test_classify_no_transcript_for_old_video()

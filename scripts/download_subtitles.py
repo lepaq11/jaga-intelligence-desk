@@ -24,6 +24,7 @@ import os
 import subprocess
 import sys
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any
 
@@ -227,8 +228,28 @@ def yt_dlp_diagnostics(*, cookies_used: bool) -> dict[str, Any]:
     }
 
 
+def build_yt_dlp_metadata_cmd(url: str) -> tuple[list[str], dict[str, Any]]:
+    """Build yt-dlp command for metadata probe only."""
+    cookies_used, cookies_warning = resolve_cookies()
+    if cookies_warning:
+        logger.warning(cookies_warning)
+
+    cmd = [
+        "yt-dlp",
+        "--dump-json",
+        "--remote-components",
+        REMOTE_COMPONENTS,
+        "--ignore-no-formats-error",
+        "--skip-download",
+    ]
+    if cookies_used:
+        cmd.extend(["--cookies", str(COOKIES_PATH)])
+    cmd.append(url)
+    return cmd, yt_dlp_diagnostics(cookies_used=cookies_used)
+
+
 def build_yt_dlp_cmd(url: str) -> tuple[list[str], dict[str, Any]]:
-    """Build yt-dlp command for subtitles-only download."""
+    """Build yt-dlp command for subtitles-only download (NO --dump-json)."""
     cookies_used, cookies_warning = resolve_cookies()
     if cookies_warning:
         logger.warning(cookies_warning)
@@ -255,10 +276,10 @@ def build_yt_dlp_cmd(url: str) -> tuple[list[str], dict[str, Any]]:
     return cmd, yt_dlp_diagnostics(cookies_used=cookies_used)
 
 
-def run_yt_dlp_subs(url: str) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
-    """Run yt-dlp to fetch only subtitles (no video) into transcripts/raw/."""
-    cmd, diagnostics = build_yt_dlp_cmd(url)
-    logger.info("Running: %s", " ".join(cmd))
+def run_yt_dlp_metadata(url: str) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
+    """Run yt-dlp metadata probe to dump json."""
+    cmd, diagnostics = build_yt_dlp_metadata_cmd(url)
+    logger.info("Metadata probe command: %s", " ".join(cmd))
     result = subprocess.run(
         cmd,
         capture_output=True,
@@ -267,7 +288,23 @@ def run_yt_dlp_subs(url: str) -> tuple[subprocess.CompletedProcess[str], dict[st
         check=False,
     )
     if result.stderr:
-        logger.debug("yt-dlp stderr: %s", result.stderr.strip())
+        logger.debug("yt-dlp metadata stderr: %s", result.stderr.strip())
+    return result, diagnostics
+
+
+def run_yt_dlp_subs(url: str) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
+    """Run yt-dlp to fetch only subtitles (no video) into transcripts/raw/."""
+    cmd, diagnostics = build_yt_dlp_cmd(url)
+    logger.info("Subtitle download command: %s", " ".join(cmd))
+    result = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=YT_DLP_TIMEOUT_SECONDS,
+        check=False,
+    )
+    if result.stderr:
+        logger.debug("yt-dlp subtitles stderr: %s", result.stderr.strip())
     return result, diagnostics
 
 
@@ -381,22 +418,51 @@ def build_subtitle_diagnostic(output: str, *, skip_reason: str) -> str:
 def classify_missing_vtt(
     video: dict[str, Any],
     output: str,
+    metadata: dict[str, Any] | None = None,
 ) -> tuple[str, str, str] | None:
     """Map missing VTT + yt-dlp output to status, skip_reason, diagnostic."""
-    if looks_like_live_event_not_started(output):
+    if metadata is None:
+        metadata = {}
+    
+    live_status = metadata.get("live_status")
+    is_upcoming = (live_status == "upcoming") or looks_like_live_event_not_started(output)
+    if is_upcoming:
+        start_val = metadata.get("release_timestamp") or metadata.get("scheduled_start")
+        start_str = ""
+        if start_val:
+            try:
+                dt = datetime.fromtimestamp(float(start_val), tz=timezone.utc)
+                dt_warsaw = dt.astimezone(ZoneInfo("Europe/Warsaw"))
+                start_str = dt_warsaw.strftime("%H:%M")
+            except Exception:
+                pass
+        if not start_str:
+            start_str = "scheduled time"
+        diag = f"Stream starts at {start_str} Europe/Warsaw. Try after it ends."
         return (
             "download_deferred",
             SKIP_REASON_LIVE_EVENT,
-            build_subtitle_diagnostic(output, skip_reason=SKIP_REASON_LIVE_EVENT),
+            diag,
         )
-    if not has_no_subtitle_indicators(output):
-        return None
-    if only_live_chat_available(output) or looks_like_live_or_stream(video, output):
+
+    is_live = (live_status in ("live", "is_live")) or (metadata.get("is_live") is True) or only_live_chat_available(output) or looks_like_live_or_stream(video, output)
+    if is_live:
         return (
             "download_deferred",
             SKIP_REASON_DEFERRED_SUBS,
-            build_subtitle_diagnostic(output, skip_reason=SKIP_REASON_DEFERRED_SUBS),
+            "Program is currently live. Captions/transcript may be unavailable until after the stream ends.",
         )
+
+    is_was_live = (live_status in ("was_live", "post_live")) or (metadata.get("was_live") is True)
+    if is_was_live:
+        return (
+            "download_deferred",
+            "only_live_chat_or_subtitles_not_ready",
+            "Stream recently ended. Subtitles may appear later.",
+        )
+
+    if not has_no_subtitle_indicators(output):
+        return None
     return (
         "no_transcript",
         SKIP_REASON_NO_SUBTITLES,
@@ -409,15 +475,39 @@ def looks_like_live_event_not_started(output: str) -> bool:
     return any(marker in text for marker in LIVE_EVENT_NOT_STARTED_MARKERS)
 
 
-def update_video(conn, video_id: str, status: str, transcript_path: str | None) -> None:
+def update_video(
+    conn,
+    video_id: str,
+    status: str,
+    transcript_path: str | None,
+    live_status: str | None = None,
+    scheduled_start: str | None = None,
+    subtitle_diagnostic: str | None = None,
+    skip_reason: str | None = None,
+) -> None:
     processed_at = datetime.now(timezone.utc).isoformat()
     conn.execute(
         """
         UPDATE videos
-        SET transcript_status = ?, transcript_path = ?, processed_at = ?
+        SET transcript_status = ?,
+            transcript_path = ?,
+            processed_at = ?,
+            live_status = ?,
+            scheduled_start = ?,
+            subtitle_diagnostic = ?,
+            skip_reason = ?
         WHERE video_id = ?
         """,
-        (status, transcript_path, processed_at, video_id),
+        (
+            status,
+            transcript_path,
+            processed_at,
+            live_status,
+            scheduled_start,
+            subtitle_diagnostic,
+            skip_reason,
+            video_id,
+        ),
     )
     conn.commit()
 
@@ -474,6 +564,8 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
     subtitle_diagnostic: str | None = None
     raw_subtitles_status: str | None = None
     diagnostics = yt_dlp_diagnostics(cookies_used=False)
+    live_status: str | None = None
+    scheduled_start: str | None = None
 
     try:
         if should_skip_yt_dlp(video, force=force):
@@ -492,58 +584,121 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
                 update_video(conn, video_id, status, transcript_path)
                 return result_from_existing(video, vtt, skipped_existing=True)
 
-        result, diagnostics = run_yt_dlp_subs(video["url"])
-        yt_output = yt_dlp_output_text(result)
-        downloaded_files = downloaded_files_relative(video_id)
-        vtt = select_best_vtt(video_id)
+        # 1. Run metadata probe first
+        meta_result, diagnostics = run_yt_dlp_metadata(video["url"])
+        meta_output = yt_dlp_output_text(meta_result)
 
-        if vtt is not None:
-            transcript_path = relative_path(vtt)
-            selected_sub_lang = lang_rank_and_code(vtt, video_id)[1]
-            status = "downloaded"
-            logger.info(
-                "Downloaded VTT for %s -> %s (lang=%s, files=%d, cookies_used=%s)",
-                video_id,
-                transcript_path,
-                selected_sub_lang,
-                len(downloaded_files),
-                diagnostics["cookies_used"],
-            )
+        metadata = {}
+        if meta_result.stdout and meta_result.stdout.strip():
+            try:
+                metadata = json.loads(meta_result.stdout.strip().splitlines()[0])
+            except Exception as e:
+                logger.warning("Failed to parse yt-dlp metadata JSON: %s", e)
+
+        live_status = metadata.get("live_status")
+        scheduled_val = metadata.get("release_timestamp") or metadata.get("scheduled_start")
+        if scheduled_val:
+            try:
+                scheduled_start = datetime.fromtimestamp(float(scheduled_val), tz=timezone.utc).isoformat()
+            except Exception:
+                scheduled_start = str(scheduled_val)
+
+        if live_status is None:
+            if metadata.get("is_live") is True:
+                live_status = "live"
+            elif metadata.get("was_live") is True:
+                live_status = "was_live"
+
+        # Check preflight conditions based on metadata & meta_output
+        is_upcoming = (live_status == "upcoming") or looks_like_live_event_not_started(meta_output)
+        
+        is_live = False
+        if live_status in ("live", "is_live"):
+            is_live = True
+        elif live_status in ("was_live", "post_live"):
+            is_live = False
         else:
-            classified = classify_missing_vtt(video, yt_output)
-            if classified:
-                status, skip_reason, subtitle_diagnostic = classified
-                transcript_path = None
-                selected_sub_lang = None
-                downloaded_files = []
-                raw_subtitles_status = skip_reason
+            is_live = only_live_chat_available(meta_output) or looks_like_live_or_stream(video, meta_output)
+
+        if is_upcoming:
+            start_str = ""
+            if scheduled_val:
+                try:
+                    dt = datetime.fromtimestamp(float(scheduled_val), tz=timezone.utc)
+                    dt_warsaw = dt.astimezone(ZoneInfo("Europe/Warsaw"))
+                    start_str = dt_warsaw.strftime("%H:%M")
+                except Exception:
+                    pass
+            if not start_str:
+                start_str = "scheduled time"
+            diag = f"Stream starts at {start_str} Europe/Warsaw. Try after it ends."
+            status = "download_deferred"
+            skip_reason = SKIP_REASON_LIVE_EVENT
+            subtitle_diagnostic = diag
+            raw_subtitles_status = skip_reason
+            logger.info("Preflight: Video %s is upcoming. Deferring download. (%s)", video_id, diag)
+
+        elif is_live:
+            status = "download_deferred"
+            skip_reason = SKIP_REASON_DEFERRED_SUBS
+            subtitle_diagnostic = "Program is currently live. Captions/transcript may be unavailable until after the stream ends."
+            raw_subtitles_status = skip_reason
+            logger.info("Preflight: Video %s is currently live. Deferring download.", video_id)
+
+        else:
+            # Not upcoming or live, proceed to actual subtitle download
+            result, diagnostics = run_yt_dlp_subs(video["url"])
+            yt_output = yt_dlp_output_text(result)
+            downloaded_files = downloaded_files_relative(video_id)
+            vtt = select_best_vtt(video_id)
+
+            if vtt is not None:
+                transcript_path = relative_path(vtt)
+                selected_sub_lang = lang_rank_and_code(vtt, video_id)[1]
+                status = "downloaded"
                 logger.info(
-                    "%s: no VTT — %s (%s)",
+                    "Downloaded VTT for %s -> %s (lang=%s, files=%d, cookies_used=%s)",
                     video_id,
-                    status,
-                    skip_reason,
-                )
-            elif result.returncode == 0:
-                status = "download_error"
-                error_message = NO_VTT_AFTER_SUCCESS_MSG
-                logger.warning(
-                    "%s for %s (cookies_used=%s)",
-                    NO_VTT_AFTER_SUCCESS_MSG,
-                    video_id,
+                    transcript_path,
+                    selected_sub_lang,
+                    len(downloaded_files),
                     diagnostics["cookies_used"],
                 )
-            elif result.returncode != 0:
-                status = "download_error"
-                err_tail = (result.stderr or result.stdout or "").strip().splitlines()
-                error_message = (
-                    err_tail[-1][:300] if err_tail else f"exit code {result.returncode}"
-                )
-                logger.error(
-                    "yt-dlp error for %s (rc=%s): %s",
-                    video_id,
-                    result.returncode,
-                    error_message,
-                )
+            else:
+                classified = classify_missing_vtt(video, yt_output, metadata)
+                if classified:
+                    status, skip_reason, subtitle_diagnostic = classified
+                    transcript_path = None
+                    selected_sub_lang = None
+                    downloaded_files = []
+                    raw_subtitles_status = skip_reason
+                    logger.info(
+                        "%s: no VTT — %s (%s)",
+                        video_id,
+                        status,
+                        skip_reason,
+                    )
+                elif result.returncode == 0:
+                    status = "download_error"
+                    error_message = NO_VTT_AFTER_SUCCESS_MSG
+                    logger.warning(
+                        "%s for %s (cookies_used=%s)",
+                        NO_VTT_AFTER_SUCCESS_MSG,
+                        video_id,
+                        diagnostics["cookies_used"],
+                    )
+                elif result.returncode != 0:
+                    status = "download_error"
+                    err_tail = (result.stderr or "").strip().splitlines()
+                    error_message = (
+                        err_tail[-1][:300] if err_tail else f"exit code {result.returncode}"
+                    )
+                    logger.error(
+                        "yt-dlp error for %s (rc=%s): %s",
+                        video_id,
+                        result.returncode,
+                        error_message,
+                    )
     except subprocess.TimeoutExpired:
         status = "download_error"
         error_message = "yt-dlp timed out"
@@ -554,7 +709,16 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
         logger.exception("Unexpected error for %s: %s", video_id, exc)
 
     try:
-        update_video(conn, video_id, status, transcript_path)
+        update_video(
+            conn,
+            video_id,
+            status,
+            transcript_path,
+            live_status=live_status,
+            scheduled_start=scheduled_start,
+            subtitle_diagnostic=subtitle_diagnostic,
+            skip_reason=skip_reason,
+        )
     except Exception as exc:  # noqa: BLE001
         logger.exception("Failed to update DB for %s: %s", video_id, exc)
 

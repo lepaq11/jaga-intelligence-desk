@@ -7,6 +7,7 @@ import re
 import subprocess
 import traceback
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,8 @@ DEFERRED_TRANSCRIPT_STATUSES = {
 JOB_STATUSES = ("running", "success", "error", "skipped")
 
 MAX_JOB_OUTPUT_CHARS = 48_000
+
+ACTIVE_JOBS: set[int] = set()
 
 WORKFLOW_JOBS_DDL = """
 CREATE TABLE IF NOT EXISTS workflow_jobs (
@@ -456,54 +459,58 @@ def run_subprocess_and_finish_job(
     step: str | None = None,
 ) -> dict[str, Any]:
     """Run subprocess and persist result. No UI — safe for asyncio.to_thread."""
+    ACTIVE_JOBS.add(job_id)
     try:
-        result = subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            env=os.environ.copy(),
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
-        )
-        stdout = result.stdout or ""
-        stderr = result.stderr or ""
-        if step == DISCOVER_STEP:
-            status, message, skip_reason = classify_discovery_result(
-                result.returncode, stdout, stderr
+        try:
+            result = subprocess.run(
+                cmd,
+                cwd=str(cwd),
+                env=os.environ.copy(),
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
             )
-        else:
-            status, message, skip_reason = classify_job_result(
-                result.returncode, stdout, stderr
+            stdout = result.stdout or ""
+            stderr = result.stderr or ""
+            if step == DISCOVER_STEP:
+                status, message, skip_reason = classify_discovery_result(
+                    result.returncode, stdout, stderr
+                )
+            else:
+                status, message, skip_reason = classify_job_result(
+                    result.returncode, stdout, stderr
+                )
+            finish_job(
+                job_id,
+                status=status,
+                return_code=result.returncode,
+                stdout=stdout,
+                stderr=stderr,
             )
-        finish_job(
-            job_id,
-            status=status,
-            return_code=result.returncode,
-            stdout=stdout,
-            stderr=stderr,
-        )
-        return {
-            "status": status,
-            "message": message,
-            "skip_reason": skip_reason,
-            "return_code": result.returncode,
-        }
-    except Exception:  # noqa: BLE001
-        tb = traceback.format_exc()
-        finish_job(
-            job_id,
-            status="error",
-            return_code=-1,
-            stdout="",
-            stderr=tb,
-        )
-        return {
-            "status": "error",
-            "message": f"Error: {tb.splitlines()[-1][:300]}",
-            "skip_reason": None,
-            "return_code": -1,
-        }
+            return {
+                "status": status,
+                "message": message,
+                "skip_reason": skip_reason,
+                "return_code": result.returncode,
+            }
+        except Exception:  # noqa: BLE001
+            tb = traceback.format_exc()
+            finish_job(
+                job_id,
+                status="error",
+                return_code=-1,
+                stdout="",
+                stderr=tb,
+            )
+            return {
+                "status": "error",
+                "message": f"Error: {tb.splitlines()[-1][:300]}",
+                "skip_reason": None,
+                "return_code": -1,
+            }
+    finally:
+        ACTIVE_JOBS.discard(job_id)
 
 
 def script_args_for_step(
@@ -615,18 +622,146 @@ def resume_claims_workflow(video_id: str) -> int:
         conn.close()
 
 
+def format_dt_warsaw(value: Any) -> str:
+    if value is None or str(value).strip() == "":
+        return "—"
+    text = str(value).strip().replace("Z", "+00:00")
+    try:
+        if text.replace(".", "", 1).isdigit() and len(text) <= 15:
+            dt = datetime.fromtimestamp(float(text), tz=timezone.utc)
+        elif len(text) == 8 and text.isdigit():
+            return f"{text[:4]}-{text[4:6]}-{text[6:8]}"
+        else:
+            dt = datetime.fromisoformat(text)
+        
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+            
+        dt_warsaw = dt.astimezone(ZoneInfo("Europe/Warsaw"))
+        return dt_warsaw.strftime("%Y-%m-%d %H:%M %Z")
+    except Exception:
+        return text[:16] if len(text) >= 16 else text
+
+
+def classify_video_state(video: dict[str, Any]) -> dict[str, str]:
+    ts = video.get("transcript_status") or "not_started"
+    live_status = video.get("live_status") or ""
+    skip_reason = video.get("skip_reason") or ""
+    claim_count = int(video.get("claim_count") or 0)
+    jaga_segment_count = int(video.get("jaga_segment_count") or 0)
+    pending_segments = int(video.get("pending_claim_segments") or 0)
+
+    # 1. Upcoming
+    if live_status == "upcoming" or (ts == "download_deferred" and skip_reason == "live_event_not_started"):
+        start_str = format_dt_warsaw(video.get("scheduled_start"))
+        return {
+            "state": "upcoming_stream",
+            "label": "Upcoming",
+            "suggested_action": "Retry later",
+            "description": f"Stream starts at {start_str}. Try after it ends."
+        }
+    
+    # 2. Live now
+    if live_status == "live" or live_status == "is_live" or (ts == "download_deferred" and skip_reason == "only_live_chat_or_subtitles_not_ready"):
+        return {
+            "state": "live_now",
+            "label": "Live now",
+            "suggested_action": "Retry later",
+            "description": "Program is currently live. Captions/transcript may be unavailable until after the stream ends."
+        }
+    
+    # 3. Recently ended / waiting for captions
+    if live_status in ("was_live", "post_live") and ts not in ("downloaded", "parsed", "segmented"):
+        return {
+            "state": "recently_ended_waiting_for_captions",
+            "label": "Waiting for subtitles",
+            "suggested_action": "Retry later",
+            "description": "Stream recently ended. Subtitles may appear later."
+        }
+
+    # 4. Only live chat or subtitles not ready
+    if skip_reason == "only_live_chat_or_subtitles_not_ready":
+        return {
+            "state": "only_live_chat_or_subtitles_not_ready",
+            "label": "Waiting for subtitles",
+            "suggested_action": "Retry later",
+            "description": "Subtitles not ready yet or only live_chat available."
+        }
+
+    # 5. No requested subtitles
+    if ts == "no_transcript" or skip_reason == "no_requested_subtitles":
+        return {
+            "state": "no_requested_subtitles",
+            "label": "No captions",
+            "suggested_action": "Retry later",
+            "description": "No captions/subtitles available."
+        }
+
+    # 6. Claims ready
+    if claim_count > 0:
+        return {
+            "state": "claims_ready",
+            "label": "Claims ready",
+            "suggested_action": "Show claims",
+            "description": "Claims already generated"
+        }
+
+    # 7. Segments ready
+    if ts == "segmented":
+        if jaga_segment_count > 0:
+            return {
+                "state": "segments_ready",
+                "label": "Ready for claims",
+                "suggested_action": "Generate claims",
+                "description": f"Jaga segments: {jaga_segment_count} → ready for claims"
+            }
+        else:
+            return {
+                "state": "segments_ready",
+                "label": "No Jaga hits",
+                "suggested_action": "Show claims",
+                "description": "No Jaga-relevant segments found"
+            }
+
+    # 8. Transcript ready (parsed)
+    if ts == "parsed":
+        return {
+            "state": "transcript_ready",
+            "label": "Ready for segmentation",
+            "suggested_action": "Run segmentation",
+            "description": "Transcript ready for segmentation"
+        }
+
+    # 9. Subtitles available (downloaded but not parsed)
+    if ts == "downloaded":
+        return {
+            "state": "subtitles_available",
+            "label": "Ready for parsing",
+            "suggested_action": "Run parse",
+            "description": "Subtitles downloaded, ready for parsing"
+        }
+
+    # 10. Default / Ready for pipeline
+    return {
+        "state": "ready_for_pipeline",
+        "label": "Ready",
+        "suggested_action": "Run subtitles",
+        "description": "Ready to process"
+    }
+
+
 def determine_next_step(video: dict[str, Any]) -> tuple[str | None, list[str] | None, str | None]:
     """Return (step_key, script_args, info_message) for Run next step."""
-    ts = video.get("transcript_status") or "not_started"
-    if ts == "download_deferred":
-        return (
-            None,
-            None,
-            "Transmisja prawdopodobnie jeszcze się nie zaczęła albo napisy nie są gotowe.",
-        )
+    state_info = classify_video_state(video)
+    state = state_info["state"]
+    
+    if state in ("upcoming_stream", "live_now"):
+        return None, None, state_info["description"]
+        
     if is_workflow_paused(video):
         return None, None, "Workflow paused — use Resume before Run next step."
 
+    ts = video.get("transcript_status") or "not_started"
     vid = video["video_id"]
     pending = int(video.get("pending_claim_segments") or 0)
     claim_count = int(video.get("claim_count") or 0)

@@ -46,6 +46,18 @@ def migrate_videos_columns(conn: sqlite3.Connection) -> None:
     if "source_url" not in columns:
         conn.execute("ALTER TABLE videos ADD COLUMN source_url TEXT")
         logger.info("Migration applied: added videos.source_url")
+    if "live_status" not in columns:
+        conn.execute("ALTER TABLE videos ADD COLUMN live_status TEXT")
+        logger.info("Migration applied: added videos.live_status")
+    if "scheduled_start" not in columns:
+        conn.execute("ALTER TABLE videos ADD COLUMN scheduled_start TEXT")
+        logger.info("Migration applied: added videos.scheduled_start")
+    if "subtitle_diagnostic" not in columns:
+        conn.execute("ALTER TABLE videos ADD COLUMN subtitle_diagnostic TEXT")
+        logger.info("Migration applied: added videos.subtitle_diagnostic")
+    if "skip_reason" not in columns:
+        conn.execute("ALTER TABLE videos ADD COLUMN skip_reason TEXT")
+        logger.info("Migration applied: added videos.skip_reason")
     conn.commit()
 
 

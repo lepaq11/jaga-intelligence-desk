@@ -21,32 +21,56 @@ _POLISH_FOLD = str.maketrans(
 
 AMBIGUOUS_SURNAME_WARNING = "Ambiguous surname match — requires Jaga context."
 
-HIGH_RELEVANCE_TERMS = {
+STRONG_JAGA_TERMS = {
     "jagiellonia",
     "jagiellonii",
     "jagiellonią",
+    "jagiellonię",
     "jaga",
     "białystok",
     "bialystok",
+    "białostocki",
+    "jagielloński",
+    "jagiellońska",
+    "białymstoku",
 }
 
-OPERATIONAL_TERM_WEIGHTS: dict[str, int] = {
-    "dyrektor sportowy": 4,
-    "pion sportowy": 4,
-    "siemieniec": 3,
-    "płatek": 3,
-    "platek": 3,
-    "prezes": 3,
-    "zarząd": 3,
-    "zarzad": 3,
-    "rada nadzorcza": 3,
-    "budżet": 3,
-    "budzet": 3,
-    "okienko transferowe": 3,
-    "skauting": 3,
-    "transfer": 3,
-    "białostocki": 3,
+PEOPLE_JAGA_TERMS = {
+    "siemieniec",
+    "masłowski",
+    "maslowski",
+    "pululu",
+    "imaz",
+    "romanczuk",
+    "wdowik",
 }
+
+WEAK_CONTEXT_TERMS = {
+    "transfer",
+    "transfery",
+    "transferowy",
+    "pion transferowy",
+    "dyrektor sportowy",
+    "okno transferowe",
+    "okienko transferowe",
+    "pion sportowy",
+    "prezes",
+    "zarząd",
+    "zarzad",
+    "rada nadzorcza",
+    "budżet",
+    "budzet",
+    "skauting",
+    "wojtuszek",
+    "mazurek",
+    "abramowicz",
+    "szmyt",
+    "vital",
+    "perchel",
+}
+
+HIGH_RELEVANCE_TERMS = STRONG_JAGA_TERMS
+OPERATIONAL_TERM_WEIGHTS = {k: 1 for k in WEAK_CONTEXT_TERMS}
 
 JAGA_DISAMBIGUATION_CONTEXT = (
     "Jagiellonia",
@@ -230,26 +254,25 @@ def score_jaga_segment(
     text: str,
     watch_terms: list[str],
     watch_stems: list[str] | None = None,
-) -> tuple[int, list[str], int]:
-    """Return (is_jaga_related, matched_terms, relevance_score)."""
+) -> tuple[int, dict[str, Any], int]:
+    """Return (is_jaga_related, matched_info_dict, relevance_score)."""
     negative = has_negative_disambiguation_context(text)
     jaga_ctx = has_jaga_disambiguation_context(text, watch_stems)
-    strong: list[str] = []
-    weak: list[str] = []
-    score = 0
+    
+    strong_hits: list[str] = []
+    weak_hits: list[str] = []
     handled_ambiguous: set[str] = set()
 
     for entry in AMBIGUOUS_PERSON_TERMS:
-        s, w, delta = _match_ambiguous_person(
-            text, entry, negative=negative, jaga_ctx=jaga_ctx
-        )
-        if not s and not w:
-            continue
-        for label in entry.bare_labels:
-            handled_ambiguous.add(normalize_for_compare(label))
-        strong.extend(s)
-        weak.extend(w)
-        score += delta
+        if any(term_in_text(label, text) for label in entry.bare_labels):
+            for label in entry.bare_labels:
+                handled_ambiguous.add(normalize_for_compare(label))
+            if negative and not jaga_ctx:
+                continue
+            if jaga_ctx:
+                strong_hits.append(entry.bare_labels[0])
+            else:
+                weak_hits.append(entry.bare_labels[0])
 
     for term in watch_terms:
         key = normalize_for_compare(term)
@@ -257,18 +280,76 @@ def score_jaga_segment(
             continue
         if not term_in_text(term, text):
             continue
-        strong.append(term)
-        score += term_weight(term)
+        
+        if key in STRONG_JAGA_TERMS or key in PEOPLE_JAGA_TERMS:
+            strong_hits.append(term)
+        elif key in WEAK_CONTEXT_TERMS:
+            weak_hits.append(term)
+        else:
+            is_strong = False
+            for st in STRONG_JAGA_TERMS:
+                if st in key or key in st:
+                    is_strong = True
+                    break
+            for pt in PEOPLE_JAGA_TERMS:
+                if pt in key or key in pt:
+                    is_strong = True
+                    break
+            if is_strong:
+                strong_hits.append(term)
+            else:
+                weak_hits.append(term)
 
     if watch_stems:
         for stem in watch_stems:
-            if stem_in_text(stem, text) and stem not in strong and stem not in weak:
-                strong.append(stem)
-                score += term_weight(stem)
+            if stem_in_text(stem, text):
+                folded_stem = fold_polish(stem)
+                is_strong_stem = False
+                for st in STRONG_JAGA_TERMS:
+                    if folded_stem in st or st in folded_stem:
+                        is_strong_stem = True
+                        break
+                for pt in PEOPLE_JAGA_TERMS:
+                    if folded_stem in pt or pt in folded_stem:
+                        is_strong_stem = True
+                        break
+                if is_strong_stem:
+                    if stem not in strong_hits:
+                        strong_hits.append(stem)
+                else:
+                    if stem not in weak_hits:
+                        weak_hits.append(stem)
 
-    matched = strong + weak
-    is_jaga = 1 if strong else 0
-    return is_jaga, matched, min(score, 10)
+    strong_hits = list(dict.fromkeys(strong_hits))
+    weak_hits = list(dict.fromkeys(weak_hits))
+    weak_hits = [w for w in weak_hits if w not in strong_hits]
+
+    is_jaga = 1 if len(strong_hits) > 0 else 0
+    score = 0
+    if is_jaga:
+        for term in strong_hits:
+            score += term_weight(term)
+        for term in weak_hits:
+            score += term_weight(term)
+        score = max(score, MIN_STRONG_CONTEXT_SCORE)
+    else:
+        score = 0
+
+    score = min(score, 10)
+    
+    if is_jaga:
+        reason = f"Segment classified as Jaga-related because it contains strong Jaga/people terms: {', '.join(strong_hits)}."
+        if weak_hits:
+            reason += f" Weak context terms also matched: {', '.join(weak_hits)}."
+    else:
+        reason = "Segment not Jaga-related (contains no strong Jaga or people terms)."
+
+    matched_info = {
+        "strong": strong_hits,
+        "weak": weak_hits,
+        "reason": reason
+    }
+    return is_jaga, matched_info, score
 
 
 def has_jaga_watch_terms(
@@ -329,12 +410,20 @@ def segment_has_strong_operational_terms(segment: dict[str, Any]) -> bool:
             parsed = json.loads(matched_raw) if isinstance(matched_raw, str) else matched_raw
             if isinstance(parsed, list):
                 text = f"{text} {' '.join(str(t) for t in parsed)}"
+            elif isinstance(parsed, dict):
+                all_terms = []
+                if "strong" in parsed:
+                    all_terms.extend(parsed["strong"])
+                if "weak" in parsed:
+                    all_terms.extend(parsed["weak"])
+                text = f"{text} {' '.join(str(t) for t in all_terms)}"
         except (json.JSONDecodeError, TypeError):
             text = f"{text} {matched_raw}"
 
-    is_jaga, strong, _ = score_jaga_segment(text, list(JAGA_DISAMBIGUATION_CONTEXT), [])
+    is_jaga, matched_info, _ = score_jaga_segment(text, list(JAGA_DISAMBIGUATION_CONTEXT), [])
     if not is_jaga:
         return False
+    strong = matched_info.get("strong", []) if isinstance(matched_info, dict) else matched_info
     folded = fold_polish(text)
     for key in OPERATIONAL_TERM_WEIGHTS:
         if key in folded:

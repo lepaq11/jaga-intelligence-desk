@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -35,6 +36,7 @@ from create_article_draft import (  # noqa: E402
     fetch_claims_for_draft,
 )
 from video_workflow import (  # noqa: E402
+    classify_video_state,
     DISCOVER_STEP,
     GLOBAL_VIDEO_ID,
     STEP_CSS,
@@ -68,6 +70,8 @@ from video_workflow import (  # noqa: E402
     script_args_for_step,
     search_transcript_cues_by_terms,
     youtube_timestamp_url,
+    finish_job,
+    ACTIVE_JOBS,
 )
 
 # ---------------------------------------------------------------------------
@@ -76,6 +80,24 @@ from video_workflow import (  # noqa: E402
 
 CLAIMS_LIMIT = 50
 VIDEOS_LIMIT = 100
+
+
+def is_job_stale(job: dict[str, Any] | None) -> bool:
+    if not job or job.get("status") != "running":
+        return False
+    job_id = int(job["job_id"])
+    if job_id in ACTIVE_JOBS:
+        return False
+    started_at_str = job.get("started_at")
+    if started_at_str:
+        try:
+            started_dt = datetime.fromisoformat(started_at_str.replace("Z", "+00:00"))
+            age = (datetime.now(timezone.utc) - started_dt).total_seconds()
+            if age > 15:
+                return True
+        except Exception:
+            return True
+    return False
 
 EDITORIAL_STATUSES = (
     "new",
@@ -466,6 +488,7 @@ class AppContext:
     optimistic_running: set[str] = field(default_factory=set)
     workflow_poll: WorkflowPollState = field(default_factory=WorkflowPollState)
     list_refresh_in_progress: bool = False
+    process_to_claims_active: set[str] = field(default_factory=set)
 
 
 def _ui_state() -> dict[str, Any]:
@@ -483,6 +506,33 @@ def _ui_state() -> dict[str, Any]:
     if "article_basket" not in state:
         state["article_basket"] = []
     return state
+
+
+def _generated_tweets() -> dict[str, dict[str, Any]]:
+    return _ui_state().setdefault("generated_tweets", {})
+
+
+def get_generated_tweet(claim_id: int) -> dict[str, Any] | None:
+    return _generated_tweets().get(str(claim_id))
+
+
+def set_generated_tweet(claim_id: int, draft: dict[str, Any]) -> None:
+    _generated_tweets()[str(claim_id)] = draft
+
+
+def _selected_tweet_claims() -> list[int]:
+    return _ui_state().setdefault("selected_tweet_claims", [])
+
+
+def toggle_selected_tweet_claim(claim_id: int, selected: bool) -> None:
+    lst = _selected_tweet_claims()
+    cid = int(claim_id)
+    if selected:
+        if cid not in lst:
+            lst.append(cid)
+    else:
+        if cid in lst:
+            lst.remove(cid)
 
 
 def _article_basket() -> list[int]:
@@ -1560,27 +1610,41 @@ def _badge(text: str, css: str) -> str:
     return f'<span class="jd-badge {css}">{text}</span>'
 
 
-def format_created_at(value: Any) -> str:
-    if value is None or str(value).strip() == "":
-        return "—"
-    return str(value)
-
-
-def format_discovered_at(value: Any) -> str:
+def format_dt_warsaw(value: Any) -> str:
     if value is None or str(value).strip() == "":
         return "—"
     text = str(value).strip().replace("Z", "+00:00")
     try:
-        dt = datetime.fromisoformat(text)
-        return dt.strftime("%Y-%m-%d %H:%M")
-    except ValueError:
+        if text.replace(".", "", 1).isdigit() and len(text) <= 15:
+            dt = datetime.fromtimestamp(float(text), tz=timezone.utc)
+        elif len(text) == 8 and text.isdigit():
+            return f"{text[:4]}-{text[4:6]}-{text[6:8]}"
+        else:
+            dt = datetime.fromisoformat(text)
+        
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+            
+        dt_warsaw = dt.astimezone(ZoneInfo("Europe/Warsaw"))
+        return dt_warsaw.strftime("%Y-%m-%d %H:%M %Z")
+    except Exception:
         return text[:16] if len(text) >= 16 else text
+
+
+def format_created_at(value: Any) -> str:
+    return format_dt_warsaw(value)
+
+
+def format_discovered_at(value: Any) -> str:
+    return format_dt_warsaw(value)
 
 
 def format_upload_date(value: Any) -> str:
     if value is None or str(value).strip() == "":
         return "—"
     raw = str(value).strip()
+    if len(raw) > 10 or ":" in raw:
+        return format_dt_warsaw(raw)
     digits = "".join(c for c in raw if c.isdigit())
     if len(digits) >= 8:
         return f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
@@ -1599,6 +1663,7 @@ def _video_aggregate_select() -> str:
         SELECT
             v.video_id, v.channel_name, v.title, v.url, v.source_kind,
             v.upload_date, v.discovered_at, v.transcript_status, v.status,
+            v.live_status, v.scheduled_start, v.subtitle_diagnostic, v.skip_reason,
             COUNT(DISTINCT s.segment_id) AS segment_count,
             SUM(CASE WHEN s.is_jaga_related = 1 THEN 1 ELSE 0 END) AS jaga_segment_count,
             COUNT(DISTINCT c.claim_id) AS claim_count,
@@ -1861,13 +1926,36 @@ def poll_workflow_jobs(ctx: AppContext) -> None:
             continue
         print("timer detected finished job")
         notify_type, message = finished_job_message(job, label)
-        ui.notify(message, type=notify_type)
         vid = job.get("video_id") or ""
+        is_auto_job = vid in ctx.process_to_claims_active
+        if not is_auto_job:
+            try:
+                ui.notify(message, type=notify_type)
+            except Exception:
+                logger.info("[Workflow Job Finished] %s", message)
+
         if vid == GLOBAL_VIDEO_ID:
             discovery_finished = True
         elif vid:
             ctx.optimistic_running.discard(vid)
             videos_to_refresh.add(vid)
+            if vid in ctx.process_to_claims_active:
+                if job.get("status") == "success":
+                    async def _run_next_auto(v_id=vid):
+                        await asyncio.sleep(0.5)
+                        try:
+                            fresh_vid = fetch_video_by_id(v_id)
+                            if fresh_vid:
+                                await run_next_step_for_video_or_auto(ctx, fresh_vid, is_auto=True)
+                            else:
+                                ctx.process_to_claims_active.discard(v_id)
+                        except Exception as e:
+                            logger.exception("Error in _run_next_auto for %s: %s", v_id, e)
+                            ctx.process_to_claims_active.discard(v_id)
+                    asyncio.create_task(_run_next_auto())
+                else:
+                    ctx.process_to_claims_active.discard(vid)
+                    logger.warning("Automatyczne procesowanie przerwane dla %s (status: %s)", vid, job.get('status'))
         if job.get("step") == "claims" and ctx.refresh_claims:
             ctx.refresh_claims()
 
@@ -1916,18 +2004,26 @@ async def run_video_step(
     step: str,
     script_args: list[str],
     label: str,
+    *,
+    notify: bool = True,
 ) -> None:
     """Start job, refresh only this card, run subprocess in background (no await)."""
     mark_stale_running_jobs(30)
     ensure_workflow_jobs_table()
     if get_running_job(video_id) or video_id in ctx.optimistic_running:
-        ui.notify("Job already running for this video", type="warning")
+        if not notify:
+            ctx.process_to_claims_active.discard(video_id)
+        else:
+            ui.notify("Job already running for this video", type="warning")
         refresh_video_card(ctx, video_id, reason="duplicate job blocked")
         return
 
     blocked = gemini_step_blocked(step)
     if blocked:
-        ui.notify(blocked, type="warning")
+        if not notify:
+            ctx.process_to_claims_active.discard(video_id)
+        else:
+            ui.notify(blocked, type="warning")
         return
 
     cmd = [PYTHON, str(SCRIPTS_DIR / script_args[0]), *script_args[1:]]
@@ -1935,7 +2031,8 @@ async def run_video_step(
     job_id = create_job(video_id, step, command_str)
     _register_running_job(ctx, job_id, label)
     ctx.optimistic_running.add(video_id)
-    ui.notify(f"Started: {label} for {video_id}", type="info")
+    if notify:
+        ui.notify(f"Started: {label} for {video_id}", type="info")
     refresh_video_card(ctx, video_id, reason="job started")
     await asyncio.sleep(0)
     asyncio.create_task(_execute_job_subprocess(job_id, cmd))
@@ -1961,21 +2058,73 @@ async def run_global_discovery(ctx: AppContext) -> None:
 
 
 async def run_next_step_for_video(ctx: AppContext, video: dict[str, Any]) -> None:
+    await run_next_step_for_video_or_auto(ctx, video, is_auto=False)
+
+
+async def run_next_step_for_video_or_auto(ctx: AppContext, video: dict[str, Any], is_auto: bool = False) -> None:
     video_id = video["video_id"]
-    fresh = fetch_video_by_id(video_id) or video
-    editorial = _video_editorial_status(fresh)
-    if editorial in EDITORIAL_STATUS_MESSAGES:
-        ui.notify(EDITORIAL_STATUS_MESSAGES[editorial], type="warning")
-        return
-    if is_workflow_paused(fresh):
-        ui.notify("Workflow paused — use Resume before Run next step.", type="warning")
-        return
-    step, script_args, info = determine_next_step(fresh)
-    if not step or not script_args:
-        ui.notify(info or "Brak kolejnego kroku.", type="info")
-        return
-    label, _ = script_args_for_step(video_id, step)
-    await run_video_step(ctx, video_id, step, script_args, label)
+    try:
+        fresh = fetch_video_by_id(video_id) or video
+        editorial = _video_editorial_status(fresh)
+        if editorial in EDITORIAL_STATUS_MESSAGES:
+            if is_auto:
+                ctx.process_to_claims_active.discard(video_id)
+            else:
+                ui.notify(EDITORIAL_STATUS_MESSAGES[editorial], type="warning")
+            return
+        if is_workflow_paused(fresh):
+            if is_auto:
+                ctx.process_to_claims_active.discard(video_id)
+            else:
+                ui.notify("Workflow paused — use Resume before Run next step.", type="warning")
+            return
+
+        state_info = classify_video_state(fresh)
+        if state_info["state"] == "upcoming_stream":
+            if is_auto:
+                ctx.process_to_claims_active.discard(video_id)
+            else:
+                ui.notify(state_info["description"], type="warning")
+            return
+        if state_info["state"] == "live_now":
+            if is_auto:
+                ctx.process_to_claims_active.discard(video_id)
+            else:
+                ui.notify(state_info["description"], type="warning")
+            return
+
+        ts = fresh.get("transcript_status") or "not_started"
+        jaga_segments = int(fresh.get("jaga_segment_count") or 0)
+
+        if ts == "segmented" and jaga_segments == 0:
+            if is_auto:
+                ctx.process_to_claims_active.discard(video_id)
+            else:
+                ui.notify("No Jaga-relevant segments found", type="info")
+            return
+
+        if state_info["state"] == "claims_ready":
+            if is_auto:
+                ctx.process_to_claims_active.discard(video_id)
+            else:
+                ui.notify("Claims already generated", type="info")
+            return
+
+        step, script_args, info = determine_next_step(fresh)
+        if not step or not script_args:
+            if is_auto:
+                ctx.process_to_claims_active.discard(video_id)
+            else:
+                ui.notify(info or "Brak kolejnego kroku.", type="info")
+            return
+        label, _ = script_args_for_step(video_id, step)
+        await run_video_step(ctx, video_id, step, script_args, label, notify=not is_auto)
+    except Exception as e:
+        logger.exception("Error in run_next_step_for_video_or_auto for %s: %s", video_id, e)
+        if is_auto:
+            ctx.process_to_claims_active.discard(video_id)
+        else:
+            ui.notify(f"Exception during step execution: {e}", type="negative")
 
 
 async def run_manual_step(
@@ -3154,6 +3303,7 @@ def build_claims_tab(ctx: AppContext) -> None:
     stats_row = ui.row().classes("gap-2 mb-3 flex-wrap items-center")
     preset_row = ui.row().classes("gap-2 mb-3 flex-wrap")
     basket_row = ui.row().classes("gap-2 mb-3 flex-wrap items-center w-full")
+    tweet_basket_row = ui.row().classes("gap-2 mb-3 flex-wrap items-center w-full")
 
     def render_basket() -> None:
         basket_row.clear()
@@ -3176,6 +3326,53 @@ def build_claims_tab(ctx: AppContext) -> None:
                     render_basket()
 
                 ui.button("Wyczyść koszyk", on_click=_clear_basket).props("dense flat")
+
+    def render_tweet_basket() -> None:
+        tweet_basket_row.clear()
+        selected_ids = _selected_tweet_claims()
+        with tweet_basket_row:
+            ui.label(f"Wybrane do tweetów: {len(selected_ids)} claim(ów)").classes(
+                "text-sm font-semibold text-gray-700"
+            )
+            if selected_ids:
+                ui.label(", ".join(f"#{i}" for i in selected_ids)).classes("text-xs text-gray-500")
+            
+            provider_select = ui.select(
+                {"mock": "Mock", "gemini": "Gemini"},
+                value="mock",
+                label="Provider"
+            ).classes("w-28 dense")
+            
+            def _generate_selected() -> None:
+                if not selected_ids:
+                    ui.notify("Nie wybrano żadnych claimów!", type="warning")
+                    return
+                provider = provider_select.value or "mock"
+                success_count = 0
+                for cid in selected_ids:
+                    try:
+                        from generate_tweet_drafts import generate_tweets_for_claim
+                        draft = generate_tweets_for_claim(cid, provider)
+                        set_generated_tweet(cid, draft)
+                        success_count += 1
+                    except Exception as e:
+                        ui.notify(f"Błąd dla claim #{cid}: {e}", type="negative")
+                if success_count > 0:
+                    ui.notify(f"Wygenerowano warianty tweetów dla {success_count} claim(ów)!", type="positive")
+                    refresh_claims()
+
+            ui.button(
+                "Generate tweet drafts for selected",
+                icon="bolt",
+                on_click=_generate_selected,
+            ).props("dense color=indigo" + (" disable" if not selected_ids else ""))
+            
+            if selected_ids:
+                def _clear_selected() -> None:
+                    _selected_tweet_claims().clear()
+                    render_tweet_basket()
+                    refresh_claims()
+                ui.button("Odznacz wszystkie", on_click=_clear_selected).props("dense flat")
 
     with ui.card().classes("w-full mb-4 p-4"):
         ui.label("Filtry redakcyjne").classes("text-sm font-semibold text-gray-600 mb-2")
@@ -3371,12 +3568,17 @@ def build_claims_tab(ctx: AppContext) -> None:
 
         with ui.card().classes(card_cls):
             with ui.row().classes("w-full justify-between items-start gap-2 flex-wrap"):
-                with ui.column().classes("gap-1 flex-1 min-w-0"):
-                    ui.html(" ".join(badges))
-                    meta_bits = [f"Dodano: {format_created_at(claim.get('created_at'))}"]
-                    if has_content(claim.get("updated_at")):
-                        meta_bits.append(f"Zmieniono: {format_created_at(claim['updated_at'])}")
-                    ui.label(" · ".join(meta_bits)).classes("jd-meta")
+                cid = int(claim["claim_id"])
+                with ui.row().classes("items-center gap-2 flex-1 min-w-0"):
+                    cb_val = cid in _selected_tweet_claims()
+                    tweet_cb = ui.checkbox("", value=cb_val)
+                    tweet_cb.on("update:model-value", lambda val, c=cid: [toggle_selected_tweet_claim(c, val), render_tweet_basket()])
+                    with ui.column().classes("gap-1 flex-1 min-w-0"):
+                        ui.html(" ".join(badges))
+                        meta_bits = [f"Dodano: {format_created_at(claim.get('created_at'))}"]
+                        if has_content(claim.get("updated_at")):
+                            meta_bits.append(f"Zmieniono: {format_created_at(claim['updated_at'])}")
+                        ui.label(" · ".join(meta_bits)).classes("jd-meta")
                 if youtube_link:
                     ui.link("▶ YouTube", youtube_link, new_tab=True).classes(
                         "text-blue-600 text-sm font-semibold whitespace-nowrap"
@@ -3411,6 +3613,84 @@ def build_claims_tab(ctx: AppContext) -> None:
                     _render_copy_row("Kopiuj tweet", tweet_draft)
                     ui.label(tweet_draft).classes("text-sm leading-relaxed text-gray-600")
 
+            def _confirm_tweet_draft(claim_id: int, selected_text: str) -> None:
+                try:
+                    with connect_db() as c_db:
+                        c_db.execute(
+                            "UPDATE transcript_claims SET tweet_draft = ?, updated_at = ? WHERE claim_id = ?",
+                            (selected_text, datetime.now(timezone.utc).isoformat(), claim_id)
+                        )
+                        c_db.commit()
+                    ui.notify(f"Zapisano wariant w bazie dla claim #{claim_id}!", type="positive")
+                    refresh_claims()
+                except Exception as e:
+                    ui.notify(f"Błąd zapisu: {e}", type="negative")
+
+            # Display generated tweet drafts from user storage
+            gen_draft = get_generated_tweet(cid)
+            if gen_draft:
+                with ui.expansion("Wygenerowane warianty tweetów", icon="history_edu", value=True).classes("w-full mt-2 bg-indigo-50 p-2 rounded"):
+                    ui.label(f"Format: {gen_draft.get('format_type')} · Temat: {gen_draft.get('topic_type')}").classes("text-xs font-bold text-indigo-700 uppercase")
+                    
+                    if gen_draft.get("primary"):
+                        with ui.row().classes("w-full justify-between items-center mt-2 border-b pb-1 flex-wrap gap-2"):
+                            with ui.column().classes("flex-1 gap-0"):
+                                ui.label("Primary (Natural)").classes("text-xs text-gray-500 font-semibold")
+                                ui.label(gen_draft.get("primary")).classes("text-sm text-gray-800")
+                            with ui.row().classes("gap-1"):
+                                ui.button(
+                                    "Kopiuj primary",
+                                    icon="content_copy",
+                                    on_click=lambda t=gen_draft.get("primary"): copy_to_clipboard(t, label="Primary tweet"),
+                                ).props("dense flat color=primary")
+                                ui.button(
+                                    "Zatwierdź w bazie",
+                                    icon="done",
+                                    on_click=lambda t=gen_draft.get("primary"): _confirm_tweet_draft(cid, t),
+                                ).props("dense flat color=green")
+                                
+                    if gen_draft.get("short"):
+                        with ui.row().classes("w-full justify-between items-center mt-2 border-b pb-1 flex-wrap gap-2"):
+                            with ui.column().classes("flex-1 gap-0"):
+                                ui.label("Short (News-like)").classes("text-xs text-gray-500 font-semibold")
+                                ui.label(gen_draft.get("short")).classes("text-sm text-gray-800")
+                            with ui.row().classes("gap-1"):
+                                ui.button(
+                                    "Kopiuj short",
+                                    icon="content_copy",
+                                    on_click=lambda t=gen_draft.get("short"): copy_to_clipboard(t, label="Short tweet"),
+                                ).props("dense flat color=primary")
+                                ui.button(
+                                    "Zatwierdź w bazie",
+                                    icon="done",
+                                    on_click=lambda t=gen_draft.get("short"): _confirm_tweet_draft(cid, t),
+                                ).props("dense flat color=green")
+                                
+                    if gen_draft.get("punchy"):
+                        with ui.row().classes("w-full justify-between items-center mt-2 border-b pb-1 flex-wrap gap-2"):
+                            with ui.column().classes("flex-1 gap-0"):
+                                ui.label("Punchy (Catchy)").classes("text-xs text-gray-500 font-semibold")
+                                ui.label(gen_draft.get("punchy")).classes("text-sm text-gray-800")
+                            with ui.row().classes("gap-1"):
+                                ui.button(
+                                    "Kopiuj punchy",
+                                    icon="content_copy",
+                                    on_click=lambda t=gen_draft.get("punchy"): copy_to_clipboard(t, label="Punchy tweet"),
+                                ).props("dense flat color=primary")
+                                ui.button(
+                                    "Zatwierdź w bazie",
+                                    icon="done",
+                                    on_click=lambda t=gen_draft.get("punchy"): _confirm_tweet_draft(cid, t),
+                                ).props("dense flat color=green")
+                                
+                    if gen_draft.get("risk_flags"):
+                        ui.label("Risk flags").classes("text-xs font-semibold text-red-500 mt-2 uppercase")
+                        ui.label(", ".join(gen_draft.get("risk_flags"))).classes("text-xs text-red-600 bg-red-50 p-1 rounded")
+                        
+                    if gen_draft.get("editor_note"):
+                        ui.label("Editor note").classes("text-xs font-semibold text-gray-500 mt-2 uppercase")
+                        ui.label(gen_draft.get("editor_note")).classes("text-xs text-gray-600 italic")
+
             article_angle = claim.get("article_angle") or ""
             if has_content(article_angle):
                 with ui.expansion("Article angle", icon="article", value=False).classes("w-full mt-1"):
@@ -3442,6 +3722,30 @@ def build_claims_tab(ctx: AppContext) -> None:
             with ui.row().classes("gap-2 mt-3 flex-wrap items-center"):
                 cid = int(claim["claim_id"])
                 in_basket = cid in article_basket_ids()
+
+                # Card-level draft generator dropdown & button
+                with ui.row().classes("items-center gap-1 border p-1 rounded bg-indigo-50"):
+                    card_provider = ui.select(
+                        {"mock": "Mock", "gemini": "Gemini"},
+                        value="mock",
+                    ).props("dense flat").classes("w-20")
+                    
+                    def _gen_single(c_id=cid, p_sel=card_provider):
+                        provider = p_sel.value or "mock"
+                        try:
+                            from generate_tweet_drafts import generate_tweets_for_claim
+                            draft = generate_tweets_for_claim(c_id, provider)
+                            set_generated_tweet(c_id, draft)
+                            ui.notify(f"Wygenerowano tweet dla #{c_id}!", type="positive")
+                            refresh_claims()
+                        except Exception as e:
+                            ui.notify(f"Błąd: {e}", type="negative")
+                            
+                    ui.button(
+                        "Generate tweet draft",
+                        icon="autorenew",
+                        on_click=_gen_single,
+                    ).props("dense flat color=indigo")
 
                 def _toggle_basket(claim_id: int = cid) -> None:
                     if claim_id in article_basket_ids():
@@ -3482,6 +3786,7 @@ def build_claims_tab(ctx: AppContext) -> None:
         render_stats()
         render_presets()
         render_basket()
+        render_tweet_basket()
         claim_container.clear()
         try:
             claims = fetch_claims(
@@ -3799,13 +4104,37 @@ def build_videos_tab(ctx: AppContext) -> None:
                     ).props("dense color=amber")
 
             if is_running and running_job:
-                with ui.row().classes("items-center gap-2 mt-2"):
-                    ui.spinner(size="sm")
-                    ui.label(
-                        f"Operacja trwa… Running: "
-                        f"{STEP_LABELS.get(running_step or '', running_step or '…')} · "
-                        f"Job #{running_job.get('job_id')}"
-                    ).classes("jd-wf-running-banner")
+                if is_job_stale(running_job):
+                    with ui.row().classes("items-center gap-2 mt-2 w-full p-2 border border-red-200 bg-red-50 rounded"):
+                        ui.icon("warning", color="red").classes("text-lg")
+                        ui.label(
+                            f"Stale job #{running_job.get('job_id')} detected (no active subprocess)."
+                        ).classes("text-red-950 font-bold text-xs")
+                        
+                        def _reset_handler(j_id=running_job.get('job_id'), v_id=vid) -> None:
+                            async def _run() -> None:
+                                finish_job(
+                                    j_id,
+                                    status="error",
+                                    return_code=-2,
+                                    stdout="",
+                                    stderr="Job reset by user as stale.",
+                                )
+                                ctx.optimistic_running.discard(v_id)
+                                ctx.process_to_claims_active.discard(v_id)
+                                ui.notify(f"Reset job #{j_id}", type="info")
+                                refresh_video_card(ctx, v_id, reason="job reset")
+                            return _run
+                            
+                        ui.button("Reset job", icon="refresh", on_click=_reset_handler()).props("dense color=negative outline text-xs")
+                else:
+                    with ui.row().classes("items-center gap-2 mt-2"):
+                        ui.spinner(size="sm")
+                        ui.label(
+                            f"Operacja trwa… Running: "
+                            f"{STEP_LABELS.get(running_step or '', running_step or '…')} · "
+                            f"Job #{running_job.get('job_id')}"
+                        ).classes("jd-wf-running-banner")
             elif is_running:
                 with ui.row().classes("items-center gap-2 mt-2"):
                     ui.spinner(size="sm")
@@ -3819,17 +4148,45 @@ def build_videos_tab(ctx: AppContext) -> None:
                 _render_meta_row("🧠", "Claims", str(claim_count))
 
             _render_meta_row("⚙️", "Ostatni job", last_status)
-            if next_hint and not next_label:
-                _render_meta_row("➡️", "Następny krok", next_hint)
-            elif next_label:
-                _render_meta_row(
-                    "➡️",
-                    "Następny krok",
-                    STEP_LABELS.get(next_label, next_label),
-                )
+            
+            state_info = classify_video_state(video)
+            state_val = state_info["state"]
+            state_desc = state_info["description"]
+            suggested_action = state_info["suggested_action"]
+            
+            if state_val == "upcoming_stream":
+                _render_meta_row("➡️", "Stan", f"Blocked: stream starts later ({state_desc})")
+            elif state_val == "live_now":
+                _render_meta_row("➡️", "Stan", f"Blocked: stream is currently live ({state_desc})")
+            elif state_val == "no_requested_subtitles":
+                _render_meta_row("➡️", "Stan", f"Blocked: no subtitles available ({state_desc})")
+            else:
+                _render_meta_row("➡️", "Stan", f"Next recommended action: {suggested_action} ({state_desc})")
 
-            run_props = "color=primary"
-            if workflow_locked or gemini_claims_blocked:
+            primary_btn_label = "Process to claims"
+            if state_val == "claims_ready":
+                primary_btn_label = "Show claims"
+            
+            primary_props = "color=primary"
+            if state_val in ("upcoming_stream", "live_now", "no_requested_subtitles") or workflow_locked:
+                primary_props += " disable"
+                
+            if state_val == "claims_ready":
+                primary_props = "color=positive"
+
+            def _primary_action_handler(v: dict[str, Any] = video) -> Any:
+                async def _run() -> None:
+                    if state_info["state"] == "claims_ready":
+                        show_claims_for_video(ctx, v["video_id"])
+                    else:
+                        fresh_v = fetch_video_by_id(v["video_id"]) or v
+                        ctx.process_to_claims_active.add(v["video_id"])
+                        ui.notify(f"Rozpoczęto automatyczne przetwarzanie: {v['video_id']}", type="info")
+                        await run_next_step_for_video_or_auto(ctx, fresh_v, is_auto=True)
+                return _run
+
+            run_props = "outline dense color=primary"
+            if workflow_locked or gemini_claims_blocked or state_val in ("upcoming_stream", "live_now", "no_requested_subtitles"):
                 run_props += " disable"
 
             def _next_step_handler(v: dict[str, Any] = video) -> Any:
@@ -3839,17 +4196,15 @@ def build_videos_tab(ctx: AppContext) -> None:
 
             with ui.row().classes("gap-2 mt-3 flex-wrap w-full"):
                 ui.button(
+                    primary_btn_label,
+                    icon="auto_awesome" if primary_btn_label == "Process to claims" else "visibility",
+                    on_click=_primary_action_handler(),
+                ).props(primary_props)
+                ui.button(
                     "Run next step",
                     icon="play_arrow",
                     on_click=_next_step_handler(),
                 ).props(run_props)
-                show_props = "outline dense color=primary"
-                if claim_count <= 0:
-                    show_props += " disable"
-                ui.button(
-                    "Show claims",
-                    on_click=lambda v=vid: show_claims_for_video(ctx, v),
-                ).props(show_props)
 
             if paused and not editorial_locked:
                 ui.label("Run next step wymaga Resume.").classes("text-xs text-amber-700 mt-1")

@@ -38,7 +38,7 @@ DEFAULT_MIN_SCORE = 5
 GUI_PER_VIDEO_MIN_SCORE = 2
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 DEFAULT_GEMINI_TEMPERATURE = 0.2
-MAX_CLAIMS_PER_SEGMENT = 3
+MAX_CLAIMS_PER_SEGMENT = 2
 MAX_QUOTE_CHARS = 1200
 CLIP_BUFFER_SECONDS = 5
 
@@ -112,6 +112,7 @@ VALIDATION_WARNINGS = frozenset(
         "ungrounded_jagiellonia_context",
         "ambiguous_club_context",
         "person_role_not_supported_by_quote",
+        "weak_quote_context",
     }
 )
 
@@ -137,7 +138,19 @@ Może zawierać:
 - nieprecyzyjne cytaty.
 
 Twoje zadanie:
-Wyciągnij z fragmentu maksymalnie 3 wartościowe redakcyjnie claims dotyczące Jagiellonii Białystok, jej zawodników, trenerów, dyrektorów, transferów, sytuacji organizacyjnej, finansów, Ekstraklasy lub kontekstu sportowego.
+Wyciągnij z fragmentu MAKSYMALNIE 2 wartościowe redakcyjnie claims dotyczące Jagiellonii Białystok, jej zawodników, trenerów, dyrektorów, sytuacji organizacyjnej, finansów, transferów (o ile są konkretnie powiązane z Jagiellonią), Ekstraklasy lub kontekstu sportowego.
+
+ZASADY EKSTRAKCJI I REDAKCJI (KRYTYCZNE):
+1. TWARDY LIMIT: Maksymalnie 2 claims na fragment. Jeśli 1 claim jest wystarczający lub wyczerpuje fragment, zwróć tylko 1. Jeśli fragment to głównie szum, luźna rozmowa o piłce lub ogólne wypowiedzi bez twardej treści o Jagiellonii, nie twórz żadnych claims (zwróć pustą listę).
+2. SĄ TO EDITORIAL LEADS, NIE KAŻDE ZDANIE: Wyciągaj tylko rzeczywiste, istotne z redakcyjnego punktu widzenia doniesienia, decyzje lub wyraźne opinie. Nie dziel tej samej myśli na wiele małych claimów. Unikaj tworzenia wielu claimów o zbliżonym cytacie/kontekście. Preferuj jeden mocniejszy, dobrze osadzony claim nad wieloma słabymi.
+3. SZEROKI KONTEKST (NIE WYRYWAJ Z KONTEKSTU): Pole `quote` musi zawierać pełną, spójną, zrozumiałą i bogatą w kontekst wypowiedź z segmentu (zwykle około 30-90 sekund ciągłej mowy, np. 200-900 znaków). Do not output one-sentence quote fragments if the claim depends on broader context. Use the coherent passage from the segment. Popraw czytelność, interpunkcję i oczywiste błędy transkrypcji.
+4. UNIKAJ HALUCYNACJI RÓL I KLUBÓW: Nie przypisuj osobom żadnych funkcji ani klubów (np. "dyrektor Jagiellonii"), jeśli nie wynika to bezpośrednio z wypowiedzi lub Whitelist.
+5. ROZRÓŻNIAJ CHARAKTER WYPOWIEDZI: W claim i w tweet_draft precyzyjnie rozróżniaj charakter wypowiedzi:
+   - potwierdzone fakty (fact),
+   - opinie (opinion),
+   - spekulacje/plotki (rumor),
+   - prognozy (prediction),
+   - żarty / ironiczne komentarze / wypowiedzi retoryczne (oznaczaj ostrożnie i wprost w opisie, lub je pomijaj, jeśli nie mają wartości redakcyjnej).
 
 OSOBY DECYZYJNE I OPERACYJNE:
 Wzmianki o osobach decyzyjnych Jagiellonii — m.in. Szymański, Masłowski, Siemieniec, Płatek —
@@ -466,6 +479,13 @@ def parse_matched_terms(raw: Any) -> list[str]:
         parsed = json.loads(raw)
         if isinstance(parsed, list):
             return [str(t).strip() for t in parsed if str(t).strip()]
+        if isinstance(parsed, dict):
+            all_terms = []
+            if "strong" in parsed:
+                all_terms.extend(parsed["strong"])
+            if "weak" in parsed:
+                all_terms.extend(parsed["weak"])
+            return [str(t).strip() for t in all_terms if str(t).strip()]
     except (json.JSONDecodeError, TypeError):
         pass
     return [t.strip() for t in str(raw).split(",") if t.strip()]
@@ -812,6 +832,9 @@ def validate_claim_grounding(
     quote = claim.get("quote") or ""
     segment = segment_text or ""
 
+    if len(quote.strip()) < 50 or len(quote.strip().split()) < 10:
+        return "weak_quote_context"
+
     if claim_mentions_jaga_club(claim):
         if evidence_supports_jaga(quote=quote, segment_text=segment):
             return None
@@ -842,6 +865,57 @@ def validate_claim_grounding(
             return "ungrounded_jagiellonia_context"
 
     return None
+
+
+def claim_tokens(claim_text: str) -> set[str]:
+    text = fold_polish(claim_text.lower())
+    text = re.sub(r"[^\w\s]", "", text)
+    return set(text.split())
+
+
+def are_claims_similar(c1: dict[str, Any], c2: dict[str, Any]) -> bool:
+    tokens1 = claim_tokens(c1.get("claim") or "")
+    tokens2 = claim_tokens(c2.get("claim") or "")
+    if tokens1 and tokens2:
+        jaccard = len(tokens1 & tokens2) / len(tokens1 | tokens2)
+        if jaccard > 0.6:
+            return True
+            
+    q1 = (c1.get("quote") or "").strip().lower()
+    q2 = (c2.get("quote") or "").strip().lower()
+    if q1 and q2:
+        if q1 in q2 or q2 in q1:
+            return True
+        q_tok1 = claim_tokens(q1)
+        q_tok2 = claim_tokens(q2)
+        if q_tok1 and q_tok2:
+            q_jaccard = len(q_tok1 & q_tok2) / len(q_tok1 | q_tok2)
+            if q_jaccard > 0.7:
+                return True
+    return False
+
+
+def deduplicate_claims(claims: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not claims:
+        return []
+    def claim_priority_key(c: dict[str, Any]) -> float:
+        importance = int(c.get("importance_score") or 1)
+        conf = c.get("confidence") or "low"
+        conf_score = 3 if conf == "high" else (2 if conf == "medium" else 1)
+        has_warning = 0 if c.get("validation_warning") else 1
+        return has_warning * 1000 + importance * 10 + conf_score
+
+    sorted_claims = sorted(claims, key=claim_priority_key, reverse=True)
+    unique_claims: list[dict[str, Any]] = []
+    for c in sorted_claims:
+        is_dup = False
+        for kept in unique_claims:
+            if are_claims_similar(c, kept):
+                is_dup = True
+                break
+        if not is_dup:
+            unique_claims.append(c)
+    return unique_claims[:2]
 
 
 def apply_grounding_validation(
@@ -986,7 +1060,7 @@ def process_segment(
     try:
         raw_response, source_model = get_model_response(segment, opts)
         parsed = parse_model_response(raw_response)
-        raw_claims = parsed["claims"][:MAX_CLAIMS_PER_SEGMENT]
+        raw_claims = parsed.get("claims") or []
         matched_terms = parse_matched_terms(segment.get("matched_terms"))
         segment_text = segment.get("text") or ""
         normalized: list[dict[str, Any]] = []
@@ -1003,9 +1077,11 @@ def process_segment(
             )
             normalized.append(item)
 
+        deduplicated = deduplicate_claims(normalized)
+
         delete_existing_claims(conn, segment_id)
-        if normalized:
-            claims_created = insert_claims(conn, segment, normalized, source_model)
+        if deduplicated:
+            claims_created = insert_claims(conn, segment, deduplicated, source_model)
             claims_status = "processed" if claims_created else "no_claims"
         else:
             claims_status = "no_claims"

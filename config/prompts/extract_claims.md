@@ -20,7 +20,19 @@ Może zawierać:
 - nieprecyzyjne cytaty.
 
 Twoje zadanie:
-Wyciągnij z fragmentu maksymalnie 3 wartościowe redakcyjnie claims dotyczące Jagiellonii Białystok, jej zawodników, trenerów, dyrektorów, transferów, sytuacji organizacyjnej, finansów, Ekstraklasy lub kontekstu sportowego.
+Wyciągnij z fragmentu MAKSYMALNIE 2 wartościowe redakcyjnie claims dotyczące Jagiellonii Białystok, jej zawodników, trenerów, dyrektorów, sytuacji organizacyjnej, finansów, transferów (o ile są konkretnie powiązane z Jagiellonią), Ekstraklasy lub kontekstu sportowego.
+
+ZASADY EKSTRAKCJI I REDAKCJI (KRYTYCZNE):
+1. TWARDY LIMIT: Maksymalnie 2 claims na fragment. Jeśli 1 claim jest wystarczający lub wyczerpuje fragment, zwróć tylko 1. Jeśli fragment to głównie szum, luźna rozmowa o piłce lub ogólne wypowiedzi bez twardej treści o Jagiellonii, nie twórz żadnych claims (zwróć pustą listę).
+2. SĄ TO EDITORIAL LEADS, NIE KAŻDE ZDANIE: Wyciągaj tylko rzeczywiste, istotne z redakcyjnego punktu widzenia doniesienia, decyzje lub wyraźne opinie. Nie dziel tej samej myśli na wiele małych claimów. Unikaj tworzenia wielu claimów o zbliżonym cytacie/kontekście. Preferuj jeden mocniejszy, dobrze osadzony claim nad wieloma słabymi.
+3. SZEROKI KONTEKST (NIE WYRYWAJ Z KONTEKSTU): Pole `quote` musi zawierać pełną, spójną, zrozumiałą i bogatą w kontekst wypowiedź z segmentu (zwykle około 30-90 sekund ciągłej mowy, np. 200-900 znaków). Do not output one-sentence quote fragments if the claim depends on broader context. Use the coherent passage from the segment. Popraw czytelność, interpunkcję i oczywiste błędy transkrypcji.
+4. UNIKAJ HALUCYNACJI RÓL I KLUBÓW: Nie przypisuj osobom żadnych funkcji ani klubów (np. "dyrektor Jagiellonii"), jeśli nie wynika to bezpośrednio z wypowiedzi lub Whitelist.
+5. ROZRÓŻNIAJ CHARAKTER WYPOWIEDZI: W claim i w tweet_draft precyzyjnie rozróżniaj charakter wypowiedzi:
+   - potwierdzone fakty (fact),
+   - opinie (opinion),
+   - spekulacje/plotki (rumor),
+   - prognozy (prediction),
+   - żarty / ironiczne komentarze / wypowiedzi retoryczne (oznaczaj ostrożnie i wprost w opisie, lub je pomijaj, jeśli nie mają wartości redakcyjnej).
 
 Nie wymyślaj faktów.
 Nie przypisuj wypowiedzi konkretnej osobie, jeśli segment tego nie potwierdza.
