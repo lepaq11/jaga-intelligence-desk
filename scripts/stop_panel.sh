@@ -8,6 +8,11 @@ cd "$PROJECT_ROOT"
 
 SESSION_NAME="jaga-panel"
 
+FORCE=false
+if [ "${1:-}" = "--force" ]; then
+  FORCE=true
+fi
+
 if ! command -v tmux >/dev/null 2>&1; then
   echo "Error: tmux is not installed." >&2
   exit 1
@@ -20,36 +25,40 @@ else
   echo "No $SESSION_NAME tmux session running"
 fi
 
-if command -v ss >/dev/null 2>&1; then
-  PORT_LISTENING=false
-  if ss -ltn 2>/dev/null | grep -qE ':8080(\s|$)'; then
-    PORT_LISTENING=true
-  fi
-elif command -v lsof >/dev/null 2>&1; then
-  PORT_LISTENING=false
+# Check if port 8080 is still listening
+PORT_LISTENING=false
+if command -v lsof >/dev/null 2>&1; then
   if lsof -iTCP:8080 -sTCP:LISTEN -t >/dev/null 2>&1; then
     PORT_LISTENING=true
   fi
-else
-  PORT_LISTENING=false
+elif command -v ss >/dev/null 2>&1; then
+  if ss -ltn 2>/dev/null | grep -qE ':8080(\s|$)'; then
+    PORT_LISTENING=true
+  fi
 fi
 
 if [ "$PORT_LISTENING" = true ]; then
   echo
-  echo "Note: port 8080 is still listening."
-  if command -v lsof >/dev/null 2>&1; then
-    while IFS= read -r pid; do
-      [ -n "$pid" ] || continue
-      args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
-      if echo "$args" | grep -q 'apps/jaga_desk.py'; then
-        echo "  PID $pid: $args"
-        echo "  To stop manually: kill $pid"
-      else
-        echo "  PID $pid (other process): $args"
+  echo "Port 8080 is still listening."
+  
+  if [ "$FORCE" = true ]; then
+    if command -v lsof >/dev/null 2>&1; then
+      PIDS=$(lsof -t -iTCP:8080 -sTCP:LISTEN 2>/dev/null || true)
+      if [ -n "$PIDS" ]; then
+        echo "Force flag passed. Killing PIDs: $PIDS"
+        kill -9 $PIDS 2>/dev/null || true
       fi
-    done < <(lsof -iTCP:8080 -sTCP:LISTEN -t 2>/dev/null || true)
+    else
+      echo "lsof not available, cannot force kill PID automatically."
+    fi
   else
-    echo "  Check with: ss -ltnp | grep 8080"
+    echo "Process information:"
+    if command -v lsof >/dev/null 2>&1; then
+      lsof -iTCP:8080 -sTCP:LISTEN
+      echo
+      echo "Use 'scripts/stop_panel.sh --force' to kill these processes automatically."
+    else
+      echo "lsof not available. Check manually."
+    fi
   fi
-  echo "  (stop_panel.sh does not run pkill automatically)"
 fi

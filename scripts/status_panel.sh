@@ -8,49 +8,63 @@ cd "$PROJECT_ROOT"
 
 SESSION_NAME="jaga-panel"
 
-if command -v tmux >/dev/null 2>&1 && tmux has-session -t "$SESSION_NAME" 2>/dev/null; then
-  echo "tmux: running"
-else
-  echo "tmux: not running"
-fi
-
-if command -v ss >/dev/null 2>&1; then
-  if ss -ltn 2>/dev/null | grep -qE ':8080(\s|$)'; then
-    echo "port 8080: listening"
-  else
-    echo "port 8080: not listening"
+# 1. tmux session check
+TMUX_EXISTS="no"
+if command -v tmux >/dev/null 2>&1; then
+  if tmux has-session -t "$SESSION_NAME" 2>/dev/null; then
+    TMUX_EXISTS="yes"
   fi
-elif command -v lsof >/dev/null 2>&1; then
+fi
+echo "tmux session ($SESSION_NAME) exists: $TMUX_EXISTS"
+
+# 2. Port check
+PORT_LISTENING="no"
+if command -v lsof >/dev/null 2>&1; then
   if lsof -iTCP:8080 -sTCP:LISTEN -t >/dev/null 2>&1; then
-    echo "port 8080: listening"
-  else
-    echo "port 8080: not listening"
+    PORT_LISTENING="yes"
   fi
-else
-  echo "port 8080: unknown (install ss or lsof)"
+elif command -v ss >/dev/null 2>&1; then
+  if ss -ltn 2>/dev/null | grep -qE ':8080(\s|$)'; then
+    PORT_LISTENING="yes"
+  fi
 fi
+echo "port 8080 listening: $PORT_LISTENING"
 
+# 3. Current git hash
+GIT_HASH="unknown"
+if git rev-parse --git-dir >/dev/null 2>&1; then
+  GIT_HASH="$(git rev-parse HEAD 2>/dev/null || echo "unknown")"
+fi
+echo "git commit hash: $GIT_HASH"
+
+# 4. .env present or missing
+ENV_PRESENT="missing"
 if [ -f .env ]; then
-  echo ".env: present"
-  set -a
+  ENV_PRESENT="present"
+fi
+echo ".env: $ENV_PRESENT"
+
+# 5. GEMINI_API_KEY configured or missing
+GEMINI_KEY_STATUS="missing"
+# Source .env safely without crash on unset variables
+if [ -f .env ]; then
+  set +u
   # shellcheck disable=SC1091
-  source .env
-  set +a
-else
-  echo ".env: missing"
+  source .env 2>/dev/null || true
+  set -u
 fi
 
 if [ -n "${GEMINI_API_KEY:-}" ]; then
-  echo "GEMINI_API_KEY: configured"
-else
-  echo "GEMINI_API_KEY: missing"
+  GEMINI_KEY_STATUS="configured"
 fi
+echo "GEMINI_API_KEY: $GEMINI_KEY_STATUS"
 
+# 6. YouTube cookies present or missing
+COOKIE_STATUS="missing"
 if [ -f secrets/youtube-cookies.txt ] && [ -s secrets/youtube-cookies.txt ]; then
-  echo "youtube cookies: present"
-else
-  echo "youtube cookies: missing"
+  COOKIE_STATUS="present"
 fi
+echo "youtube cookies: $COOKIE_STATUS"
 
 echo
 echo "--- last 30 lines of logs/panel.log ---"
