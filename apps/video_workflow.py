@@ -520,17 +520,16 @@ def script_args_for_step(
     force: bool = False,
 ) -> tuple[str, list[str]]:
     if step == "subtitles":
-        args = ["download_subtitles.py", "--video-id", video_id]
+        args = ["download_subtitles.py", f"--video-id={video_id}"]
         if force:
             args.append("--force")
         return "Download subtitles", args
     if step == "parsed":
-        return "Parse VTT", ["parse_vtt.py", "--video-id", video_id]
+        return "Parse VTT", ["parse_vtt.py", f"--video-id={video_id}"]
     if step == "segmented":
         return "Fast segment", [
             "segment_transcript.py",
-            "--video-id",
-            video_id,
+            f"--video-id={video_id}",
             "--only-matching-cues",
             "--match-window-seconds",
             "60",
@@ -541,8 +540,7 @@ def script_args_for_step(
     if step == "claims":
         return "Extract Gemini", [
             "extract_claims.py",
-            "--video-id",
-            video_id,
+            f"--video-id={video_id}",
             "--limit",
             "10",
             "--provider",
@@ -1063,3 +1061,50 @@ def segment_summary_from_stdout(stdout: str) -> dict[str, Any]:
             "No watch-term hits in subtitles. Try full segment or manual around-time segment."
         )
     return summary
+
+
+def is_upcoming_or_live(video: dict[str, Any]) -> bool:
+    """Check if the video is currently upcoming, live, or recently ended waiting for subtitles."""
+    from datetime import datetime, timezone
+    
+    live_status = video.get("live_status") or ""
+    scheduled_start = video.get("scheduled_start") or ""
+    ts = video.get("transcript_status") or "not_started"
+    skip_reason = video.get("skip_reason") or ""
+    
+    # 1. live_status is upcoming
+    if live_status == "upcoming":
+        return True
+        
+    # 2. scheduled_start is in the future
+    if scheduled_start:
+        try:
+            val = scheduled_start.replace("Z", "+00:00") if "Z" in scheduled_start else scheduled_start
+            dt = datetime.fromisoformat(val)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            if dt > datetime.now(timezone.utc):
+                return True
+        except Exception:
+            pass
+            
+    # 3. live_status is live (and subtitles not ready yet)
+    if live_status in ("live", "is_live"):
+        if ts not in ("downloaded", "parsed", "segmented"):
+            return True
+            
+    # 4. download_deferred due to live event not started or live chat
+    if ts == "download_deferred" and skip_reason in ("live_event_not_started", "only_live_chat_or_subtitles_not_ready"):
+        return True
+        
+    # 5. skipped due to live chat or subtitles not ready (and subtitles not ready yet)
+    if skip_reason == "only_live_chat_or_subtitles_not_ready":
+        if ts not in ("downloaded", "parsed", "segmented"):
+            return True
+            
+    # 6. recently ended (was_live, post_live) and subtitles not ready yet
+    if live_status in ("was_live", "post_live"):
+        if ts not in ("downloaded", "parsed", "segmented"):
+            return True
+            
+    return False

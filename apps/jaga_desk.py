@@ -72,6 +72,7 @@ from video_workflow import (  # noqa: E402
     youtube_timestamp_url,
     finish_job,
     ACTIVE_JOBS,
+    is_upcoming_or_live,
 )
 
 # ---------------------------------------------------------------------------
@@ -453,6 +454,7 @@ DEFAULT_VIDEO_FILTERS: dict[str, Any] = {
     "only_jaga": False,
     "only_claims": False,
     "added_today": False,
+    "show_upcoming_live": False,
 }
 DEFAULT_CLAIMS_FILTERS: dict[str, Any] = {
     "action": "all",
@@ -1453,6 +1455,7 @@ def fetch_videos(
     published_after: str,
     published_before: str,
     added_today: bool,
+    show_upcoming_live: bool = False,
 ) -> list[dict[str, Any]]:
     sql = _video_aggregate_select() + " WHERE 1=1"
     params: list[Any] = []
@@ -1515,9 +1518,15 @@ def fetch_videos(
     params.append(VIDEOS_LIMIT)
     conn = connect_db()
     try:
-        return [dict(row) for row in conn.execute(sql, params).fetchall()]
+        rows = [dict(row) for row in conn.execute(sql, params).fetchall()]
     finally:
         conn.close()
+
+    is_manual_search = bool(search.strip())
+    if not show_upcoming_live and not is_manual_search:
+        rows = [v for v in rows if not is_upcoming_or_live(v)]
+        
+    return rows
 
 
 def fetch_video_by_id(video_id: str) -> dict[str, Any] | None:
@@ -2216,8 +2225,7 @@ def open_manual_segment_dialog(ctx: AppContext, video: dict[str, Any]) -> None:
 
         def _base_args() -> list[str]:
             return [
-                "--video-id",
-                video_id,
+                f"--video-id={video_id}",
                 "--timestamp",
                 (timestamp_in.value or "").strip(),
                 "--window-before",
@@ -3867,6 +3875,7 @@ def build_videos_tab(ctx: AppContext) -> None:
         saved_filters["published_before"] = pub_before_in.value or ""
         saved_filters["only_jaga"] = bool(jaga_cb.value)
         saved_filters["only_claims"] = bool(claims_cb.value)
+        saved_filters["show_upcoming_live"] = bool(upcoming_cb.value)
 
     def _filter_kwargs() -> dict[str, Any]:
         added_today = filter_flags.pop("added_today", False)
@@ -3888,6 +3897,7 @@ def build_videos_tab(ctx: AppContext) -> None:
             "published_after": pub_after_in.value or saved_filters.get("published_after", ""),
             "published_before": pub_before_in.value or saved_filters.get("published_before", ""),
             "added_today": added_today,
+            "show_upcoming_live": bool(upcoming_cb.value),
         }
 
     @ui.refreshable
@@ -3964,6 +3974,7 @@ def build_videos_tab(ctx: AppContext) -> None:
             pub_before_in.set_value(saved_filters.get("published_before", ""))
             jaga_cb = ui.checkbox("Tylko Jaga", value=bool(saved_filters.get("only_jaga")))
             claims_cb = ui.checkbox("Tylko claims", value=bool(saved_filters.get("only_claims")))
+            upcoming_cb = ui.checkbox("Show upcoming/live", value=bool(saved_filters.get("show_upcoming_live", False)))
             ui.button(
                 "Odśwież",
                 icon="refresh",
@@ -3972,7 +3983,7 @@ def build_videos_tab(ctx: AppContext) -> None:
 
         for widget in (
             ch_sel, sk_sel, ts_sel, vs_sel, wf_sel,
-            search_in, pub_after_in, pub_before_in, jaga_cb, claims_cb,
+            search_in, pub_after_in, pub_before_in, jaga_cb, claims_cb, upcoming_cb,
         ):
             widget.on_value_change(lambda _e: _persist_filters())
 
@@ -4064,6 +4075,8 @@ def build_videos_tab(ctx: AppContext) -> None:
         last_status = (last_job or {}).get("status") or "—"
         gemini_ok = is_gemini_configured()
         gemini_claims_blocked = not gemini_ok and next_label == "claims"
+        state_info = classify_video_state(video)
+        state_val = state_info["state"]
 
         with ui.card().classes(card_classes):
             with ui.row().classes("w-full justify-between gap-2 flex-wrap items-start"):
@@ -4076,7 +4089,15 @@ def build_videos_tab(ctx: AppContext) -> None:
                     with ui.row().classes("jd-video-header-badges"):
                         _render_status_chip(vs_label, vs_css)
                         _render_status_chip(ts_label, ts_css)
-                        if paused and not editorial_locked and ts != "download_deferred":
+                        
+                        if state_val == "upcoming_stream":
+                            _render_status_chip("Upcoming", "jd-ts-deferred")
+                        elif state_val == "live_now":
+                            _render_status_chip("Live now", "jd-ts-not_started")
+                        elif state_val in ("recently_ended_waiting_for_captions", "only_live_chat_or_subtitles_not_ready"):
+                            _render_status_chip("Waiting for subtitles", "jd-ts-deferred")
+                        
+                        if paused and not editorial_locked and ts != "download_deferred" and state_val not in ("upcoming_stream", "live_now", "recently_ended_waiting_for_captions", "only_live_chat_or_subtitles_not_ready"):
                             _render_status_chip("Wstrzymane", "jd-ts-deferred")
                         if ts.endswith("_error") or ts in ("error", "no_transcript"):
                             _render_status_chip("Uwaga", "jd-ts-error")
@@ -4090,10 +4111,16 @@ def build_videos_tab(ctx: AppContext) -> None:
 
             _render_workflow_stepper(step_statuses, step_labels)
 
+            if is_upcoming_or_live(video) and not editorial_locked:
+                with ui.row().classes("jd-deferred-banner w-full items-center justify-between flex-wrap bg-amber-50 border border-amber-200 text-amber-900 rounded p-2 mb-2"):
+                    with ui.column().classes("gap-0"):
+                        ui.label(f"⚠️ {state_info['label']}").classes("font-bold text-amber-950 text-sm")
+                        ui.label(state_info["description"]).classes("text-xs")
+
             if editorial_locked:
                 ui.label(EDITORIAL_STATUS_MESSAGES[editorial]).classes("jd-editorial-banner")
 
-            if deferred_info and not editorial_locked:
+            if deferred_info and not editorial_locked and not is_upcoming_or_live(video):
                 with ui.row().classes("jd-deferred-banner w-full items-center justify-between flex-wrap"):
                     with ui.column().classes("gap-0"):
                         ui.label("Wstrzymane / Deferred").classes("font-bold")
