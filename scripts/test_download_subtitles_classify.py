@@ -48,7 +48,7 @@ def test_classify_deferred_for_live_chat() -> None:
     video = {"title": "Match live", "url": "https://youtu.be/x", "source_kind": "streams"}
     out = "Available subtitles:\nEnglish - live_chat json"
     status, reason, diag = classify_missing_vtt(video, out)
-    assert status == "download_deferred"
+    assert status == "only_live_chat_or_subtitles_not_ready"
     assert reason == SKIP_REASON_DEFERRED_SUBS
     assert diag
 
@@ -81,7 +81,7 @@ def test_classify_using_metadata() -> None:
 
     # 2. Live
     status, reason, diag = classify_missing_vtt(video, "", {"live_status": "live"})
-    assert status == "download_deferred"
+    assert status == "only_live_chat_or_subtitles_not_ready"
     assert reason == SKIP_REASON_DEFERRED_SUBS
     assert "live" in diag.lower()
 
@@ -196,7 +196,7 @@ def test_was_live_diagnostics() -> None:
     video = {"title": "Testing metadata", "source_kind": "videos"}
     
     status, reason, diag = classify_missing_vtt(video, "", {"live_status": "was_live"})
-    assert status == "download_deferred"
+    assert status == "post_live_captions_not_visible_to_ytdlp"
     assert reason == "post_live_captions_not_visible_to_ytdlp"
     assert "currently live" not in diag
     # was_live + no subtitles -> diagnostic explicitly mentions the stream has ended / captions are unavailable
@@ -209,7 +209,7 @@ def test_was_live_diagnostics() -> None:
         "live_status": "was_live",
         "subtitles": {"live_chat": [{"url": "http://chat"}]}
     })
-    assert status == "download_deferred"
+    assert status == "only_live_chat_or_subtitles_not_ready"
     assert reason == "post_live_only_live_chat"
     assert "Only live chat is available" in diag
     
@@ -217,13 +217,13 @@ def test_was_live_diagnostics() -> None:
     status, reason, diag = classify_missing_vtt(video, "Available subtitles:\nEnglish - live_chat json", {
         "live_status": "was_live"
     })
-    assert status == "download_deferred"
+    assert status == "only_live_chat_or_subtitles_not_ready"
     assert reason == "post_live_only_live_chat"
     assert "Only live chat is available" in diag
 
     # 3. is_live=True -> correctly triggers the current live diagnostic
     status, reason, diag = classify_missing_vtt(video, "", {"is_live": True})
-    assert status == "download_deferred"
+    assert status == "only_live_chat_or_subtitles_not_ready"
     assert reason == SKIP_REASON_DEFERRED_SUBS
     assert "currently live" in diag
 

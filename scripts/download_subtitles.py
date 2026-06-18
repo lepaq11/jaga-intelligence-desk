@@ -481,13 +481,13 @@ def classify_missing_vtt(
         
         if has_live_chat and not has_other_subs:
             return (
-                "download_deferred",
+                "only_live_chat_or_subtitles_not_ready",
                 "post_live_only_live_chat",
                 "Stream has ended. Only live chat is available (no downloadable captions/subtitles).",
             )
             
         return (
-            "download_deferred",
+            "post_live_captions_not_visible_to_ytdlp",
             "post_live_captions_not_visible_to_ytdlp",
             "Stream has ended, but yt-dlp does not currently see captions/subtitles. YouTube may still be processing captions, or a PO token/newer yt-dlp may be required.",
         )
@@ -503,7 +503,7 @@ def classify_missing_vtt(
         
     if is_live:
         return (
-            "download_deferred",
+            "only_live_chat_or_subtitles_not_ready",
             SKIP_REASON_DEFERRED_SUBS,
             "Program is currently live. Captions/transcript may be unavailable until after the stream ends.",
         )
@@ -713,7 +713,7 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
             logger.info("Preflight: Video %s is upcoming. Deferring download. (%s)", video_id, diag)
 
         elif is_live:
-            status = "download_deferred"
+            status = "only_live_chat_or_subtitles_not_ready"
             skip_reason = SKIP_REASON_DEFERRED_SUBS
             subtitle_diagnostic = "Program is currently live. Captions/transcript may be unavailable until after the stream ends."
             raw_subtitles_status = skip_reason
@@ -854,11 +854,11 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
             output_to_check += meta_output
         payload["missing_po_token_warning"] = "po token" in output_to_check.lower()
 
-    if status == "download_deferred":
+    if status in ("download_deferred", "waiting_for_post_live_captions", "post_live_captions_not_visible_to_ytdlp", "only_live_chat_or_subtitles_not_ready"):
         payload["status"] = "deferred"
         payload["downloaded_files"] = []
         payload["transcript_path"] = None
-    if status in ("download_deferred", "no_transcript"):
+    if status in ("download_deferred", "waiting_for_post_live_captions", "post_live_captions_not_visible_to_ytdlp", "only_live_chat_or_subtitles_not_ready", "no_transcript"):
         payload["downloaded_files"] = []
         payload["transcript_path"] = None
         if skip_reason:
@@ -889,7 +889,7 @@ def build_summary(
             r["transcript_status"] in ("error", "download_error") for r in results
         ),
         "deferred_count": sum(
-            r["transcript_status"] == "download_deferred" for r in results
+            r["transcript_status"] in ("download_deferred", "waiting_for_post_live_captions", "post_live_captions_not_visible_to_ytdlp", "only_live_chat_or_subtitles_not_ready") for r in results
         ),
         "cookies_used": cookies_used,
         "remote_components_enabled": True,
@@ -912,7 +912,7 @@ def build_summary(
             summary["subtitle_diagnostic"] = first.get("subtitle_diagnostic")
         if first.get("raw_subtitles_status"):
             summary["raw_subtitles_status"] = first.get("raw_subtitles_status")
-        if first.get("transcript_status") in ("download_deferred", "no_transcript"):
+        if first.get("transcript_status") in ("download_deferred", "waiting_for_post_live_captions", "post_live_captions_not_visible_to_ytdlp", "only_live_chat_or_subtitles_not_ready", "no_transcript"):
             summary["transcript_path"] = None
             summary["downloaded_files"] = []
     return summary

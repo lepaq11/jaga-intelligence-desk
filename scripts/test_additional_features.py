@@ -316,6 +316,54 @@ def test_upcoming_video_filtering() -> None:
             pass
 
 
+def test_retry_and_resume_features() -> None:
+    from video_workflow import DEFERRED_TRANSCRIPT_STATUSES, get_deferred_ui, is_workflow_paused, script_args_for_step, classify_video_state, determine_next_step
+    
+    # 1. Test deferred statuses map to retry/resume action
+    for status in ("download_deferred", "waiting_for_post_live_captions", "post_live_captions_not_visible_to_ytdlp", "only_live_chat_or_subtitles_not_ready"):
+        assert status in DEFERRED_TRANSCRIPT_STATUSES
+        step, resume_status, label = DEFERRED_TRANSCRIPT_STATUSES[status]
+        assert step == "subtitles"
+        assert resume_status == "not_started"
+        assert "Resume / retry" in label or "retry" in label.lower() or "Retry" in label
+
+    # 2. Test get_deferred_ui returns the expected structure for them
+    for status in ("download_deferred", "waiting_for_post_live_captions", "post_live_captions_not_visible_to_ytdlp", "only_live_chat_or_subtitles_not_ready"):
+        vid = {"video_id": "test1", "transcript_status": status}
+        ui_info = get_deferred_ui(vid)
+        assert ui_info is not None
+        assert ui_info["kind"] == "transcript"
+        assert ui_info["transcript_status"] == status
+        assert ui_info["step"] == "subtitles"
+        assert "Resume / retry" in ui_info["label"] or "retry" in ui_info["label"].lower() or "Retry" in ui_info["label"]
+
+    # 3. Test retry command uses equal-style --video-id=<id> and --force
+    label, args = script_args_for_step("some-id", "subtitles", force=True)
+    assert args == ["download_subtitles.py", "--video-id=some-id", "--force"]
+
+    # 4. Test was_live/deferred card does not show "Program is currently live" in description
+    for status in ("waiting_for_post_live_captions", "post_live_captions_not_visible_to_ytdlp", "only_live_chat_or_subtitles_not_ready"):
+        video_was_live = {
+            "video_id": "was_live_test",
+            "live_status": "was_live",
+            "transcript_status": status,
+            "skip_reason": status,
+            "subtitle_diagnostic": "Program is currently live. Captions/transcript may be unavailable until after the stream ends.",
+        }
+        state_info = classify_video_state(video_was_live)
+        assert "currently live" not in state_info["description"]
+        assert "Stream recently ended" in state_info["description"] or "Stream has ended" in state_info["description"]
+
+    # 5. After retry finishes (status becomes downloaded), next step is parsed
+    video_retried = {
+        "video_id": "retried_ok",
+        "transcript_status": "downloaded",
+    }
+    step_key, args, info = determine_next_step(video_retried)
+    assert step_key == "parsed"
+    assert args == ["parse_vtt.py", "--video-id=retried_ok"]
+
+
 def main() -> int:
     test_warsaw_time_formatting()
     test_generic_terms_downranking()
@@ -324,6 +372,7 @@ def main() -> int:
     test_stale_job_detection()
     test_dash_prefixed_video_id_command()
     test_upcoming_video_filtering()
+    test_retry_and_resume_features()
     print("ALL usability tests passed successfully!")
     return 0
 

@@ -304,6 +304,9 @@ TRANSCRIPT_STATUS_CHIP: dict[str, tuple[str, str]] = {
     "parse_error": ("Błąd parsowania", "jd-ts-error"),
     "segment_error": ("Błąd segmentacji", "jd-ts-error"),
     "download_deferred": ("Zaplanowane / poczekaj", "jd-ts-deferred"),
+    "waiting_for_post_live_captions": ("Oczekiwanie na napisy", "jd-ts-deferred"),
+    "post_live_captions_not_visible_to_ytdlp": ("Niewidoczne dla yt-dlp", "jd-ts-deferred"),
+    "only_live_chat_or_subtitles_not_ready": ("Napisy niegotowe", "jd-ts-deferred"),
     "parse_deferred": ("Wstrzymane", "jd-ts-deferred"),
     "segment_deferred": ("Wstrzymane", "jd-ts-deferred"),
 }
@@ -1497,7 +1500,7 @@ def fetch_videos(
         having_parts.append("pending_claim_segments > 0")
     if workflow_state == "deferred":
         having_parts.append(
-            "(v.transcript_status IN ('download_deferred', 'parse_deferred', 'segment_deferred') "
+            "(v.transcript_status IN ('download_deferred', 'waiting_for_post_live_captions', 'post_live_captions_not_visible_to_ytdlp', 'only_live_chat_or_subtitles_not_ready', 'parse_deferred', 'segment_deferred') "
             "OR deferred_claim_segments > 0)"
         )
     if workflow_state == "error":
@@ -4116,7 +4119,7 @@ def build_videos_tab(ctx: AppContext) -> None:
                             "post_live_subtitles_unavailable",
                             "post_live_captions_not_visible_to_ytdlp"
                         )
-                        if paused and not editorial_locked and ts != "download_deferred" and state_val not in deferred_states:
+                        if paused and not editorial_locked and ts not in ("download_deferred", "waiting_for_post_live_captions", "post_live_captions_not_visible_to_ytdlp", "only_live_chat_or_subtitles_not_ready") and state_val not in deferred_states:
                             _render_status_chip("Wstrzymane", "jd-ts-deferred")
                         if ts.endswith("_error") or ts in ("error", "no_transcript"):
                             _render_status_chip("Uwaga", "jd-ts-error")
@@ -4135,6 +4138,11 @@ def build_videos_tab(ctx: AppContext) -> None:
                     with ui.column().classes("gap-0"):
                         ui.label(f"⚠️ {state_info['label']}").classes("font-bold text-amber-950 text-sm")
                         ui.label(state_info["description"]).classes("text-xs")
+                    if deferred_info and ts in ("download_deferred", "waiting_for_post_live_captions", "post_live_captions_not_visible_to_ytdlp", "only_live_chat_or_subtitles_not_ready"):
+                        ui.button(
+                            deferred_info["label"],
+                            on_click=lambda v=vid, d=deferred_info: _resume_workflow(v, d),
+                        ).props("dense color=amber")
 
             if editorial_locked:
                 ui.label(EDITORIAL_STATUS_MESSAGES[editorial]).classes("jd-editorial-banner")
@@ -4261,9 +4269,29 @@ def build_videos_tab(ctx: AppContext) -> None:
                     icon="play_arrow",
                     on_click=_next_step_handler(),
                 ).props(run_props)
+                
+                if ts in ("download_deferred", "waiting_for_post_live_captions", "post_live_captions_not_visible_to_ytdlp", "only_live_chat_or_subtitles_not_ready") and not editorial_locked:
+                    def _make_retry_cb(v_id=vid):
+                        async def _retry():
+                            await run_video_step(
+                                ctx,
+                                v_id,
+                                "subtitles",
+                                ["download_subtitles.py", f"--video-id={v_id}", "--force"],
+                                "Retry subtitles"
+                            )
+                        return _retry
+                    ui.button(
+                        "Resume / retry subtitles",
+                        icon="refresh",
+                        on_click=_make_retry_cb(),
+                    ).props("outline dense color=amber")
 
             if paused and not editorial_locked:
-                ui.label("Run next step wymaga Resume.").classes("text-xs text-amber-700 mt-1")
+                if ts in ("download_deferred", "waiting_for_post_live_captions", "post_live_captions_not_visible_to_ytdlp", "only_live_chat_or_subtitles_not_ready"):
+                    ui.label("Run next step wymaga Resume / retry subtitles.").classes("text-xs text-amber-700 mt-1")
+                else:
+                    ui.label("Run next step wymaga Resume.").classes("text-xs text-amber-700 mt-1")
             if gemini_claims_blocked and not editorial_locked:
                 ui.label(GEMINI_MISSING_MESSAGE).classes("text-xs text-amber-700 mt-1")
 
@@ -4330,11 +4358,22 @@ def build_videos_tab(ctx: AppContext) -> None:
     def _resume_workflow(video_id: str, info: dict[str, Any]) -> None:
         try:
             if info.get("kind") == "transcript":
-                resume_transcript_workflow(video_id, info["resume_status"])
-                ui.notify(
-                    f"{video_id}: transcript_status → {info['resume_status']}",
-                    type="positive",
-                )
+                if info.get("transcript_status") in ("download_deferred", "waiting_for_post_live_captions", "post_live_captions_not_visible_to_ytdlp", "only_live_chat_or_subtitles_not_ready"):
+                    async def _run():
+                        await run_video_step(
+                            ctx,
+                            video_id,
+                            "subtitles",
+                            ["download_subtitles.py", f"--video-id={video_id}", "--force"],
+                            "Retry subtitles"
+                        )
+                    asyncio.create_task(_run())
+                else:
+                    resume_transcript_workflow(video_id, info["resume_status"])
+                    ui.notify(
+                        f"{video_id}: transcript_status → {info['resume_status']}",
+                        type="positive",
+                    )
             else:
                 count = resume_claims_workflow(video_id)
                 ui.notify(
