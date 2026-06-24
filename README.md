@@ -971,6 +971,51 @@ Added today, Needs action, …).
 
 Edycja szablonu w `config/prompts/extract_claims.md` (używany przez `extract_claims.py`).
 Zmiany zapisują się do pliku; skrypt ładuje prompt z tego pliku przy każdym wywołaniu.
+## Media assets / Google Drive upload
+
+**Ostrzeżenie:** Wygenerowane klipy są prywatnym archiwum redakcyjnym / roboczym. Nie publikuj ich automatycznie publicznie bez weryfikacji praw autorskich.
+
+Nowy etap pipeline pozwala na automatyczne tworzenie krótkich klipów MP4 z wybranymi claimami oraz eksportowanie ich (wraz z danymi JSON/CSV/MD) na prywatny dysk Google Drive.
+
+### Wymagania systemowe
+Do poprawnego działania na VM upewnij się, że masz zainstalowane:
+- `yt-dlp` (w środowisku Pythona)
+- `ffmpeg` (systemowy pakiet Linux: `sudo apt install ffmpeg`)
+
+### Zmienne środowiskowe (.env)
+```env
+GOOGLE_SERVICE_ACCOUNT_JSON=secrets/google-service-account.json
+GOOGLE_DRIVE_CLAIMS_FOLDER_ID=your_claims_folder_id
+GOOGLE_DRIVE_CLIPS_FOLDER_ID=your_clips_folder_id
+```
+
+### Konfiguracja Google Drive
+1. Utwórz Service Account w Google Cloud Console.
+2. Wygeneruj klucz JSON i zapisz go jako `secrets/google-service-account.json`. (Katalog `secrets/` jest ignorowany przez git).
+3. Na swoim koncie Google Drive utwórz dwa foldery (np. "Jaga Claims" i "Jaga Clips").
+4. **Udostępnij oba foldery** na adres e-mail wygenerowanego Service Accounta z uprawnieniami edytora.
+5. Skopiuj ID folderów z URL do zmiennych `.env`.
+
+### Użycie CLI na VM
+
+**Tworzenie klipów (bez uploadu):**
+```bash
+python scripts/create_claim_clip.py --claim-id 123 --max-size-mb 10
+```
+
+**Eksportowanie assetów i upload na Drive:**
+```bash
+python scripts/export_claim_assets.py --limit 10
+python scripts/upload_assets_to_drive.py --pending
+```
+
+**Pełny pipeline (tworzenie, eksport, upload):**
+Poniższa komenda wykonuje cały workflow dla claimów o `status=tweet_candidate`:
+```bash
+python scripts/process_claim_media.py --status tweet_candidate --limit 5 --max-size-mb 10
+```
+
+> **TODO:** W przyszłości zostanie to zintegrowane w panelu NiceGUI `apps/jaga_desk.py`, aby pokazywać status assetów, wielkość pliku i przyciski do uploadu.
 
 ## Uruchomienie z n8n (Execute Command)
 

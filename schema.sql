@@ -188,3 +188,26 @@ CREATE TABLE IF NOT EXISTS article_draft_claims (
 
 CREATE INDEX IF NOT EXISTS idx_article_draft_claims_claim_id
 ON article_draft_claims(claim_id);
+
+CREATE TABLE IF NOT EXISTS claim_assets (
+    asset_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    claim_id        INTEGER NOT NULL,
+    video_id        TEXT NOT NULL,
+    asset_type      TEXT NOT NULL,
+    local_path      TEXT,
+    file_size_bytes INTEGER,
+    drive_file_id   TEXT,
+    drive_url       TEXT,
+    drive_folder_id TEXT,
+    status          TEXT DEFAULT 'pending',
+    error_message   TEXT,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT,
+    FOREIGN KEY (claim_id) REFERENCES transcript_claims(claim_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_claim_assets_claim_id
+ON claim_assets(claim_id);
+
+CREATE INDEX IF NOT EXISTS idx_claim_assets_status
+ON claim_assets(status);
