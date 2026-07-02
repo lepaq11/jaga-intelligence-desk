@@ -8,3 +8,5 @@ beautifulsoup4==4.12.3
 lxml_html_clean>=0.4.0
 google-api-python-client
 google-auth
+google-auth-oauthlib
+google-auth-httplib2

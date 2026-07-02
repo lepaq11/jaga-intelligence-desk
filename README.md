@@ -984,17 +984,35 @@ Do poprawnego działania na VM upewnij się, że masz zainstalowane:
 
 ### Zmienne środowiskowe (.env)
 ```env
+# Wybierz tryb autoryzacji: 'service_account' (dla Shared Drive) lub 'oauth' (dla prywatnego Gmaila)
+GOOGLE_DRIVE_AUTH_MODE=oauth
+
+# Konfiguracja dla trybu 'service_account'
 GOOGLE_SERVICE_ACCOUNT_JSON=secrets/google-service-account.json
+
+# Konfiguracja dla trybu 'oauth'
+GOOGLE_OAUTH_CLIENT_JSON=secrets/google-oauth-client.json
+GOOGLE_DRIVE_TOKEN_JSON=secrets/google-drive-token.json
+
+# ID folderów (wynikowe katalogi)
 GOOGLE_DRIVE_CLAIMS_FOLDER_ID=your_claims_folder_id
 GOOGLE_DRIVE_CLIPS_FOLDER_ID=your_clips_folder_id
 ```
 
-### Konfiguracja Google Drive
+### Konfiguracja Google Drive (Service Account / Shared Drives)
 1. Utwórz Service Account w Google Cloud Console.
 2. Wygeneruj klucz JSON i zapisz go jako `secrets/google-service-account.json`. (Katalog `secrets/` jest ignorowany przez git).
 3. Na swoim koncie Google Drive utwórz dwa foldery (np. "Jaga Claims" i "Jaga Clips").
 4. **Udostępnij oba foldery** na adres e-mail wygenerowanego Service Accounta z uprawnieniami edytora.
 5. Skopiuj ID folderów z URL do zmiennych `.env`.
+*Uwaga:* Zwykłe konta "My Drive" mogą zgłosić błąd Storage Quota dla kont typu Service Account. Używaj Service Accountów z dyskami współdzielonymi lub użyj logowania OAuth (niżej).
+
+### Google Drive OAuth upload for personal Gmail
+1. Ustaw w `.env`: `GOOGLE_DRIVE_AUTH_MODE=oauth`.
+2. Pobierz "OAuth client ID" typu "Desktop app" z Google Cloud Console jako JSON i zapisz go do `secrets/google-oauth-client.json`.
+3. Przy pierwszym uruchomieniu uploadu na VM (`python scripts/upload_assets_to_drive.py --pending`), skrypt poprosi o otwarcie linku autoryzacyjnego w przeglądarce i przekieruje token.
+4. (Opcjonalnie) Jeśli pracujesz na VM przez SSH i nie masz lokalnej przeglądarki, przekieruj lokalny port w trakcie logowania za pomocą komendy `ssh -L 8080:localhost:8080 user@vm_ip`.
+5. Po sukcesie token automatycznie zapisze się w `secrets/google-drive-token.json`. Kolejne wywołania nie będą już prosić o autoryzację.
 
 ### Użycie CLI na VM
 

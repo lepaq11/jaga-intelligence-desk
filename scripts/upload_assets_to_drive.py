@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Upload assets to Google Drive using a Service Account."""
+"""Upload assets to Google Drive using a Service Account or OAuth user credentials."""
 from __future__ import annotations
 
 import argparse
@@ -18,6 +18,9 @@ from common import PROJECT_ROOT, connect_db, setup_logging
 # Attempt to import google auth libraries
 try:
     from google.oauth2 import service_account
+    from google.oauth2.credentials import Credentials
+    from google.auth.transport.requests import Request
+    from google_auth_oauthlib.flow import InstalledAppFlow
     from googleapiclient.discovery import build
     from googleapiclient.http import MediaFileUpload
     GOOGLE_API_AVAILABLE = True
@@ -26,6 +29,8 @@ except ImportError:
 
 logger = setup_logging("upload_assets")
 load_dotenv()
+
+SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Upload claim assets to Google Drive.")
@@ -39,10 +44,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-json", action="store_true", help="Output JSON summary.", default=True)
     return parser.parse_args(argv)
 
-def get_drive_service():
-    if not GOOGLE_API_AVAILABLE:
-        raise RuntimeError("Google API clients not installed. Please pip install google-api-python-client google-auth")
-    
+def get_drive_service_service_account():
     cred_path = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON") or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
     if not cred_path:
         raise ValueError("Missing GOOGLE_SERVICE_ACCOUNT_JSON or GOOGLE_APPLICATION_CREDENTIALS in .env")
@@ -55,9 +57,54 @@ def get_drive_service():
         raise FileNotFoundError(f"Credentials file not found at {cred_path}")
 
     creds = service_account.Credentials.from_service_account_file(
-        str(cred_path), scopes=["https://www.googleapis.com/auth/drive.file"]
+        str(cred_path), scopes=SCOPES
     )
     return build("drive", "v3", credentials=creds)
+
+def get_drive_service_oauth():
+    creds = None
+    token_path = os.environ.get("GOOGLE_DRIVE_TOKEN_JSON", "secrets/google-drive-token.json")
+    client_path = os.environ.get("GOOGLE_OAUTH_CLIENT_JSON", "secrets/google-oauth-client.json")
+    
+    token_file = Path(token_path)
+    if not token_file.is_absolute():
+        token_file = PROJECT_ROOT / token_file
+        
+    client_file = Path(client_path)
+    if not client_file.is_absolute():
+        client_file = PROJECT_ROOT / client_file
+    
+    if token_file.exists():
+        creds = Credentials.from_authorized_user_file(str(token_file), SCOPES)
+        
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            if not client_file.exists():
+                raise FileNotFoundError(f"OAuth client file not found: {client_file}")
+            flow = InstalledAppFlow.from_client_secrets_file(str(client_file), SCOPES)
+            print("Starting OAuth flow. If running on a VM over SSH, forward the port 8080 locally:", file=sys.stderr)
+            print("ssh -L 8080:localhost:8080 user@host", file=sys.stderr)
+            print("Or just open the URL provided below.", file=sys.stderr)
+            creds = flow.run_local_server(port=8080, open_browser=False)
+            
+        token_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(token_file, "w") as token:
+            token.write(creds.to_json())
+            
+    return build("drive", "v3", credentials=creds)
+
+def get_drive_service():
+    if not GOOGLE_API_AVAILABLE:
+        raise RuntimeError("Google API clients not installed. Please pip install google-api-python-client google-auth google-auth-oauthlib")
+    
+    auth_mode = os.environ.get("GOOGLE_DRIVE_AUTH_MODE", "service_account").strip().lower()
+    
+    if auth_mode == "oauth":
+        return get_drive_service_oauth()
+    else:
+        return get_drive_service_service_account()
 
 def upload_file(service, local_path: Path, folder_id: str, dry_run: bool) -> dict:
     if not local_path.exists():
@@ -86,13 +133,24 @@ def upload_file(service, local_path: Path, folder_id: str, dry_run: bool) -> dic
         }
 
     media = MediaFileUpload(str(local_path), mimetype=mimetype, resumable=True)
-    file = service.files().create(
-        body=file_metadata,
-        media_body=media,
-        fields="id, webViewLink"
-    ).execute()
-    
-    return file
+    try:
+        file = service.files().create(
+            body=file_metadata,
+            media_body=media,
+            fields="id, webViewLink"
+        ).execute()
+        return file
+    except Exception as e:
+        err_str = str(e).lower()
+        if "storage quota" in err_str:
+            auth_mode = os.environ.get("GOOGLE_DRIVE_AUTH_MODE", "service_account").strip().lower()
+            if auth_mode == "service_account":
+                raise RuntimeError(
+                    "Google Drive API error: Service Accounts do not have storage quota on personal drives. "
+                    "Please leverage shared drives, or switch to OAuth delegation by setting "
+                    "GOOGLE_DRIVE_AUTH_MODE=oauth in .env and configuring OAuth credentials."
+                ) from e
+        raise e
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
@@ -100,7 +158,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         service = None
         if not args.dry_run or args.file:
-            # We only strictly require service if not dry run, but let's initialize it to check errors.
             service = get_drive_service()
     except Exception as e:
         logger.error(str(e))
