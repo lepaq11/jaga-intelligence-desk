@@ -67,6 +67,16 @@ def add_claim_filters(parser: argparse.ArgumentParser, default_limit: int = DEFA
         default=None,
         help="Filter by video_id (optional).",
     )
+    parser.add_argument(
+        "--all-claims",
+        action="store_true",
+        help="Process all claims regardless of status/action/min-score.",
+    )
+    parser.add_argument(
+        "--only-without-assets",
+        action="store_true",
+        help="Only process claims without existing assets.",
+    )
 
 
 def fetch_claims(args: argparse.Namespace) -> list[dict[str, Any]]:
@@ -98,24 +108,43 @@ def fetch_claims(args: argparse.Namespace) -> list[dict[str, Any]]:
             c.created_at
         FROM transcript_claims c
         LEFT JOIN videos v ON v.video_id = c.video_id
-        WHERE COALESCE(c.importance_score, 0) >= ?
+        WHERE 1=1
     """
-    params: list[Any] = [args.min_score]
+    params: list[Any] = []
 
-    if args.action != "all":
-        sql += " AND c.action = ?"
-        params.append(args.action)
+    claim_id = getattr(args, "claim_id", None)
+    if claim_id:
+        sql += " AND c.claim_id = ?"
+        params.append(claim_id)
+    else:
+        all_claims = getattr(args, "all_claims", False)
+        if not all_claims:
+            sql += " AND COALESCE(c.importance_score, 0) >= ?"
+            params.append(args.min_score)
 
-    if args.status != "all":
-        sql += " AND c.status = ?"
-        params.append(args.status)
+            if args.action != "all":
+                sql += " AND c.action = ?"
+                params.append(args.action)
 
-    if args.video_id:
-        sql += " AND c.video_id = ?"
-        params.append(args.video_id)
+            if args.status != "all":
+                sql += " AND c.status = ?"
+                params.append(args.status)
 
-    sql += " ORDER BY c.importance_score DESC, c.claim_id DESC LIMIT ?"
-    params.append(args.limit)
+        if args.video_id:
+            sql += " AND c.video_id = ?"
+            params.append(args.video_id)
+
+        only_without = getattr(args, "only_without_assets", False)
+        if only_without:
+            sql += """ AND NOT EXISTS (
+                SELECT 1 FROM claim_assets a 
+                WHERE a.claim_id = c.claim_id 
+                AND a.asset_type = 'clip_mp4' 
+                AND a.status IN ('created', 'uploaded', 'skipped_exists')
+            )"""
+
+        sql += " ORDER BY c.importance_score DESC, c.claim_id DESC LIMIT ?"
+        params.append(args.limit)
 
     conn = connect_db()
     try:

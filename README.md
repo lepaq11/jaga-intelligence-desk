@@ -1009,10 +1009,38 @@ python scripts/export_claim_assets.py --limit 10
 python scripts/upload_assets_to_drive.py --pending
 ```
 
-**Pełny pipeline (tworzenie, eksport, upload):**
-Poniższa komenda wykonuje cały workflow dla claimów o `status=tweet_candidate`:
+### Automatic claim media pipeline
+
+Skrypt `process_claim_media.py` jest głównym narzędziem automatyzującym pełen pipeline (eksport JSON/CSV, wycięcie klipu z limitowaniem rozmiaru do --max-size-mb, upload na Google Drive).
+
+Wspiera następujące parametry:
+- `--all-claims` – przetwarza wszystkie claimy z bazy, niezależnie od filtrów status/action.
+- `--only-without-assets` – przetwarza tylko claimy, które nie mają wygenerowanego ani udostępnionego klipu MP4.
+- `--upload` – wykonuje upload wszystkich przygotowanych assetów na Google Drive natychmiast po ich wytworzeniu.
+- `--claim-id ID` – przetwarza dokładnie jeden zdefiniowany claim z pominięciem filtrów i limitów.
+- `--dry-run` – wykonuje workflow symulowany (bez ściągania, kompresji ani modyfikacji bazy).
+- `--output-json` – zwraca wynik w formacie czystego JSON.
+
+Przykłady użycia:
+
+1) Test jednego claima (bez wprowadzania zmian):
 ```bash
-python scripts/process_claim_media.py --status tweet_candidate --limit 5 --max-size-mb 10
+python scripts/process_claim_media.py --claim-id 321 --max-size-mb 10 --dry-run --output-json
+```
+
+2) Realne utworzenie i upload jednego claima:
+```bash
+python scripts/process_claim_media.py --claim-id 321 --max-size-mb 10 --upload --output-json
+```
+
+3) Automatyczne przetworzenie wszystkich claimów bez assetów (w jednym uruchomieniu):
+```bash
+python scripts/process_claim_media.py --all-claims --only-without-assets --max-size-mb 10 --upload --output-json
+```
+
+4) Bezpieczny batch po 5 claimów (nieposiadających jeszcze assetów):
+```bash
+python scripts/process_claim_media.py --all-claims --only-without-assets --limit 5 --max-size-mb 10 --upload --output-json
 ```
 
 > **TODO:** W przyszłości zostanie to zintegrowane w panelu NiceGUI `apps/jaga_desk.py`, aby pokazywać status assetów, wielkość pliku i przyciski do uploadu.

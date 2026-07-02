@@ -10,27 +10,25 @@ import subprocess
 import sys
 from pathlib import Path
 
+from claims_query import add_claim_filters
 from common import PROJECT_ROOT, setup_logging
 
 logger = setup_logging("process_claim_media")
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Full pipeline for claim media.")
-    parser.add_argument("--limit", type=int, default=10, help="Limit number of claims.")
+    add_claim_filters(parser, default_limit=10)
     parser.add_argument("--claim-id", type=int, help="Specific claim ID.")
-    parser.add_argument("--min-score", type=int, default=1, help="Minimum importance score.")
-    parser.add_argument("--action", choices=("all", "tweet", "article", "monitor", "ignore"), default="all")
-    parser.add_argument("--status", choices=("all", "new", "tweet_candidate", "article_candidate", "needs_verification"), default="all")
     parser.add_argument("--max-size-mb", type=float, default=10.0, help="Max clip size in MB.")
     parser.add_argument("--dry-run", action="store_true", help="Dry run mode.")
     parser.add_argument("--force", action="store_true", help="Force overwrite/upload.")
-    parser.add_argument("--skip-drive", action="store_true", help="Skip Google Drive upload.")
+    parser.add_argument("--upload", action="store_true", help="Upload to Google Drive after creation.")
     parser.add_argument("--skip-clips", action="store_true", help="Skip creating MP4 clips.")
     parser.add_argument("--output-json", action="store_true", help="Output JSON.", default=True)
     return parser.parse_args(argv)
 
 def run_script(script_name: str, args_list: list[str]) -> dict:
-    cmd = ["python3", str(PROJECT_ROOT / "scripts" / script_name)] + args_list
+    cmd = [sys.executable, str(PROJECT_ROOT / "scripts" / script_name)] + args_list
     logger.info("Running: %s", shlex.join(cmd))
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
@@ -47,6 +45,12 @@ def main(argv: list[str] | None = None) -> int:
     results = {}
     
     base_args = ["--limit", str(args.limit), "--min-score", str(args.min_score), "--status", args.status, "--action", args.action]
+    
+    if getattr(args, "all_claims", False):
+        base_args.append("--all-claims")
+    if getattr(args, "only_without_assets", False):
+        base_args.append("--only-without-assets")
+    
     if args.claim_id:
         base_args.extend(["--claim-id", str(args.claim_id)])
     if args.dry_run:
@@ -65,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
         results["clips"] = run_script("create_claim_clip.py", clip_args)
     
     # 3. Upload to Drive
-    if not args.skip_drive:
+    if args.upload:
         upload_args = ["--pending"]
         if args.dry_run:
             upload_args.append("--dry-run")
