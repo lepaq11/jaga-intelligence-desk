@@ -65,6 +65,7 @@ def get_drive_service_oauth():
     creds = None
     token_path = os.environ.get("GOOGLE_DRIVE_TOKEN_JSON", "secrets/google-drive-token.json")
     client_path = os.environ.get("GOOGLE_OAUTH_CLIENT_JSON", "secrets/google-oauth-client.json")
+    redirect_port = int(os.environ.get("GOOGLE_OAUTH_REDIRECT_PORT", 8090))
     
     token_file = Path(token_path)
     if not token_file.is_absolute():
@@ -84,10 +85,10 @@ def get_drive_service_oauth():
             if not client_file.exists():
                 raise FileNotFoundError(f"OAuth client file not found: {client_file}")
             flow = InstalledAppFlow.from_client_secrets_file(str(client_file), SCOPES)
-            print("Starting OAuth flow. If running on a VM over SSH, forward the port 8080 locally:", file=sys.stderr)
-            print("ssh -L 8080:localhost:8080 user@host", file=sys.stderr)
+            print("Starting OAuth flow. If running on a VM over SSH, forward the port locally:", file=sys.stderr)
+            print(f"gcloud compute ssh ... -- -N -L {redirect_port}:127.0.0.1:{redirect_port}", file=sys.stderr)
             print("Or just open the URL provided below.", file=sys.stderr)
-            creds = flow.run_local_server(port=8080, open_browser=False)
+            creds = flow.run_local_server(port=redirect_port, open_browser=False)
             
         token_file.parent.mkdir(parents=True, exist_ok=True)
         with open(token_file, "w") as token:

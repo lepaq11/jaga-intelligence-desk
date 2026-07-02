@@ -993,6 +993,7 @@ GOOGLE_SERVICE_ACCOUNT_JSON=secrets/google-service-account.json
 # Konfiguracja dla trybu 'oauth'
 GOOGLE_OAUTH_CLIENT_JSON=secrets/google-oauth-client.json
 GOOGLE_DRIVE_TOKEN_JSON=secrets/google-drive-token.json
+GOOGLE_OAUTH_REDIRECT_PORT=8090
 
 # ID folderów (wynikowe katalogi)
 GOOGLE_DRIVE_CLAIMS_FOLDER_ID=your_claims_folder_id
@@ -1011,7 +1012,7 @@ GOOGLE_DRIVE_CLIPS_FOLDER_ID=your_clips_folder_id
 1. Ustaw w `.env`: `GOOGLE_DRIVE_AUTH_MODE=oauth`.
 2. Pobierz "OAuth client ID" typu "Desktop app" z Google Cloud Console jako JSON i zapisz go do `secrets/google-oauth-client.json`.
 3. Przy pierwszym uruchomieniu uploadu na VM (`python scripts/upload_assets_to_drive.py --pending`), skrypt poprosi o otwarcie linku autoryzacyjnego w przeglądarce i przekieruje token.
-4. (Opcjonalnie) Jeśli pracujesz na VM przez SSH i nie masz lokalnej przeglądarki, przekieruj lokalny port w trakcie logowania za pomocą komendy `ssh -L 8080:localhost:8080 user@vm_ip`.
+4. (Opcjonalnie) Jeśli pracujesz na VM przez SSH i nie masz lokalnej przeglądarki, przekieruj lokalny port w trakcie logowania za pomocą komendy `gcloud compute ssh ... -- -N -L 8090:127.0.0.1:8090`. Zauważ, że standardowy port 8080 jest używany przez panel NiceGUI, dlatego domyślnie używamy portu 8090 (zdefiniowanego w `GOOGLE_OAUTH_REDIRECT_PORT`). Upewnij się, że w konfiguracji OAuth w Google Cloud (Authorized redirect URIs) dodany jest adres `http://localhost:8090/`.
 5. Po sukcesie token automatycznie zapisze się w `secrets/google-drive-token.json`. Kolejne wywołania nie będą już prosić o autoryzację.
 
 ### Użycie CLI na VM
