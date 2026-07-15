@@ -4202,6 +4202,8 @@ def build_videos_tab(ctx: AppContext) -> None:
                 _render_meta_row("🧠", "Claims", str(claim_count))
 
             _render_meta_row("⚙️", "Ostatni job", last_status)
+            if video.get("skip_reason"):
+                _render_meta_row("ℹ️", "Powód pominięcia", video["skip_reason"])
             
             state_info = classify_video_state(video)
             state_val = state_info["state"]
