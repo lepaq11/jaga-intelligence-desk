@@ -140,7 +140,7 @@ def fetch_claims(args: argparse.Namespace) -> list[dict[str, Any]]:
                 SELECT 1 FROM claim_assets a 
                 WHERE a.claim_id = c.claim_id 
                 AND a.asset_type = 'clip_mp4' 
-                AND a.status IN ('created', 'uploaded', 'skipped_exists')
+                AND a.status IN ('created', 'pending', 'uploaded', 'skipped_exists')
             )"""
 
         sql += " ORDER BY c.importance_score DESC, c.claim_id DESC LIMIT ?"

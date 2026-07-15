@@ -204,9 +204,9 @@ def main(argv: list[str] | None = None) -> int:
                 query += " AND claim_id = ?"
                 params.append(args.claim_id)
             elif args.pending:
-                query += " AND status = 'pending'"
+                query += " AND status IN ('pending', 'created')"
             elif not args.force:
-                query += " AND status = 'pending'" # Default if no specific ID given
+                query += " AND status IN ('pending', 'created')" # Default if no specific ID given
 
             cur = conn.execute(query, params)
             assets = [dict(row) for row in cur.fetchall()]
