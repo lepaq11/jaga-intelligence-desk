@@ -605,7 +605,7 @@ def should_skip_yt_dlp(video: dict[str, Any], *, force: bool) -> bool:
     return True
 
 
-def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[str, Any]:
+def process_video(conn, video: dict[str, Any], *, force: bool = False, ignore_live_status: bool = False) -> dict[str, Any]:
     """Download subtitles for a single video and update its DB row."""
     video_id = video["video_id"]
     status = "error"
