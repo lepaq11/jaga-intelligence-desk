@@ -4204,6 +4204,8 @@ def build_videos_tab(ctx: AppContext) -> None:
             _render_meta_row("⚙️", "Ostatni job", last_status)
             if video.get("skip_reason"):
                 _render_meta_row("ℹ️", "Powód pominięcia", video["skip_reason"])
+            if video.get("live_status"):
+                _render_meta_row("📡", "Live status (yt-dlp)", video["live_status"])
             
             state_info = classify_video_state(video)
             state_val = state_info["state"]
@@ -4288,6 +4290,22 @@ def build_videos_tab(ctx: AppContext) -> None:
                         icon="refresh",
                         on_click=_make_retry_cb(),
                     ).props("outline dense color=amber")
+                    
+                    def _make_ignore_live_cb(v_id=vid):
+                        async def _retry():
+                            await run_video_step(
+                                ctx,
+                                v_id,
+                                "subtitles",
+                                ["download_subtitles.py", f"--video-id={v_id}", "--force", "--ignore-live-status"],
+                                "Force subtitles ignoring live status"
+                            )
+                        return _retry
+                    ui.button(
+                        "Force subtitles ignoring live status",
+                        icon="priority_high",
+                        on_click=_make_ignore_live_cb(),
+                    ).props("outline dense color=deep-orange text-xs")
 
             if paused and not editorial_locked:
                 if ts in ("download_deferred", "waiting_for_post_live_captions", "post_live_captions_not_visible_to_ytdlp", "only_live_chat_or_subtitles_not_ready"):

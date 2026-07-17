@@ -119,6 +119,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "downloaded/parsed/segmented (explicit retry)."
         ),
     )
+    parser.add_argument(
+        "--ignore-live-status",
+        action="store_true",
+        default=False,
+        help="If --force is used, ignores the live status check if actual subtitles exist.",
+    )
     return parser.parse_args(argv)
 
 
@@ -643,7 +649,19 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
             except Exception as e:
                 logger.warning("Failed to parse yt-dlp metadata JSON: %s", e)
 
+        # Log fields as requested by user
+        if metadata:
+            subs = list(metadata.get("subtitles", {}).keys())
+            auto_caps = list(metadata.get("automatic_captions", {}).keys())
+            logger.info(
+                "Metadata %s: live_status=%s, is_live=%s, was_live=%s, duration=%s, upload_date=%s, timestamp=%s, release_timestamp=%s, subtitles=%s, automatic_captions=%s",
+                video_id, metadata.get("live_status"), metadata.get("is_live"), metadata.get("was_live"),
+                metadata.get("duration"), metadata.get("upload_date"), metadata.get("timestamp"),
+                metadata.get("release_timestamp"), subs, auto_caps
+            )
+
         live_status = metadata.get("live_status")
+        db_live_status = f"{live_status} (is_live={metadata.get('is_live')}, was_live={metadata.get('was_live')})" if metadata else None
         scheduled_val = metadata.get("release_timestamp") or metadata.get("scheduled_start")
         if scheduled_val:
             try:
@@ -678,6 +696,20 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
                 
         is_upcoming = (live_status in ("upcoming", "is_upcoming")) or is_future_scheduled or looks_like_live_event_not_started(meta_output)
         
+        # Determine if we have real captions
+        has_real_captions = False
+        if metadata:
+            subs = metadata.get("subtitles") or {}
+            auto_caps = metadata.get("automatic_captions") or {}
+            for k in list(subs.keys()) + list(auto_caps.keys()):
+                if k != "live_chat":
+                    has_real_captions = True
+                    break
+
+        # Override was_live based on duration and captions
+        if metadata.get("was_live") is True or (metadata.get("duration") and has_real_captions):
+            is_was_live = True
+
         is_live = False
         if is_was_live:
             is_live = False
@@ -687,6 +719,13 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
             is_live = False
         else:
             is_live = only_live_chat_available(meta_output) or looks_like_live_or_stream(video, meta_output)
+
+        if not has_real_captions and metadata and metadata.get("automatic_captions") and "live_chat" in metadata.get("automatic_captions", {}):
+            is_live = True
+
+        if force and ignore_live_status and has_real_captions:
+            is_live = False
+            is_upcoming = False
 
         if is_upcoming:
             start_str = ""
@@ -807,7 +846,7 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False) -> dict[s
             video_id,
             status,
             transcript_path,
-            live_status=live_status,
+            live_status=db_live_status,
             scheduled_start=scheduled_start,
             subtitle_diagnostic=subtitle_diagnostic,
             skip_reason=skip_reason,
@@ -946,7 +985,7 @@ def main(argv: list[str] | None = None) -> int:
                     "Found %d video(s) eligible for subtitle download", len(videos)
                 )
             results = [
-                process_video(conn, v, force=args.force) for v in videos
+                process_video(conn, v, force=args.force, ignore_live_status=args.ignore_live_status) for v in videos
             ]
         finally:
             conn.close()
