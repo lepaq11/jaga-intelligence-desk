@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Discover the latest YouTube videos for each active channel.
+"""Discover past YouTube stream archives for each active channel.
 
 For every active channel it runs yt-dlp in metadata-only mode
-(``--flat-playlist --playlist-end N -J``), stores any previously unseen
-videos in the ``videos`` table and prints a JSON summary to stdout that is
-easy to consume from n8n's Execute Command node.
+(``--flat-playlist --playlist-end N -J``) against ``kind: streams`` sources,
+stores finished stream archives (``was_live`` / past) in the ``videos`` table,
+and skips scheduled (``is_upcoming``) and currently live (``is_live``) entries.
 
 Only stdout carries the JSON result. All logs go to stderr / the log file so
 the JSON stays clean and parseable.
@@ -148,6 +148,42 @@ def _normalize_upload_date(entry: dict[str, Any]) -> str | None:
     return None
 
 
+UPCOMING_LIVE_STATUSES = frozenset({"is_upcoming", "upcoming"})
+ACTIVE_LIVE_STATUSES = frozenset({"is_live", "live"})
+PAST_LIVE_STATUSES = frozenset({"was_live", "post_live"})
+
+
+def extract_live_status(entry: dict[str, Any]) -> str | None:
+    """Normalize yt-dlp live flags into a single live_status string."""
+    raw = entry.get("live_status")
+    if raw is not None and str(raw).strip():
+        return str(raw).strip()
+    if entry.get("is_live") is True:
+        return "is_live"
+    if entry.get("was_live") is True:
+        return "was_live"
+    return None
+
+
+def is_past_stream_archive(entry: dict[str, Any], live_status: str | None) -> bool:
+    """Accept only finished stream archives — skip scheduled and currently live."""
+    if live_status in UPCOMING_LIVE_STATUSES:
+        return False
+    if live_status in ACTIVE_LIVE_STATUSES:
+        return False
+    if entry.get("is_live") is True:
+        return False
+    if live_status in PAST_LIVE_STATUSES:
+        return True
+    # /streams flat entries sometimes omit live_status for older archives.
+    duration = entry.get("duration")
+    try:
+        has_duration = duration is not None and float(duration) > 0
+    except (TypeError, ValueError):
+        has_duration = False
+    return has_duration or entry.get("was_live") is True
+
+
 def normalize_entry(
     entry: dict[str, Any], channel: dict[str, Any], source: dict[str, Any]
 ) -> dict[str, Any]:
@@ -157,6 +193,7 @@ def normalize_entry(
         f"https://www.youtube.com/watch?v={video_id}" if video_id else None
     )
     duration = entry.get("duration")
+    live_status = extract_live_status(entry)
     return {
         "video_id": video_id,
         "title": entry.get("title"),
@@ -167,6 +204,7 @@ def normalize_entry(
         "channel_name": channel["name"],
         "source_kind": source.get("kind"),
         "source_url": source.get("url"),
+        "live_status": live_status,
     }
 
 
@@ -183,8 +221,8 @@ def insert_video(conn, video: dict[str, Any]) -> None:
         """
         INSERT INTO videos (
             video_id, channel_id, channel_name, source_kind, source_url, title, url,
-            upload_date, duration, discovered_at, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'discovered')
+            upload_date, duration, discovered_at, status, live_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'discovered', ?)
         """,
         (
             video["video_id"],
@@ -197,16 +235,23 @@ def insert_video(conn, video: dict[str, Any]) -> None:
             video["upload_date"],
             video["duration"],
             discovered_at,
+            video.get("live_status"),
         ),
     )
 
 
 def discover(conn) -> dict[str, Any]:
-    """Run discovery across all active channels and return a summary dict."""
+    """Run discovery across all active channels and return a summary dict.
+
+    Only past stream archives from ``kind: streams`` sources are inserted.
+    Scheduled (``is_upcoming``) and currently live (``is_live``) entries are skipped.
+    """
     channels = get_active_channels(conn)
 
     new_videos: list[dict[str, Any]] = []
     skipped_existing = 0
+    skipped_not_past_stream = 0
+    skipped_non_streams_source = 0
     channels_checked = 0
     sources_checked = 0
 
@@ -218,6 +263,15 @@ def discover(conn) -> dict[str, Any]:
             continue
 
         for source in sources:
+            if (source.get("kind") or "").strip() != "streams":
+                skipped_non_streams_source += 1
+                logger.info(
+                    "Skipping non-streams source for %s: %s",
+                    channel["id"],
+                    source.get("url"),
+                )
+                continue
+
             sources_checked += 1
             try:
                 entries = fetch_channel_entries(source["url"], source["max_latest"])
@@ -246,6 +300,16 @@ def discover(conn) -> dict[str, Any]:
                 continue
 
             for entry in entries:
+                live_status = extract_live_status(entry)
+                if not is_past_stream_archive(entry, live_status):
+                    skipped_not_past_stream += 1
+                    logger.info(
+                        "Skipping non-archive stream %s (live_status=%s)",
+                        entry.get("id"),
+                        live_status,
+                    )
+                    continue
+
                 video = normalize_entry(entry, channel, source)
                 if not video["video_id"]:
                     logger.warning(
@@ -263,9 +327,10 @@ def discover(conn) -> dict[str, Any]:
                 insert_video(conn, video)
                 new_videos.append(video)
                 logger.info(
-                    "Discovered new video %s (%s) from %s",
+                    "Discovered past stream %s (%s) live_status=%s from %s",
                     video["video_id"],
                     video["title"],
+                    video.get("live_status"),
                     source["kind"],
                 )
 
@@ -274,6 +339,8 @@ def discover(conn) -> dict[str, Any]:
     return {
         "new_videos_count": len(new_videos),
         "skipped_existing_count": skipped_existing,
+        "skipped_not_past_stream_count": skipped_not_past_stream,
+        "skipped_non_streams_source_count": skipped_non_streams_source,
         "channels_checked": channels_checked,
         "sources_checked": sources_checked,
         "new_videos": new_videos,
@@ -292,6 +359,8 @@ def main() -> int:
         error_payload = {
             "new_videos_count": 0,
             "skipped_existing_count": 0,
+            "skipped_not_past_stream_count": 0,
+            "skipped_non_streams_source_count": 0,
             "channels_checked": 0,
             "sources_checked": 0,
             "new_videos": [],
@@ -302,9 +371,12 @@ def main() -> int:
 
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     logger.info(
-        "Done: %d new, %d skipped, %d channel(s) checked, %d source(s) checked",
+        "Done: %d new, %d existing, %d not-past-stream, %d non-streams-source, "
+        "%d channel(s), %d source(s)",
         summary["new_videos_count"],
         summary["skipped_existing_count"],
+        summary["skipped_not_past_stream_count"],
+        summary["skipped_non_streams_source_count"],
         summary["channels_checked"],
         summary["sources_checked"],
     )

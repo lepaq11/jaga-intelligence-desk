@@ -1,5 +1,5 @@
-# Strategia: streams dla live/podcastów (wyższy max_latest), videos dla redakcji TV
-# (niższy max_latest). Sport.pl wyłączony na start — dużo krótkich materiałów.
+# Tylko minione zapisy transmisji (/streams). Źródła kind: videos usunięte.
+# Kanały bez sensownej zakładki „Na żywo” są active: false.
 
 channels:
   - id: meczyki
@@ -31,9 +31,6 @@ channels:
       - kind: streams
         url: "https://www.youtube.com/@WeszloComTV/streams"
         max_latest: 8
-      - kind: videos
-        url: "https://www.youtube.com/@WeszloComTV/videos"
-        max_latest: 5
 
   - id: tetrycy
     name: Tetrycy
@@ -44,9 +41,6 @@ channels:
       - kind: streams
         url: "https://www.youtube.com/@Tetrycy/streams"
         max_latest: 8
-      - kind: videos
-        url: "https://www.youtube.com/@Tetrycy/videos"
-        max_latest: 5
 
   - id: prawda_futbolu
     name: Prawda Futbolu
@@ -61,11 +55,11 @@ channels:
   - id: tvp_sport
     name: TVP Sport
     type: general
-    active: false  # disabled for now: too much general/noisy content
+    active: false  # głównie VOD / hałas — bez streams
     priority: 6
     sources:
-      - kind: videos
-        url: "https://www.youtube.com/@tvp_sport/videos"
+      - kind: streams
+        url: "https://www.youtube.com/@tvp_sport/streams"
         max_latest: 5
 
   - id: cwiakala
@@ -74,38 +68,38 @@ channels:
     active: true
     priority: 8
     sources:
-      - kind: videos
-        url: "https://www.youtube.com/@cwiakalayt/videos"
+      - kind: streams
+        url: "https://www.youtube.com/@cwiakalayt/streams"
         max_latest: 8
 
   - id: przeglad_sportowy
     name: Przegląd Sportowy
     type: general
-    active: true
+    active: false  # brak wartościowych live'ów — wyłączony
     priority: 6
     sources:
-      - kind: videos
-        url: "https://www.youtube.com/@PrzegladSportowy/videos"
+      - kind: streams
+        url: "https://www.youtube.com/@PrzegladSportowy/streams"
         max_latest: 5
 
   - id: polsat_sport
     name: Polsat Sport
     type: general
-    active: true
+    active: false  # głównie VOD — wyłączony
     priority: 6
     sources:
-      - kind: videos
-        url: "https://www.youtube.com/@Polsat_Sport/videos"
+      - kind: streams
+        url: "https://www.youtube.com/@Polsat_Sport/streams"
         max_latest: 5
 
   - id: sport_pl
     name: Sport.pl
     type: general
-    active: false  # wyłączony na start — dużo krótkich, mało wartościowych materiałów
+    active: false  # dużo krótkich materiałów
     priority: 4
     sources:
-      - kind: videos
-        url: "https://www.youtube.com/@sportpl/videos"
+      - kind: streams
+        url: "https://www.youtube.com/@sportpl/streams"
         max_latest: 3
 
   - id: plan_gier
@@ -114,8 +108,8 @@ channels:
     active: true
     priority: 7
     sources:
-      - kind: videos
-        url: "https://www.youtube.com/@YTplangier/videos"
+      - kind: streams
+        url: "https://www.youtube.com/@YTplangier/streams"
         max_latest: 6
 
   - id: dni_o_pilce_365
@@ -124,8 +118,8 @@ channels:
     active: true
     priority: 7
     sources:
-      - kind: videos
-        url: "https://www.youtube.com/@365_dni_o_pilce/videos"
+      - kind: streams
+        url: "https://www.youtube.com/@365_dni_o_pilce/streams"
         max_latest: 6
 
   - id: superesa_podcast
@@ -134,6 +128,6 @@ channels:
     active: true
     priority: 7
     sources:
-      - kind: videos
-        url: "https://www.youtube.com/@superesapodcast/videos"
+      - kind: streams
+        url: "https://www.youtube.com/@superesapodcast/streams"
         max_latest: 6

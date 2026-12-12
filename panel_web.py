@@ -53,6 +53,34 @@ CLIP_JOB_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 PLACEHOLDERS = {"TUTAJ_USTAW_HASLO", "changeme", "password", "haslo"}
 
+SCRIPTS_DIR = PROJECT_ROOT / "scripts"
+PYTHON = sys.executable
+GLOBAL_VIDEO_ID = "__global__"
+DISCOVER_STEP = "discover"
+MAX_WORKFLOW_OUTPUT_CHARS = 48_000
+WORKFLOW_TIMEOUT_SECONDS = 7200
+MAX_PROCESS_NEW_STREAMS = 8
+
+# One heavy yt-dlp/ffmpeg/pipeline process at a time on Mikrus (clips + workflow).
+_heavy_lock = threading.Lock()
+
+PIPELINE_STATUS_MAP = {
+    "discovered": ("not_started",),
+    "subtitles_downloaded": ("downloaded",),
+    "parsed": ("parsed",),
+    "segmented": ("segmented",),
+    "no_subtitles": ("no_transcript",),
+    "failed": ("download_error", "parse_error", "error"),
+}
+DEFERRED_TRANSCRIPT = (
+    "download_deferred",
+    "waiting_for_post_live_captions",
+    "post_live_captions_not_visible_to_ytdlp",
+    "only_live_chat_or_subtitles_not_ready",
+    "parse_deferred",
+    "segment_deferred",
+)
+
 
 # --------------------------------------------------------------------------- #
 # Config
@@ -257,13 +285,29 @@ def api_meta() -> JSONResponse:
     except (FileNotFoundError, sqlite3.Error) as exc:
         return JSONResponse({"error": str(exc)}, status_code=503)
     try:
-        total_videos = conn.execute("SELECT COUNT(*) FROM videos").fetchone()[0]
-        total_segments = conn.execute("SELECT COUNT(*) FROM transcript_segments").fetchone()[0]
+        total_videos = conn.execute(
+            "SELECT COUNT(*) FROM videos WHERE source_kind = 'streams'"
+        ).fetchone()[0]
+        total_segments = conn.execute(
+            """
+            SELECT COUNT(*) FROM transcript_segments s
+            JOIN videos v ON v.video_id = s.video_id
+            WHERE v.source_kind = 'streams'
+            """
+        ).fetchone()[0]
         total_jaga = conn.execute(
-            "SELECT COUNT(*) FROM transcript_segments WHERE is_jaga_related = 1"
+            """
+            SELECT COUNT(*) FROM transcript_segments s
+            JOIN videos v ON v.video_id = s.video_id
+            WHERE s.is_jaga_related = 1 AND v.source_kind = 'streams'
+            """
         ).fetchone()[0]
         latest = conn.execute(
-            "SELECT MAX(upload_date) FROM videos WHERE upload_date IS NOT NULL AND upload_date <> ''"
+            """
+            SELECT MAX(upload_date) FROM videos
+            WHERE source_kind = 'streams'
+              AND upload_date IS NOT NULL AND upload_date <> ''
+            """
         ).fetchone()[0]
         rows = conn.execute(
             """
@@ -273,8 +317,19 @@ def api_meta() -> JSONResponse:
                    COUNT(DISTINCT s.video_id) AS videos
             FROM transcript_segments s
             JOIN videos v ON v.video_id = s.video_id
+            WHERE v.source_kind = 'streams'
             GROUP BY COALESCE(v.channel_name, 'Nieznany kanał')
             ORDER BY jaga_segments DESC, segments DESC, channel_name
+            """
+        ).fetchall()
+        stream_channels = conn.execute(
+            """
+            SELECT COALESCE(channel_name, 'Nieznany kanał') AS channel_name,
+                   COUNT(*) AS streams
+            FROM videos
+            WHERE source_kind = 'streams'
+            GROUP BY COALESCE(channel_name, 'Nieznany kanał')
+            ORDER BY streams DESC, channel_name
             """
         ).fetchall()
     except sqlite3.Error as exc:
@@ -284,11 +339,13 @@ def api_meta() -> JSONResponse:
     return JSONResponse(
         {
             "total_videos": total_videos,
+            "total_streams": total_videos,
             "total_segments": total_segments,
             "total_jaga_segments": total_jaga,
             "latest_upload_date": latest,
             "latest_upload_date_fmt": fmt_date(latest),
             "channels": [dict(r) for r in rows],
+            "stream_channels": [dict(r) for r in stream_channels],
             "max_clip_seconds": MAX_CLIP_SECONDS,
         }
     )
@@ -300,6 +357,7 @@ def api_segments(
     channel: str = "",
     video_id: str = "",
     jaga_only: bool = True,
+    source_kind: str = "streams",
     limit: int = 60,
     offset: int = 0,
     sort: str = "newest",
@@ -308,6 +366,10 @@ def api_segments(
     offset = max(0, int(offset))
     where: list[str] = []
     params: list[Any] = []
+    sk = (source_kind or "streams").strip().lower()
+    if sk and sk != "all":
+        where.append("v.source_kind = ?")
+        params.append(sk)
     if jaga_only:
         where.append("s.is_jaga_related = 1")
     if channel.strip():
@@ -349,7 +411,7 @@ def api_segments(
                    s.start_seconds, s.end_seconds, s.text, s.word_count, s.char_count,
                    s.is_jaga_related, s.relevance_score, s.matched_terms,
                    s.segment_source, s.manual_note,
-                   v.channel_name, v.title, v.url, v.upload_date, v.duration
+                   v.channel_name, v.title, v.url, v.upload_date, v.duration, v.source_kind
             FROM transcript_segments s
             JOIN videos v ON v.video_id = s.video_id
             {where_sql}
@@ -376,6 +438,7 @@ def api_segments(
                 "upload_date": r["upload_date"],
                 "upload_date_fmt": fmt_date(r["upload_date"]),
                 "duration": r["duration"],
+                "source_kind": r["source_kind"],
                 "start_time": r["start_time"] or fmt_time(start),
                 "end_time": r["end_time"] or fmt_time(end),
                 "start_seconds": start,
@@ -396,6 +459,7 @@ def api_segments(
             "limit": limit,
             "offset": offset,
             "sort": sort,
+            "source_kind": sk,
             "has_more": offset + len(items) < total,
             "items": items,
         }
@@ -765,12 +829,13 @@ def _process_clip_job(job_id: str) -> None:
     if not job or job["status"] != "queued":
         return
     _update_job(job_id, status="running", error_message=None)
-    tmp_dir, file_path, filename_or_err = _cut_clip_to_tmp(
-        job["video_id"],
-        float(job["start_seconds"]),
-        float(job["end_seconds"]),
-        job.get("title_hint"),
-    )
+    with _heavy_lock:
+        tmp_dir, file_path, filename_or_err = _cut_clip_to_tmp(
+            job["video_id"],
+            float(job["start_seconds"]),
+            float(job["end_seconds"]),
+            job.get("title_hint"),
+        )
     finished = _utc_now()
     if not tmp_dir or not file_path:
         _update_job(
@@ -949,6 +1014,582 @@ def api_clip_download(job_id: str, background_tasks: BackgroundTasks):
 
 
 # --------------------------------------------------------------------------- #
+# Streams list + workflow jobs (discover / subtitles / parse / segment)
+# --------------------------------------------------------------------------- #
+_workflow_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+_workflow_worker_started = threading.Event()
+_workflow_worker_lock = threading.Lock()
+
+
+def map_pipeline_status(transcript_status: str | None) -> str:
+    ts = (transcript_status or "not_started").strip() or "not_started"
+    if ts in DEFERRED_TRANSCRIPT or ts.endswith("_deferred"):
+        return "discovered"
+    for label, values in PIPELINE_STATUS_MAP.items():
+        if ts in values:
+            return label
+    if ts == "discovered":
+        return "discovered"
+    return "failed" if "error" in ts else "discovered"
+
+
+def fmt_duration(seconds: Any) -> str | None:
+    if seconds is None:
+        return None
+    try:
+        return fmt_time(float(seconds))
+    except (TypeError, ValueError):
+        return None
+
+
+def ensure_workflow_jobs_table() -> None:
+    conn = db_rw()
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS workflow_jobs (
+                job_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                video_id    TEXT NOT NULL,
+                step        TEXT NOT NULL,
+                command     TEXT,
+                status      TEXT NOT NULL,
+                return_code INTEGER,
+                stdout      TEXT,
+                stderr      TEXT,
+                started_at  TEXT NOT NULL,
+                finished_at TEXT,
+                created_at  TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_workflow_jobs_video_id
+            ON workflow_jobs(video_id);
+            CREATE INDEX IF NOT EXISTS idx_workflow_jobs_status
+            ON workflow_jobs(status);
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _truncate_job_output(text: str | None) -> str | None:
+    if text is None:
+        return None
+    if len(text) <= MAX_WORKFLOW_OUTPUT_CHARS:
+        return text
+    return text[: MAX_WORKFLOW_OUTPUT_CHARS - 40] + "\n… [truncated]"
+
+
+def _create_workflow_job(video_id: str, step: str, command: str) -> int:
+    now = datetime.now(timezone.utc).isoformat()
+    conn = db_rw()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO workflow_jobs (
+                video_id, step, command, status, started_at, created_at
+            ) VALUES (?, ?, ?, 'running', ?, ?)
+            """,
+            (video_id, step, command, now, now),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+    finally:
+        conn.close()
+
+
+def _finish_workflow_job(
+    job_id: int,
+    *,
+    status: str,
+    return_code: int | None,
+    stdout: str | None,
+    stderr: str | None,
+) -> None:
+    finished = datetime.now(timezone.utc).isoformat()
+    conn = db_rw()
+    try:
+        conn.execute(
+            """
+            UPDATE workflow_jobs
+            SET status = ?, return_code = ?, stdout = ?, stderr = ?, finished_at = ?
+            WHERE job_id = ?
+            """,
+            (
+                status,
+                return_code,
+                _truncate_job_output(stdout),
+                _truncate_job_output(_sanitize_detail(stderr or "") if stderr else stderr),
+                finished,
+                job_id,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _count_running_workflow_jobs() -> int:
+    conn = db_rw()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM workflow_jobs WHERE status = 'running'"
+        ).fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        conn.close()
+
+
+def _script_cmd(script_name: str, *args: str) -> list[str]:
+    return [PYTHON, str(SCRIPTS_DIR / script_name), *args]
+
+
+def _process_pipeline_steps_for_video(video_id: str) -> list[int]:
+    """Queue is already sequential; run download → parse → segment for one video."""
+    job_ids: list[int] = []
+    steps = [
+        ("subtitles", _script_cmd("download_subtitles.py", f"--video-id={video_id}")),
+        ("parsed", _script_cmd("parse_vtt.py", f"--video-id={video_id}")),
+        (
+            "segmented",
+            _script_cmd(
+                "segment_transcript.py",
+                f"--video-id={video_id}",
+                "--only-matching-cues",
+                "--match-window-seconds",
+                "60",
+                "--fast-cleanup",
+                "--preview",
+                "5",
+            ),
+        ),
+    ]
+    for step, cmd in steps:
+        command_str = " ".join(cmd)
+        job_id = _create_workflow_job(video_id, step, command_str)
+        job_ids.append(job_id)
+        with _heavy_lock:
+            try:
+                result = subprocess.run(
+                    cmd,
+                    cwd=str(PROJECT_ROOT),
+                    env=dict(os.environ),
+                    capture_output=True,
+                    text=True,
+                    timeout=WORKFLOW_TIMEOUT_SECONDS,
+                    check=False,
+                    errors="replace",
+                )
+                status = "success" if result.returncode == 0 else "error"
+                # Soft-skip: script exited 0 but reported no work / deferred
+                out = result.stdout or ""
+                if result.returncode == 0 and (
+                    '"skip_reason"' in out
+                    or "download_deferred" in out
+                    or "no_transcript" in out
+                ):
+                    # Keep success for chain continuity; UI still shows stdout.
+                    status = "success"
+                _finish_workflow_job(
+                    job_id,
+                    status=status,
+                    return_code=result.returncode,
+                    stdout=result.stdout,
+                    stderr=result.stderr,
+                )
+                if result.returncode != 0:
+                    break
+            except Exception as exc:  # noqa: BLE001
+                _finish_workflow_job(
+                    job_id,
+                    status="error",
+                    return_code=-1,
+                    stdout="",
+                    stderr=str(exc),
+                )
+                break
+    return job_ids
+
+
+def _run_discover_job() -> int:
+    cmd = _script_cmd("discover_youtube.py")
+    job_id = _create_workflow_job(GLOBAL_VIDEO_ID, DISCOVER_STEP, " ".join(cmd))
+    with _heavy_lock:
+        try:
+            result = subprocess.run(
+                cmd,
+                cwd=str(PROJECT_ROOT),
+                env=dict(os.environ),
+                capture_output=True,
+                text=True,
+                timeout=WORKFLOW_TIMEOUT_SECONDS,
+                check=False,
+                errors="replace",
+            )
+            _finish_workflow_job(
+                job_id,
+                status="success" if result.returncode == 0 else "error",
+                return_code=result.returncode,
+                stdout=result.stdout,
+                stderr=result.stderr,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _finish_workflow_job(
+                job_id,
+                status="error",
+                return_code=-1,
+                stdout="",
+                stderr=str(exc),
+            )
+    return job_id
+
+
+def _unprocessed_stream_ids(limit: int = MAX_PROCESS_NEW_STREAMS) -> list[str]:
+    conn = db()
+    try:
+        rows = conn.execute(
+            """
+            SELECT video_id FROM videos
+            WHERE source_kind = 'streams'
+              AND COALESCE(transcript_status, 'not_started') IN (
+                  'not_started', 'download_error', 'error', 'download_deferred',
+                  'waiting_for_post_live_captions', 'post_live_captions_not_visible_to_ytdlp',
+                  'only_live_chat_or_subtitles_not_ready'
+              )
+            ORDER BY upload_date DESC, discovered_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [str(r["video_id"]) for r in rows]
+    finally:
+        conn.close()
+
+
+def _workflow_worker_loop() -> None:
+    while True:
+        task = _workflow_queue.get()
+        try:
+            kind = task.get("kind")
+            if kind == "discover":
+                _run_discover_job()
+            elif kind == "process_stream":
+                _process_pipeline_steps_for_video(task["video_id"])
+            elif kind == "process_new":
+                for vid in task.get("video_ids") or _unprocessed_stream_ids():
+                    _process_pipeline_steps_for_video(vid)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[jaga-panel] workflow worker error: {exc}", file=sys.stderr)
+        finally:
+            _workflow_queue.task_done()
+
+
+def _ensure_workflow_worker() -> None:
+    with _workflow_worker_lock:
+        if _workflow_worker_started.is_set():
+            return
+        ensure_workflow_jobs_table()
+        # Mark orphaned running jobs after restart
+        now = datetime.now(timezone.utc).isoformat()
+        conn = db_rw()
+        try:
+            conn.execute(
+                """
+                UPDATE workflow_jobs
+                SET status = 'error', return_code = -1, finished_at = ?,
+                    stderr = COALESCE(stderr, '') || '\nInterrupted by panel restart'
+                WHERE status = 'running'
+                """,
+                (now,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        thread = threading.Thread(
+            target=_workflow_worker_loop, name="jaga-workflow-worker", daemon=True
+        )
+        thread.start()
+        _workflow_worker_started.set()
+
+
+@app.on_event("startup")
+def _on_startup_workflow() -> None:
+    try:
+        os.environ.setdefault("JAGA_DB_PATH", str(DB_PATH))
+        _ensure_workflow_worker()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[jaga-panel] UWAGA: workflow worker: {exc}", file=sys.stderr)
+
+
+@app.get("/api/streams")
+def api_streams(
+    q: str = "",
+    channel: str = "",
+    status: str = "",
+    limit: int = 50,
+    offset: int = 0,
+) -> JSONResponse:
+    limit = max(1, min(int(limit), 200))
+    offset = max(0, int(offset))
+    where = ["v.source_kind = 'streams'"]
+    params: list[Any] = []
+    if channel.strip():
+        where.append("v.channel_name = ?")
+        params.append(channel.strip())
+    status_key = status.strip().lower()
+    if status_key and status_key != "all":
+        if status_key == "discovered":
+            vals = (
+                *PIPELINE_STATUS_MAP["discovered"],
+                *DEFERRED_TRANSCRIPT,
+                "discovered",
+            )
+            placeholders = ",".join("?" * len(vals))
+            where.append(
+                "("
+                f"COALESCE(v.transcript_status, 'not_started') IN ({placeholders}) "
+                "OR COALESCE(v.transcript_status, 'not_started') LIKE '%deferred'"
+                ")"
+            )
+            params.extend(vals)
+        elif status_key in PIPELINE_STATUS_MAP:
+            vals = PIPELINE_STATUS_MAP[status_key]
+            placeholders = ",".join("?" * len(vals))
+            where.append(f"COALESCE(v.transcript_status, 'not_started') IN ({placeholders})")
+            params.extend(vals)
+        else:
+            return JSONResponse({"error": "Nieznany status filtra."}, status_code=400)
+    for token in [t for t in q.split() if t][:8]:
+        where.append("(v.title LIKE ? ESCAPE '\\' OR v.channel_name LIKE ? ESCAPE '\\')")
+        pat = _like(token)
+        params.extend([pat, pat])
+    where_sql = "WHERE " + " AND ".join(where)
+    try:
+        conn = db()
+    except (FileNotFoundError, sqlite3.Error) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=503)
+    try:
+        total = conn.execute(
+            f"SELECT COUNT(*) FROM videos v {where_sql}", params
+        ).fetchone()[0]
+        rows = conn.execute(
+            f"""
+            SELECT v.video_id, v.title, v.channel_name, v.upload_date, v.duration,
+                   v.transcript_status, v.live_status, v.subtitle_diagnostic, v.skip_reason,
+                   v.url, v.discovered_at, v.status AS video_status,
+                   COALESCE(j.jaga_segments, 0) AS jaga_segments,
+                   COALESCE(j.total_segments, 0) AS total_segments
+            FROM videos v
+            LEFT JOIN (
+                SELECT video_id,
+                       COUNT(*) AS total_segments,
+                       SUM(CASE WHEN is_jaga_related = 1 THEN 1 ELSE 0 END) AS jaga_segments
+                FROM transcript_segments
+                GROUP BY video_id
+            ) j ON j.video_id = v.video_id
+            {where_sql}
+            ORDER BY v.upload_date DESC, v.discovered_at DESC
+            LIMIT ? OFFSET ?
+            """,
+            [*params, limit, offset],
+        ).fetchall()
+    except sqlite3.Error as exc:
+        return JSONResponse({"error": f"Błąd bazy: {exc}"}, status_code=500)
+    finally:
+        conn.close()
+
+    items = []
+    for r in rows:
+        ts = r["transcript_status"] or "not_started"
+        items.append(
+            {
+                "video_id": r["video_id"],
+                "title": r["title"] or "(bez tytułu)",
+                "channel_name": r["channel_name"] or "Nieznany kanał",
+                "upload_date": r["upload_date"],
+                "upload_date_fmt": fmt_date(r["upload_date"]),
+                "duration": r["duration"],
+                "duration_fmt": fmt_duration(r["duration"]),
+                "transcript_status": ts,
+                "pipeline_status": map_pipeline_status(ts),
+                "live_status": r["live_status"],
+                "subtitle_diagnostic": r["subtitle_diagnostic"],
+                "skip_reason": r["skip_reason"],
+                "jaga_segments": int(r["jaga_segments"] or 0),
+                "total_segments": int(r["total_segments"] or 0),
+                "url": r["url"]
+                or f"https://www.youtube.com/watch?v={r['video_id']}",
+            }
+        )
+    return JSONResponse(
+        {
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(items) < total,
+            "items": items,
+        }
+    )
+
+
+class ProcessStreamRequest(BaseModel):
+    video_id: str
+
+
+@app.post("/api/workflow/discover")
+def api_workflow_discover() -> JSONResponse:
+    try:
+        _ensure_workflow_worker()
+    except Exception as exc:  # noqa: BLE001
+        return _err(f"Nie można uruchomić workera: {exc}", 503)
+    if _workflow_queue.qsize() >= 20:
+        return _err("Kolejka workflow jest pełna. Spróbuj za chwilę.", 429)
+    _workflow_queue.put({"kind": "discover"})
+    return JSONResponse(
+        {"ok": True, "queued": "discover", "message": "Skanowanie streamów dodane do kolejki."},
+        status_code=202,
+    )
+
+
+@app.post("/api/workflow/process-new")
+def api_workflow_process_new() -> JSONResponse:
+    try:
+        _ensure_workflow_worker()
+    except Exception as exc:  # noqa: BLE001
+        return _err(f"Nie można uruchomić workera: {exc}", 503)
+    try:
+        ids = _unprocessed_stream_ids()
+    except Exception as exc:  # noqa: BLE001
+        return _err(f"Błąd listy streamów: {exc}", 503)
+    if not ids:
+        return JSONResponse(
+            {"ok": True, "queued": 0, "message": "Brak nieprzetworzonych streamów."}
+        )
+    if _workflow_queue.qsize() >= 20:
+        return _err("Kolejka workflow jest pełna. Spróbuj za chwilę.", 429)
+    _workflow_queue.put({"kind": "process_new", "video_ids": ids})
+    return JSONResponse(
+        {
+            "ok": True,
+            "queued": len(ids),
+            "video_ids": ids,
+            "message": f"Do kolejki: przetworzenie {len(ids)} streamów.",
+        },
+        status_code=202,
+    )
+
+
+@app.post("/api/workflow/process-stream")
+def api_workflow_process_stream(req: ProcessStreamRequest) -> JSONResponse:
+    video_id = (req.video_id or "").strip()
+    if not VIDEO_ID_RE.match(video_id):
+        return _err("Nieprawidłowy video_id.", 400)
+    try:
+        conn = db()
+        row = conn.execute(
+            "SELECT video_id, source_kind FROM videos WHERE video_id = ?",
+            (video_id,),
+        ).fetchone()
+        conn.close()
+    except (FileNotFoundError, sqlite3.Error) as exc:
+        return _err(str(exc), 503)
+    if not row:
+        return _err("Nie znaleziono streamu w bazie.", 404)
+    if (row["source_kind"] or "") != "streams":
+        return _err("Ten film nie jest streamem (source_kind ≠ streams).", 400)
+    try:
+        _ensure_workflow_worker()
+    except Exception as exc:  # noqa: BLE001
+        return _err(f"Nie można uruchomić workera: {exc}", 503)
+    if _workflow_queue.qsize() >= 20:
+        return _err("Kolejka workflow jest pełna. Spróbuj za chwilę.", 429)
+    _workflow_queue.put({"kind": "process_stream", "video_id": video_id})
+    return JSONResponse(
+        {
+            "ok": True,
+            "video_id": video_id,
+            "message": "Przetwarzanie streamu dodane do kolejki (napisy → parse → segmenty).",
+        },
+        status_code=202,
+    )
+
+
+@app.get("/api/workflow/jobs")
+def api_workflow_jobs(limit: int = 30) -> JSONResponse:
+    limit = max(1, min(int(limit), 100))
+    try:
+        _ensure_workflow_worker()
+        conn = db_rw()
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": str(exc)}, status_code=503)
+    try:
+        rows = conn.execute(
+            """
+            SELECT job_id, video_id, step, command, status, return_code,
+                   substr(stdout, 1, 2000) AS stdout_preview,
+                   substr(stderr, 1, 2000) AS stderr_preview,
+                   started_at, finished_at, created_at
+            FROM workflow_jobs
+            ORDER BY job_id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        running = conn.execute(
+            "SELECT COUNT(*) FROM workflow_jobs WHERE status = 'running'"
+        ).fetchone()[0]
+    except sqlite3.Error as exc:
+        return JSONResponse({"error": f"Błąd bazy: {exc}"}, status_code=500)
+    finally:
+        conn.close()
+    items = []
+    for r in rows:
+        items.append(
+            {
+                "job_id": r["job_id"],
+                "video_id": r["video_id"],
+                "step": r["step"],
+                "command": r["command"],
+                "status": r["status"],
+                "return_code": r["return_code"],
+                "stdout_preview": _sanitize_detail(r["stdout_preview"] or ""),
+                "stderr_preview": _sanitize_detail(r["stderr_preview"] or ""),
+                "started_at": r["started_at"],
+                "finished_at": r["finished_at"],
+                "created_at": r["created_at"],
+            }
+        )
+    return JSONResponse(
+        {
+            "running": int(running or 0),
+            "queue_size": _workflow_queue.qsize(),
+            "items": items,
+        }
+    )
+
+
+@app.get("/api/workflow/jobs/{job_id}")
+def api_workflow_job_detail(job_id: int) -> JSONResponse:
+    try:
+        conn = db_rw()
+        row = conn.execute(
+            "SELECT * FROM workflow_jobs WHERE job_id = ?", (int(job_id),)
+        ).fetchone()
+    except (sqlite3.Error, ValueError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=500)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    if not row:
+        return _err("Nie znaleziono joba.", 404)
+    d = dict(row)
+    d["stdout"] = _sanitize_detail(d.get("stdout") or "")
+    d["stderr"] = _sanitize_detail(d.get("stderr") or "")
+    return JSONResponse(d)
+
+
+# --------------------------------------------------------------------------- #
 # UI
 # --------------------------------------------------------------------------- #
 INDEX_HTML = r"""<!doctype html>
@@ -992,18 +1633,22 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
 <div class="h-[3px] stripe w-full"></div>
 
 <header class="sticky top-0 z-30 glass border-b border-zinc-800/80">
-  <div class="max-w-[1600px] mx-auto px-4 sm:px-6 py-3 flex items-center gap-3">
+  <div class="max-w-[1600px] mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center gap-3">
     <div class="flex items-center gap-3 min-w-0">
       <div class="w-9 h-9 rounded-xl overflow-hidden flex shadow-lg shadow-black/40 ring-1 ring-white/10 shrink-0">
         <div class="w-1/2 bg-jaga-yellow"></div><div class="w-1/2 bg-jaga-red"></div>
       </div>
       <div class="min-w-0">
         <div class="font-semibold tracking-tight text-[15px] sm:text-base truncate">Jaga Intelligence Desk</div>
-        <div class="text-[11px] text-zinc-500 truncate">Cytaty ze streamów · panel na Mikrusie</div>
+        <div class="text-[11px] text-zinc-500 truncate">Minione streamy · panel na Mikrusie</div>
       </div>
     </div>
+    <div class="inline-flex rounded-xl border border-zinc-800 bg-ink-950 p-1 text-xs font-medium" id="mainTabs">
+      <button data-tab="streams" class="tab-btn px-3 py-1.5 rounded-lg bg-zinc-800 text-jaga-yellow">Streamy</button>
+      <button data-tab="segments" class="tab-btn px-3 py-1.5 rounded-lg text-zinc-400 hover:text-zinc-200">Segmenty</button>
+    </div>
     <div class="ml-auto hidden md:flex items-center gap-2 text-xs" id="stats"></div>
-    <button id="btnCustom" class="ml-auto md:ml-2 inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 px-3 py-2 text-xs sm:text-sm font-medium text-zinc-200 whitespace-nowrap">
+    <button id="btnCustom" class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 px-3 py-2 text-xs sm:text-sm font-medium text-zinc-200 whitespace-nowrap">
       <svg class="w-4 h-4 text-jaga-yellow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
       Własny link YT
     </button>
@@ -1011,8 +1656,57 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   <div class="md:hidden max-w-[1600px] mx-auto px-4 pb-3 flex items-center gap-2 text-xs overflow-x-auto" id="statsMobile"></div>
 </header>
 
-<main class="max-w-[1600px] mx-auto px-4 sm:px-6 py-5 grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_440px] xl:grid-cols-[minmax(0,1fr)_500px] gap-5">
+<!-- ========== TAB: Streamy ========== -->
+<div id="tabStreams" class="max-w-[1600px] mx-auto px-4 sm:px-6 py-5 space-y-4">
+  <div class="flex flex-wrap gap-2 items-center">
+    <button id="btnScanStreams" class="rounded-xl bg-jaga-yellow text-zinc-950 font-semibold px-4 py-2 text-sm hover:bg-yellow-300">Skanuj nowe streamy</button>
+    <button id="btnProcessNew" class="rounded-xl border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 px-4 py-2 text-sm font-medium">Przetwórz nowe</button>
+    <span id="workflowBadge" class="text-xs text-zinc-500"></span>
+  </div>
+  <div class="rounded-2xl border border-zinc-800 bg-ink-900 p-3 sm:p-4">
+    <div class="flex flex-col sm:flex-row gap-2 sm:items-center">
+      <div class="relative flex-1">
+        <input id="streamSearch" type="search" autocomplete="off" placeholder="Szukaj po tytule / kanale…"
+          class="w-full rounded-xl bg-ink-950 border border-zinc-800 focus:border-jaga-yellow/60 outline-none px-3 py-2.5 text-sm placeholder:text-zinc-600">
+      </div>
+      <select id="streamStatus" class="rounded-xl bg-ink-950 border border-zinc-800 px-3 py-2 text-xs font-medium outline-none">
+        <option value="">Wszystkie statusy</option>
+        <option value="discovered">discovered</option>
+        <option value="subtitles_downloaded">subtitles_downloaded</option>
+        <option value="parsed">parsed</option>
+        <option value="segmented">segmented</option>
+        <option value="no_subtitles">no_subtitles</option>
+        <option value="failed">failed</option>
+      </select>
+    </div>
+    <div id="streamChannels" class="mt-3 flex gap-2 overflow-x-auto pb-1"></div>
+  </div>
+  <div class="flex items-center justify-between px-1 text-xs text-zinc-500">
+    <div id="streamResultInfo">Ładowanie streamów…</div>
+    <button id="streamRefresh" class="hover:text-zinc-200">Odśwież</button>
+  </div>
+  <div id="streamList" class="space-y-2.5"></div>
+  <div class="py-2 text-center"><button id="streamMore" class="hidden rounded-xl border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 px-4 py-2 text-sm">Pokaż więcej</button></div>
+
+  <section class="rounded-2xl border border-zinc-800 bg-ink-900 overflow-hidden">
+    <div class="px-4 py-3 border-b border-zinc-800 flex items-center justify-between gap-2">
+      <div>
+        <div class="font-semibold text-sm">Kolejka i logi zadań</div>
+        <div class="text-[11px] text-zinc-500">Ostatnie wpisy z <code class="text-zinc-400">workflow_jobs</code></div>
+      </div>
+      <button id="jobsRefresh" class="text-xs rounded-lg border border-zinc-700 px-2.5 py-1.5 hover:bg-zinc-800">Odśwież logi</button>
+    </div>
+    <div id="jobsList" class="divide-y divide-zinc-800/80 max-h-[420px] overflow-y-auto text-sm"></div>
+  </section>
+</div>
+
+<!-- ========== TAB: Segmenty ========== -->
+<main id="tabSegments" class="hidden max-w-[1600px] mx-auto px-4 sm:px-6 py-5 grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_440px] xl:grid-cols-[minmax(0,1fr)_500px] gap-5">
   <section class="min-w-0">
+    <div id="segVideoFilter" class="hidden mb-3 rounded-xl border border-jaga-yellow/30 bg-jaga-yellow/10 px-3 py-2 text-xs text-yellow-100 flex items-center gap-2">
+      <span>Filtr streamu: <strong id="segVideoFilterLabel"></strong></span>
+      <button id="segVideoFilterClear" class="ml-auto underline decoration-dotted">Wyczyść</button>
+    </div>
     <div class="rounded-2xl border border-zinc-800 bg-ink-900 p-3 sm:p-4 mb-4">
       <div class="flex flex-col sm:flex-row gap-2 sm:items-center">
         <div class="relative flex-1">
@@ -1174,7 +1868,9 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
 (() => {
   const el = (id) => document.getElementById(id);
   const MAX_CLIP = 300;
-  const state = { q: '', channel: '', jaga: true, sort: 'newest', offset: 0, limit: 40, total: 0, items: [], selected: null, loading: false };
+  const state = { q: '', channel: '', jaga: true, sort: 'newest', offset: 0, limit: 40, total: 0, items: [], selected: null, loading: false, source_kind: 'streams', video_id: '', tab: 'streams' };
+  const streams = { q: '', channel: '', status: '', offset: 0, limit: 40, total: 0, items: [], loading: false };
+  let jobsPollTimer = null;
 
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const pad = (n) => String(n).padStart(2, '0');
@@ -1228,13 +1924,30 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   }
 
   // ---------- meta ----------
+  function setTab(tab) {
+    state.tab = tab;
+    el('tabStreams').classList.toggle('hidden', tab !== 'streams');
+    el('tabSegments').classList.toggle('hidden', tab !== 'segments');
+    document.querySelectorAll('#mainTabs .tab-btn').forEach((b) => {
+      const on = b.dataset.tab === tab;
+      b.className = 'tab-btn px-3 py-1.5 rounded-lg ' + (on ? 'bg-zinc-800 text-jaga-yellow' : 'text-zinc-400 hover:text-zinc-200');
+    });
+    if (tab === 'streams') { loadStreams(); loadJobs(); startJobsPoll(); }
+    else { stopJobsPoll(); loadMeta(); loadSegments(); }
+  }
+  function startJobsPoll() {
+    stopJobsPoll();
+    jobsPollTimer = setInterval(() => { if (state.tab === 'streams') loadJobs(true); }, 4000);
+  }
+  function stopJobsPoll() { if (jobsPollTimer) { clearInterval(jobsPollTimer); jobsPollTimer = null; } }
+
   async function loadMeta() {
     try {
       const r = await api('/api/meta');
       const m = await r.json();
       if (!r.ok) throw new Error(m.error || 'Błąd');
       const stat = (label, val) => '<div class="rounded-lg border border-zinc-800 bg-ink-900 px-2.5 py-1.5 whitespace-nowrap"><span class="text-zinc-500">' + label + '</span> <span class="font-semibold text-zinc-100">' + esc(val) + '</span></div>';
-      const html = stat('Filmy', m.total_videos) + stat('Segmenty o Jadze', m.total_jaga_segments) + stat('Ostatni film', m.latest_upload_date_fmt || '—');
+      const html = stat('Streamy', m.total_streams || m.total_videos) + stat('Segmenty o Jadze', m.total_jaga_segments) + stat('Ostatni stream', m.latest_upload_date_fmt || '—');
       el('stats').innerHTML = html; el('statsMobile').innerHTML = html;
       const chips = ['<button class="chip shrink-0 rounded-full border border-zinc-800 bg-ink-950 px-3 py-1 text-xs ' + (state.channel === '' ? 'on' : 'text-zinc-400') + '" data-ch="">Wszystkie kanały</button>'];
       for (const c of m.channels) {
@@ -1242,9 +1955,105 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
         chips.push('<button class="chip shrink-0 rounded-full border border-zinc-800 bg-ink-950 px-3 py-1 text-xs ' + (state.channel === c.channel_name ? 'on' : 'text-zinc-400') + ' hover:text-zinc-100" data-ch="' + esc(c.channel_name) + '">' + esc(c.channel_name) + ' <span class="text-zinc-500">' + n + '</span></button>');
       }
       el('channels').innerHTML = chips.join('');
+      const schips = ['<button class="chip shrink-0 rounded-full border border-zinc-800 bg-ink-950 px-3 py-1 text-xs ' + (streams.channel === '' ? 'on' : 'text-zinc-400') + '" data-sch="">Wszystkie kanały</button>'];
+      for (const c of (m.stream_channels || [])) {
+        schips.push('<button class="chip shrink-0 rounded-full border border-zinc-800 bg-ink-950 px-3 py-1 text-xs ' + (streams.channel === c.channel_name ? 'on' : 'text-zinc-400') + ' hover:text-zinc-100" data-sch="' + esc(c.channel_name) + '">' + esc(c.channel_name) + ' <span class="text-zinc-500">' + c.streams + '</span></button>');
+      }
+      el('streamChannels').innerHTML = schips.join('');
     } catch (e) {
       el('resultInfo').textContent = 'Nie udało się wczytać statystyk: ' + e.message;
     }
+  }
+
+  function pipelineBadge(st) {
+    const colors = {
+      discovered: 'border-zinc-600 text-zinc-300',
+      subtitles_downloaded: 'border-sky-700 text-sky-300',
+      parsed: 'border-violet-700 text-violet-300',
+      segmented: 'border-emerald-700 text-emerald-300',
+      no_subtitles: 'border-amber-700 text-amber-300',
+      failed: 'border-red-700 text-red-300'
+    };
+    const c = colors[st] || 'border-zinc-700 text-zinc-400';
+    return '<span class="rounded-md border px-1.5 py-0.5 text-[11px] font-medium ' + c + '">' + esc(st) + '</span>';
+  }
+  function streamCard(s) {
+    const diag = s.skip_reason || s.subtitle_diagnostic || '';
+    return '<article class="rounded-2xl border border-zinc-800 bg-ink-900 p-3.5 sm:p-4">' +
+      '<div class="flex items-center gap-2 text-xs flex-wrap">' +
+        '<span class="rounded-md bg-jaga-red/15 text-red-300 border border-jaga-red/30 px-2 py-0.5 font-medium">' + esc(s.channel_name) + '</span>' +
+        '<span class="text-zinc-500">' + esc(s.upload_date_fmt || '') + '</span>' +
+        (s.duration_fmt ? '<span class="font-mono rounded-md bg-zinc-800/80 text-zinc-200 px-2 py-0.5">' + esc(s.duration_fmt) + '</span>' : '') +
+        pipelineBadge(s.pipeline_status) +
+        '<span class="text-zinc-500">Jaga: <strong class="text-zinc-200">' + esc(s.jaga_segments) + '</strong>/' + esc(s.total_segments) + '</span>' +
+      '</div>' +
+      '<div class="mt-1.5 text-sm font-medium text-zinc-100">' + esc(s.title) + '</div>' +
+      '<div class="mt-1 text-[11px] text-zinc-500 font-mono">' + esc(s.video_id) + (s.live_status ? ' · live_status=' + esc(s.live_status) : '') + '</div>' +
+      (diag ? '<div class="mt-2 text-xs text-amber-200/90 line-clamp-2">' + esc(diag) + '</div>' : '') +
+      '<div class="mt-3 flex flex-wrap gap-2">' +
+        '<button data-process="' + esc(s.video_id) + '" class="rounded-lg bg-jaga-yellow text-zinc-950 font-semibold px-3 py-1.5 text-xs hover:bg-yellow-300">Przetwórz stream</button>' +
+        '<button data-show-seg="' + esc(s.video_id) + '" data-title="' + esc(s.title) + '" class="rounded-lg border border-zinc-700 hover:bg-zinc-800 px-3 py-1.5 text-xs">Pokaż segmenty</button>' +
+        '<a href="' + esc(s.url) + '" target="_blank" rel="noopener" class="rounded-lg border border-zinc-700 hover:bg-zinc-800 px-3 py-1.5 text-xs text-jaga-yellow">YouTube ↗</a>' +
+      '</div></article>';
+  }
+  async function loadStreams(append = false) {
+    if (streams.loading) return;
+    streams.loading = true;
+    if (!append) {
+      streams.offset = 0;
+      el('streamList').innerHTML = '<div class="space-y-2.5">' + [1,2,3].map(() => '<div class="h-24 rounded-2xl border border-zinc-800 bg-ink-900 animate-pulse"></div>').join('') + '</div>';
+    }
+    const p = new URLSearchParams({ q: streams.q, channel: streams.channel, status: streams.status, limit: streams.limit, offset: streams.offset });
+    try {
+      const r = await api('/api/streams?' + p);
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Błąd');
+      streams.total = d.total;
+      streams.items = append ? streams.items.concat(d.items) : d.items;
+      streams.offset = streams.items.length;
+      el('streamList').innerHTML = streams.items.length ? streams.items.map(streamCard).join('') :
+        '<div class="rounded-2xl border border-dashed border-zinc-800 p-10 text-center text-sm text-zinc-500">Brak streamów dla tych filtrów.</div>';
+      el('streamResultInfo').textContent = 'Pokazano ' + streams.items.length + ' z ' + d.total + ' streamów';
+      el('streamMore').classList.toggle('hidden', !d.has_more);
+    } catch (e) {
+      el('streamList').innerHTML = '<div class="rounded-2xl border border-red-900/60 bg-red-950/30 p-6 text-sm text-red-200">Błąd: ' + esc(e.message) + '</div>';
+    } finally { streams.loading = false; }
+  }
+  async function loadJobs(silent) {
+    try {
+      const r = await api('/api/workflow/jobs?limit=40');
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Błąd');
+      el('workflowBadge').textContent = 'Kolejka: ' + (d.queue_size || 0) + ' · running: ' + (d.running || 0);
+      if (!d.items.length) {
+        el('jobsList').innerHTML = '<div class="p-6 text-xs text-zinc-500 text-center">Brak zadań — uruchom skan lub przetwarzanie.</div>';
+        return;
+      }
+      el('jobsList').innerHTML = d.items.map((j) => {
+        const st = j.status === 'running' ? 'text-jaga-yellow' : (j.status === 'success' ? 'text-emerald-400' : (j.status === 'error' ? 'text-red-400' : 'text-zinc-400'));
+        const preview = (j.stderr_preview || j.stdout_preview || '').slice(0, 280);
+        return '<div class="px-4 py-3">' +
+          '<div class="flex flex-wrap items-center gap-2 text-xs">' +
+            '<span class="font-mono text-zinc-500">#' + j.job_id + '</span>' +
+            '<span class="rounded-md bg-zinc-800 px-1.5 py-0.5">' + esc(j.step) + '</span>' +
+            '<span class="font-medium ' + st + '">' + esc(j.status) + '</span>' +
+            '<span class="text-zinc-500 truncate">' + esc(j.video_id) + '</span>' +
+            '<span class="ml-auto text-zinc-600">' + esc((j.finished_at || j.started_at || '').replace('T', ' ').slice(0, 19)) + '</span>' +
+          '</div>' +
+          (preview ? '<pre class="mt-1.5 text-[11px] text-zinc-500 whitespace-pre-wrap break-words max-h-20 overflow-hidden">' + esc(preview) + '</pre>' : '') +
+        '</div>';
+      }).join('');
+    } catch (e) {
+      if (!silent) el('jobsList').innerHTML = '<div class="p-4 text-xs text-red-300">Błąd logów: ' + esc(e.message) + '</div>';
+    }
+  }
+  async function queueWorkflow(url, body) {
+    const r = await api(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : '{}' });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || ('Błąd ' + r.status));
+    toast(j.message || 'Dodano do kolejki.');
+    loadJobs();
+    startJobsPoll();
   }
 
   // ---------- list ----------
@@ -1278,7 +2087,8 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       state.offset = 0;
       el('list').innerHTML = '<div class="space-y-2.5">' + [1, 2, 3].map(() => '<div class="h-28 rounded-2xl border border-zinc-800 bg-ink-900 animate-pulse"></div>').join('') + '</div>';
     }
-    const p = new URLSearchParams({ q: state.q, channel: state.channel, jaga_only: state.jaga ? 'true' : 'false', limit: state.limit, offset: state.offset, sort: state.sort });
+    const p = new URLSearchParams({ q: state.q, channel: state.channel, jaga_only: state.jaga ? 'true' : 'false', limit: state.limit, offset: state.offset, sort: state.sort, source_kind: state.source_kind || 'streams' });
+    if (state.video_id) p.set('video_id', state.video_id);
     try {
       const r = await api('/api/segments?' + p);
       const d = await r.json();
@@ -1481,6 +2291,8 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
 
   // ---------- events ----------
   let deb;
+  let sdeb;
+  el('mainTabs').addEventListener('click', (e) => { const b = e.target.closest('[data-tab]'); if (b) setTab(b.dataset.tab); });
   el('search').addEventListener('input', (e) => { clearTimeout(deb); deb = setTimeout(() => { state.q = e.target.value.trim(); loadSegments(); }, 280); });
   el('channels').addEventListener('click', (e) => { const b = e.target.closest('[data-ch]'); if (!b) return; state.channel = b.dataset.ch; loadMeta(); loadSegments(); });
   el('jagaToggle').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; state.jaga = b.dataset.jaga === '1'; renderToggle(); loadMeta(); loadSegments(); });
@@ -1493,17 +2305,54 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     const s = state.items.find((x) => x.segment_id === Number(card.dataset.id));
     if (s) selectSegment(s);
   });
+  el('streamSearch').addEventListener('input', (e) => { clearTimeout(sdeb); sdeb = setTimeout(() => { streams.q = e.target.value.trim(); loadStreams(); }, 280); });
+  el('streamStatus').addEventListener('change', (e) => { streams.status = e.target.value; loadStreams(); });
+  el('streamChannels').addEventListener('click', (e) => { const b = e.target.closest('[data-sch]'); if (!b) return; streams.channel = b.dataset.sch; loadMeta(); loadStreams(); });
+  el('streamMore').addEventListener('click', () => loadStreams(true));
+  el('streamRefresh').addEventListener('click', () => { loadMeta(); loadStreams(); loadJobs(); });
+  el('jobsRefresh').addEventListener('click', () => loadJobs());
+  el('btnScanStreams').addEventListener('click', async () => {
+    try { await queueWorkflow('/api/workflow/discover'); setTimeout(() => loadStreams(), 2000); }
+    catch (e) { toast(e.message, 'err'); }
+  });
+  el('btnProcessNew').addEventListener('click', async () => {
+    try { await queueWorkflow('/api/workflow/process-new'); setTimeout(() => { loadStreams(); loadJobs(); }, 1500); }
+    catch (e) { toast(e.message, 'err'); }
+  });
+  el('streamList').addEventListener('click', async (e) => {
+    const proc = e.target.closest('[data-process]');
+    if (proc) {
+      try { await queueWorkflow('/api/workflow/process-stream', { video_id: proc.dataset.process }); }
+      catch (err) { toast(err.message, 'err'); }
+      return;
+    }
+    const show = e.target.closest('[data-show-seg]');
+    if (show) {
+      state.video_id = show.dataset.showSeg;
+      el('segVideoFilter').classList.remove('hidden');
+      el('segVideoFilterLabel').textContent = show.dataset.title || state.video_id;
+      setTab('segments');
+    }
+  });
+  el('segVideoFilterClear').addEventListener('click', () => {
+    state.video_id = '';
+    el('segVideoFilter').classList.add('hidden');
+    loadSegments();
+  });
   el('drawerClose').addEventListener('click', closeDrawer);
   el('drawerBg').addEventListener('click', closeDrawer);
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { closeModal(); closeDrawer(); }
-    if (e.key === '/' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) { e.preventDefault(); el('search').focus(); }
+    if (e.key === '/' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) {
+      e.preventDefault();
+      (state.tab === 'streams' ? el('streamSearch') : el('search')).focus();
+    }
   });
 
   renderToggle();
   placeInspector();
   loadMeta();
-  loadSegments();
+  setTab('streams');
 })();
 </script>
 </body>
