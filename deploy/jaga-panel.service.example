@@ -1,0 +1,37 @@
+# Example systemd unit for the Mikrus FastAPI panel (panel_web.py).
+# Przykład jednostki systemd dla panelu Mikrus.
+#
+# Install (adjust paths / User for your host):
+#   sudo cp deploy/jaga-panel.service.example /etc/systemd/system/jaga-panel.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now jaga-panel
+#
+# Requires: venv with fastapi + uvicorn; .env with PANEL_PASS (≥8 chars).
+# Wymaga: venv z fastapi + uvicorn; .env z PANEL_PASS (≥8 znaków).
+
+[Unit]
+Description=Jaga Intelligence Desk — FastAPI panel (Mikrus)
+After=network.target
+
+[Service]
+Type=simple
+# Change WorkingDirectory to the cloned repo on the server.
+# Zmień WorkingDirectory na katalog klona repo na serwerze.
+WorkingDirectory=/root/jaga-intelligence-desk
+EnvironmentFile=-/root/jaga-intelligence-desk/.env
+ExecStart=/root/jaga-intelligence-desk/.venv/bin/python panel_web.py
+Restart=always
+RestartSec=5
+
+# Uncomment and set if the panel should not run as root.
+# Odhashuj i ustaw, jeśli panel nie ma działać jako root.
+# User=jaga
+# Group=jaga
+
+# Optional hardening (keep if User= is set and paths allow it).
+# Opcjonalne utwardzenie (gdy ustawiony User= i ścieżki na to pozwalają).
+# NoNewPrivileges=true
+# PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

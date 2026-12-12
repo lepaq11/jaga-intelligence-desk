@@ -6,8 +6,10 @@ __pycache__/
 
 # Data & logs (keep the folders, ignore contents)
 data/
+data/jaga.sqlite
 data/*.sqlite
 data/*.sqlite-journal
+*.sqlite
 logs/
 logs/*.log
 
