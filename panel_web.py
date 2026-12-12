@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import BackgroundTasks, FastAPI, Request
+from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
 
@@ -521,7 +521,10 @@ def _cleanup(path: str | None) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
-def _sweep_old_tmp(max_age: float = 3600) -> None:
+def _sweep_old_tmp(max_age: float | None = None) -> None:
+    """Delete orphaned jaga-clip-* temp dirs older than TTL (default 15 min)."""
+    if max_age is None:
+        max_age = float(CLIP_READY_TTL_SECONDS)
     now = time.time()
     for p in Path(tempfile.gettempdir()).glob("jaga-clip-*"):
         try:
@@ -709,9 +712,24 @@ def _job_public(job: dict[str, Any]) -> dict[str, Any]:
         "filename": job.get("filename"),
         "error": job.get("error_message"),
         "download_url": None,
+        "file_size": None,
+        "expires_in_seconds": None,
     }
     if job["status"] == "ready":
         out["download_url"] = f"/api/clip/{job['job_id']}/download"
+        path = job.get("file_path")
+        if path:
+            try:
+                out["file_size"] = Path(path).stat().st_size
+            except OSError:
+                out["file_size"] = None
+        finished = job.get("finished_at") or ""
+        try:
+            finished_dt = datetime.fromisoformat(finished.replace("Z", "+00:00"))
+            age = (datetime.now(timezone.utc) - finished_dt).total_seconds()
+            out["expires_in_seconds"] = max(0, int(CLIP_READY_TTL_SECONDS - age))
+        except Exception:
+            out["expires_in_seconds"] = CLIP_READY_TTL_SECONDS
     return out
 
 
@@ -972,9 +990,14 @@ def api_clip_status(job_id: str):
 
 
 @app.get("/api/clip/{job_id}/download")
-def api_clip_download(job_id: str, background_tasks: BackgroundTasks):
+def api_clip_download(job_id: str):
+    """Serve ready MP4. File stays until TTL expiry (see _expire_stale_clip_jobs)."""
     if not CLIP_JOB_ID_RE.match(job_id):
         return _err("Nieprawidłowy job_id.", 400)
+    try:
+        _expire_stale_clip_jobs()
+    except Exception:
+        pass
     job = _job_row(job_id)
     if not job:
         return _err("Nie znaleziono joba klipu.", 404)
@@ -996,20 +1019,12 @@ def api_clip_download(job_id: str, background_tasks: BackgroundTasks):
         return _err("Brak pliku klipu na dysku — wytnij ponownie.", 404)
 
     filename = job.get("filename") or Path(path).name
+    # ASCII-safe Content-Disposition filename (Chrome / Basic Auth downloads).
+    safe_name = re.sub(r"[^\w.\-]+", "_", filename) or "jaga_clip.mp4"
     media = "video/mp4" if Path(path).suffix.lower() == ".mp4" else "application/octet-stream"
-    resp = FileResponse(path, media_type=media, filename=filename)
-
-    def _after_download() -> None:
-        _cleanup(tmp_dir)
-        _update_job(
-            job_id,
-            status="downloaded",
-            file_path=None,
-            tmp_dir=None,
-            updated_at=_utc_now(),
-        )
-
-    background_tasks.add_task(_after_download)
+    resp = FileResponse(path, media_type=media, filename=safe_name)
+    resp.headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
+    resp.headers["Cache-Control"] = "no-store"
     return resp
 
 
@@ -1816,6 +1831,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
           <div class="h-1 rounded-full bg-zinc-800 overflow-hidden"><div class="h-full w-1/3 bg-jaga-yellow/80 animate-pulse rounded-full"></div></div>
           <div id="cutProgressLabel" class="mt-1.5 text-[11px] text-zinc-500 text-center">Klip w kolejce na Mikrusie…</div>
         </div>
+        <div id="cutDownload" class="hidden mt-3"></div>
       </div>
     </div>
   </div>
@@ -1859,6 +1875,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       <button id="cPreview" class="flex-1 rounded-xl border border-zinc-700 hover:bg-zinc-800 py-2.5 text-sm disabled:opacity-50">Pokaż w panelu</button>
       <button id="cCut" class="flex-1 rounded-xl bg-jaga-yellow text-zinc-950 font-semibold py-2.5 text-sm hover:bg-yellow-300 disabled:opacity-60 inline-flex items-center justify-center gap-2"><span>Wytnij i pobierz MP4</span></button>
     </div>
+    <div id="cDownload" class="hidden mt-3"></div>
   </div>
 </div>
 
@@ -2177,6 +2194,26 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     const n = el('cutProgressLabel');
     if (n) n.textContent = msg;
   }
+  function showClipDownloadLink(job, container) {
+    if (!container || !job) return;
+    const href = job.download_url || ('/api/clip/' + encodeURIComponent(job.job_id) + '/download');
+    const fname = job.filename || ('jaga_' + (job.video_id || 'clip') + '.mp4');
+    const mb = (job.file_size != null) ? (Number(job.file_size) / 1048576).toFixed(1) : '?';
+    const mins = (job.expires_in_seconds != null) ? Math.max(1, Math.round(Number(job.expires_in_seconds) / 60)) : 15;
+    container.innerHTML =
+      '<a id="clipDlLink" href="' + esc(href) + '" download="' + esc(fname) + '" ' +
+      'class="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-jaga-yellow/50 bg-jaga-yellow/15 hover:bg-jaga-yellow/25 text-jaga-yellow font-semibold py-2.5 text-sm">' +
+      '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0 4-4m-4 4-4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>' +
+      'Pobierz MP4 (' + esc(mb) + ' MB)</a>' +
+      '<div class="mt-1.5 text-[11px] text-zinc-500 text-center">Kliknij, żeby zapisać w Pobranych (Chrome). Link ważny ok. ' + esc(mins) + ' min.</div>';
+    container.classList.remove('hidden');
+    // Best-effort auto download (may be blocked after async poll — button remains).
+    try {
+      const a = document.createElement('a');
+      a.href = href; a.download = fname; a.rel = 'noopener';
+      a.style.display = 'none'; document.body.appendChild(a); a.click(); a.remove();
+    } catch (e) {}
+  }
   async function pollClipJob(jobId, onStatus) {
     const started = Date.now();
     const maxMs = 15 * 60 * 1000;
@@ -2187,7 +2224,6 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       if (onStatus) onStatus(j);
       if (j.status === 'ready') return j;
       if (j.status === 'error' || j.status === 'expired') throw new Error(j.error || ('Job: ' + j.status));
-      if (j.status === 'downloaded') throw new Error('Klip został już pobrany.');
       await new Promise((res) => setTimeout(res, 1500));
     }
     throw new Error('Timeout oczekiwania na klip (15 min).');
@@ -2195,6 +2231,8 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   async function downloadClip(videoId, start, end, titleHint, btn, progress) {
     const label = btn.querySelector('span');
     const orig = label.textContent;
+    const dlBox = btn.id === 'cCut' ? el('cDownload') : el('cutDownload');
+    if (dlBox) { dlBox.classList.add('hidden'); dlBox.innerHTML = ''; }
     btn.disabled = true; label.textContent = 'Kolejka…';
     const spinner = document.createElement('span');
     spinner.className = 'spin inline-block w-4 h-4 rounded-full border-2 border-zinc-950/30 border-t-zinc-950';
@@ -2218,22 +2256,10 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
         if (j.status === 'queued') { label.textContent = 'W kolejce…'; setCutProgress('Czeka w kolejce na Mikrusie…'); }
         else if (j.status === 'running') { label.textContent = 'Wycina…'; setCutProgress('Mikrus pobiera i wycina fragment (zwykle 10–60 s). Nie zamykaj karty.'); }
       });
-      label.textContent = 'Pobieranie…';
-      setCutProgress('Pobieranie gotowego MP4…');
-      const dr = await api(job.download_url || ('/api/clip/' + encodeURIComponent(jobId) + '/download'));
-      if (!dr.ok) {
-        let msg = 'Błąd pobierania ' + dr.status;
-        try { const jj = await dr.json(); msg = jj.error || msg; } catch (e) {}
-        throw new Error(msg);
-      }
-      const blob = await dr.blob();
-      const cd = dr.headers.get('content-disposition') || '';
-      const m = cd.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
-      const fname = m ? decodeURIComponent(m[1]) : (job.filename || ('jaga_' + videoId + '.mp4'));
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a'); a.href = url; a.download = fname; document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 30000);
-      toast('Klip gotowy (' + (blob.size / 1048576).toFixed(1) + ' MB) — pobieranie rozpoczęte.');
+      setCutProgress('Klip gotowy — kliknij „Pobierz MP4”.');
+      showClipDownloadLink(job, dlBox);
+      const mb = (job.file_size != null) ? (Number(job.file_size) / 1048576).toFixed(1) : '?';
+      toast('Klip gotowy (' + mb + ' MB). Jeśli Chrome nie pobrał — kliknij „Pobierz MP4”.');
     } catch (e) {
       toast('Nie udało się wyciąć klipu: ' + e.message, 'err', 6000);
     } finally {
