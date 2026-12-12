@@ -686,8 +686,12 @@ def _count_active_jobs() -> int:
         conn.close()
 
 
-def _expire_stale_clip_jobs() -> None:
-    """Drop ready files past TTL; mark interrupted running jobs as error."""
+def _recover_interrupted_clip_jobs() -> None:
+    """Mark leftover ``running`` jobs as error after a panel restart.
+
+    Call ONLY once at startup (before the clip worker thread starts).
+    Never call from poll/download/worker loop — that would kill live cuts.
+    """
     now = _utc_now()
     conn = db_rw()
     try:
@@ -709,7 +713,17 @@ def _expire_stale_clip_jobs() -> None:
                 """,
                 ("Przerwano wycinanie (restart panelu).", now, now, row["job_id"]),
             )
+        if running:
+            conn.commit()
+    finally:
+        conn.close()
 
+
+def _expire_stale_clip_jobs() -> None:
+    """Expire ``ready`` clips past TTL. Never touches ``running`` or ``queued``."""
+    now = _utc_now()
+    conn = db_rw()
+    try:
         ready = conn.execute(
             """
             SELECT job_id, tmp_dir, finished_at FROM panel_clip_jobs
@@ -968,6 +982,8 @@ def _ensure_clip_worker() -> None:
         if _clip_worker_started.is_set():
             return
         ensure_clip_jobs_table()
+        # Recover interrupted cuts from a previous process BEFORE the worker starts.
+        _recover_interrupted_clip_jobs()
         _expire_stale_clip_jobs()
         # Re-queue jobs left as queued after a clean restart.
         conn = db_rw()
