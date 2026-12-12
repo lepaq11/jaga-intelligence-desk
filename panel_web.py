@@ -6,6 +6,9 @@ Uruchomienie:
     ./.venv/bin/python panel_web.py            # nasłuch na [::]:8088 (IPv6, wymagane przez subdomeny Mikrusa)
     PANEL_PORT=8090 ./.venv/bin/python panel_web.py
 
+Klipy: POST /api/clip → job async (kolejka max 5, 1 cut naraz); poll GET /api/clip/{id};
+potem GET /api/clip/{id}/download. Stan w tabeli panel_clip_jobs (CREATE IF NOT EXISTS).
+
 Konfiguracja (.env w katalogu projektu lub obok tego pliku, albo zmienne środowiskowe):
     PANEL_USER=jaga              (opcjonalnie, domyślnie "jaga")
     PANEL_PASS=...               (wymagane — bez hasła panel się nie uruchomi)
@@ -19,6 +22,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -29,6 +33,8 @@ import tempfile
 import threading
 import time
 import unicodedata
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -36,12 +42,14 @@ from urllib.parse import quote
 from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
-from starlette.concurrency import run_in_threadpool
 
 APP_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = Path(__file__).resolve().parent
 
 MAX_CLIP_SECONDS = 300
+MAX_CLIP_QUEUE = 5
+CLIP_READY_TTL_SECONDS = 900
+CLIP_JOB_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 PLACEHOLDERS = {"TUTAJ_USTAW_HASLO", "changeme", "password", "haslo"}
 
@@ -120,11 +128,26 @@ def password_problem() -> str | None:
 # Database (read-only)
 # --------------------------------------------------------------------------- #
 def db() -> sqlite3.Connection:
+    """Read-only connection for pipeline tables (videos / segments)."""
     if not DB_PATH.exists():
         raise FileNotFoundError(f"Brak bazy danych: {DB_PATH}")
     conn = sqlite3.connect(f"file:{quote(str(DB_PATH))}?mode=ro", uri=True, timeout=10)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def db_rw() -> sqlite3.Connection:
+    """Read-write connection for panel-only state (panel_clip_jobs)."""
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_PATH), timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def _like(term: str) -> str:
@@ -380,7 +403,7 @@ def api_segments(
 
 
 # --------------------------------------------------------------------------- #
-# API: clip cutting (yt-dlp + ffmpeg on Mikrus)
+# API: async clip jobs (yt-dlp + ffmpeg on Mikrus)
 # --------------------------------------------------------------------------- #
 class ClipRequest(BaseModel):
     video_id: str
@@ -389,7 +412,9 @@ class ClipRequest(BaseModel):
     title_hint: str | None = None
 
 
-_clip_lock = threading.BoundedSemaphore(1)
+_clip_queue: queue.Queue[str] = queue.Queue()
+_clip_worker_started = threading.Event()
+_clip_worker_lock = threading.Lock()
 
 
 def _tool_env() -> dict[str, str]:
@@ -426,7 +451,9 @@ def _slug(text: str | None, fallback: str) -> str:
     return norm[:48] or fallback
 
 
-def _cleanup(path: str) -> None:
+def _cleanup(path: str | None) -> None:
+    if not path:
+        return
     shutil.rmtree(path, ignore_errors=True)
 
 
@@ -457,33 +484,208 @@ def _err(msg: str, status: int, detail: str | None = None) -> JSONResponse:
     return JSONResponse(body, status_code=status)
 
 
-def _run_clip(video_id: str, start: float, end: float, title_hint: str | None):
+def ensure_clip_jobs_table() -> None:
+    """Panel-only table; does not alter pipeline schema.sql tables."""
+    conn = db_rw()
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS panel_clip_jobs (
+                job_id         TEXT PRIMARY KEY,
+                video_id       TEXT NOT NULL,
+                start_seconds  REAL NOT NULL,
+                end_seconds    REAL NOT NULL,
+                title_hint     TEXT,
+                status         TEXT NOT NULL,
+                error_message  TEXT,
+                filename       TEXT,
+                file_path      TEXT,
+                tmp_dir        TEXT,
+                created_at     TEXT NOT NULL,
+                updated_at     TEXT NOT NULL,
+                finished_at    TEXT
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_panel_clip_jobs_status "
+            "ON panel_clip_jobs(status)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _job_row(job_id: str) -> dict[str, Any] | None:
+    conn = db_rw()
+    try:
+        row = conn.execute(
+            "SELECT * FROM panel_clip_jobs WHERE job_id = ?", (job_id,)
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def _update_job(job_id: str, **fields: Any) -> None:
+    if not fields:
+        return
+    fields = dict(fields)
+    fields["updated_at"] = _utc_now()
+    cols = ", ".join(f"{k} = ?" for k in fields)
+    conn = db_rw()
+    try:
+        conn.execute(
+            f"UPDATE panel_clip_jobs SET {cols} WHERE job_id = ?",
+            [*fields.values(), job_id],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _count_active_jobs() -> int:
+    conn = db_rw()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM panel_clip_jobs WHERE status IN ('queued', 'running')"
+        ).fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        conn.close()
+
+
+def _expire_stale_clip_jobs() -> None:
+    """Drop ready files past TTL; mark interrupted running jobs as error."""
+    now = _utc_now()
+    conn = db_rw()
+    try:
+        running = conn.execute(
+            "SELECT job_id, tmp_dir FROM panel_clip_jobs WHERE status = 'running'"
+        ).fetchall()
+        for row in running:
+            _cleanup(row["tmp_dir"])
+            conn.execute(
+                """
+                UPDATE panel_clip_jobs
+                SET status = 'error',
+                    error_message = ?,
+                    file_path = NULL,
+                    tmp_dir = NULL,
+                    updated_at = ?,
+                    finished_at = ?
+                WHERE job_id = ?
+                """,
+                ("Przerwano wycinanie (restart panelu).", now, now, row["job_id"]),
+            )
+
+        ready = conn.execute(
+            """
+            SELECT job_id, tmp_dir, finished_at FROM panel_clip_jobs
+            WHERE status = 'ready'
+            """
+        ).fetchall()
+        for row in ready:
+            finished = row["finished_at"] or ""
+            try:
+                finished_dt = datetime.fromisoformat(finished.replace("Z", "+00:00"))
+                age = (datetime.now(timezone.utc) - finished_dt).total_seconds()
+            except Exception:
+                age = CLIP_READY_TTL_SECONDS + 1
+            if age > CLIP_READY_TTL_SECONDS:
+                _cleanup(row["tmp_dir"])
+                conn.execute(
+                    """
+                    UPDATE panel_clip_jobs
+                    SET status = 'expired',
+                        file_path = NULL,
+                        tmp_dir = NULL,
+                        updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (now, row["job_id"]),
+                )
+        conn.commit()
+    finally:
+        conn.close()
+    _sweep_old_tmp()
+
+
+def _validate_clip_request(req: ClipRequest) -> tuple[str, float, float] | JSONResponse:
+    video_id = (req.video_id or "").strip()
+    if not VIDEO_ID_RE.match(video_id):
+        return _err("Nieprawidłowy video_id (oczekiwano 11 znaków ID YouTube).", 400)
+    start, end = float(req.start_seconds), float(req.end_seconds)
+    if not (start == start and end == end) or start in (float("inf"), float("-inf")) or end in (
+        float("inf"),
+        float("-inf"),
+    ):
+        return _err("Nieprawidłowe czasy.", 400)
+    if start < 0:
+        return _err("Czas 'Od' nie może być ujemny.", 400)
+    if end <= start:
+        return _err("Czas 'Do' musi być późniejszy niż 'Od'.", 400)
+    if end - start > MAX_CLIP_SECONDS:
+        return _err(f"Klip może mieć maksymalnie {MAX_CLIP_SECONDS} s (5 min).", 400)
+    if start > 24 * 3600:
+        return _err("Czas 'Od' jest poza zakresem.", 400)
+    return video_id, start, end
+
+
+def _job_public(job: dict[str, Any]) -> dict[str, Any]:
+    out = {
+        "job_id": job["job_id"],
+        "status": job["status"],
+        "video_id": job["video_id"],
+        "start_seconds": job["start_seconds"],
+        "end_seconds": job["end_seconds"],
+        "created_at": job["created_at"],
+        "updated_at": job["updated_at"],
+        "finished_at": job.get("finished_at"),
+        "filename": job.get("filename"),
+        "error": job.get("error_message"),
+        "download_url": None,
+    }
+    if job["status"] == "ready":
+        out["download_url"] = f"/api/clip/{job['job_id']}/download"
+    return out
+
+
+def _cut_clip_to_tmp(
+    video_id: str, start: float, end: float, title_hint: str | None
+) -> tuple[str, str, str] | tuple[None, None, str]:
+    """Returns (tmp_dir, file_path, filename) or (None, None, error_message)."""
     ytdlp = _find_tool("yt-dlp")
     if not ytdlp:
-        return _err("Nie znaleziono yt-dlp na serwerze.", 500)
+        return None, None, "Nie znaleziono yt-dlp na serwerze."
     if not _find_tool("ffmpeg"):
-        return _err("Brak ffmpeg na serwerze. Zainstaluj: apt-get install -y ffmpeg", 500)
+        return None, None, "Brak ffmpeg na serwerze. Zainstaluj: apt-get install -y ffmpeg"
 
     _sweep_old_tmp()
     tmpdir = tempfile.mkdtemp(prefix="jaga-clip-")
-    keep = False
-    try:
-        def fmt_sec(x: float) -> str:
-            return f"{x:.3f}".rstrip("0").rstrip(".")
 
-        cmd = [
-            ytdlp,
-            "--remote-components", "ejs:github",
-            "--ignore-no-formats-error",
-            "--no-playlist",
-            "--no-progress",
-            "--download-sections", f"*{fmt_sec(start)}-{fmt_sec(end)}",
-            "--force-keyframes-at-cuts",
-            "-f", "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/b[ext=mp4]/best",
-            "--merge-output-format", "mp4",
-            "-o", os.path.join(tmpdir, "clip.%(ext)s"),
-            f"https://www.youtube.com/watch?v={video_id}",
-        ]
+    def fmt_sec(x: float) -> str:
+        return f"{x:.3f}".rstrip("0").rstrip(".")
+
+    cmd = [
+        ytdlp,
+        "--remote-components",
+        "ejs:github",
+        "--ignore-no-formats-error",
+        "--no-playlist",
+        "--no-progress",
+        "--download-sections",
+        f"*{fmt_sec(start)}-{fmt_sec(end)}",
+        "--force-keyframes-at-cuts",
+        "-f",
+        "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/b[ext=mp4]/best",
+        "--merge-output-format",
+        "mp4",
+        "-o",
+        os.path.join(tmpdir, "clip.%(ext)s"),
+        f"https://www.youtube.com/watch?v={video_id}",
+    ]
+    try:
         try:
             proc = subprocess.run(
                 cmd,
@@ -496,7 +698,8 @@ def _run_clip(video_id: str, start: float, end: float, title_hint: str | None):
                 errors="replace",
             )
         except subprocess.TimeoutExpired:
-            return _err("Przekroczono czas wycinania klipu. Spróbuj krótszy fragment.", 504)
+            _cleanup(tmpdir)
+            return None, None, "Przekroczono czas wycinania klipu. Spróbuj krótszy fragment."
 
         def _has_output() -> bool:
             return any(
@@ -504,7 +707,6 @@ def _run_clip(video_id: str, start: float, end: float, title_hint: str | None):
                 for p in Path(tmpdir).iterdir()
             )
 
-        # YouTube sometimes answers ffmpeg's ranged request with 403; one retry usually succeeds.
         if (proc.returncode != 0 or not _has_output()) and "403" in (proc.stderr or ""):
             for p in Path(tmpdir).iterdir():
                 if p.is_file():
@@ -512,75 +714,238 @@ def _run_clip(video_id: str, start: float, end: float, title_hint: str | None):
             time.sleep(2)
             try:
                 proc = subprocess.run(
-                    cmd, cwd=tmpdir, env=_tool_env(), stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE, timeout=CLIP_TIMEOUT, text=True, errors="replace",
+                    cmd,
+                    cwd=tmpdir,
+                    env=_tool_env(),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=CLIP_TIMEOUT,
+                    text=True,
+                    errors="replace",
                 )
             except subprocess.TimeoutExpired:
-                return _err("Przekroczono czas wycinania klipu. Spróbuj krótszy fragment.", 504)
+                _cleanup(tmpdir)
+                return None, None, "Przekroczono czas wycinania klipu. Spróbuj krótszy fragment."
 
         files = sorted(
-            (p for p in Path(tmpdir).iterdir() if p.is_file() and p.suffix.lower() in (".mp4", ".mkv", ".webm")),
+            (
+                p
+                for p in Path(tmpdir).iterdir()
+                if p.is_file() and p.suffix.lower() in (".mp4", ".mkv", ".webm")
+            ),
             key=lambda p: (p.suffix.lower() != ".mp4", -p.stat().st_size),
         )
         if proc.returncode != 0 or not files:
             stderr = (proc.stderr or "") + "\n" + (proc.stdout or "")
             low = stderr.lower()
-            if "ffmpeg" in low and ("not installed" in low or "not found" in low or "ffmpeg-location" in low):
-                return _err("Brak ffmpeg na serwerze. Zainstaluj: apt-get install -y ffmpeg", 500, stderr)
+            _cleanup(tmpdir)
+            if "ffmpeg" in low and (
+                "not installed" in low or "not found" in low or "ffmpeg-location" in low
+            ):
+                return None, None, "Brak ffmpeg na serwerze. Zainstaluj: apt-get install -y ffmpeg"
             if "sign in to confirm" in low or "not a bot" in low:
-                return _err("YouTube wymaga potwierdzenia (bot-check) dla tego IP.", 502, stderr)
+                return None, None, "YouTube wymaga potwierdzenia (bot-check) dla tego IP."
             if "not available" in low or "private video" in low or "removed" in low:
-                return _err("Film jest niedostępny na YouTube.", 502, stderr)
-            return _err("yt-dlp nie zdołał wyciąć klipu.", 502, stderr)
+                return None, None, "Film jest niedostępny na YouTube."
+            return None, None, "yt-dlp nie zdołał wyciąć klipu."
 
         src = files[0]
         name = f"jaga_{video_id}_{fmt_time(start).replace(':', '-')}_{fmt_time(end).replace(':', '-')}"
         if title_hint:
             name = f"{_slug(title_hint, 'klip')}_{name}"
         filename = f"{name}{src.suffix.lower()}"
-        keep = True
-        resp = FileResponse(
-            str(src),
-            media_type="video/mp4" if src.suffix.lower() == ".mp4" else "application/octet-stream",
-            filename=filename,
+        return tmpdir, str(src), filename
+    except Exception as exc:  # noqa: BLE001
+        _cleanup(tmpdir)
+        return None, None, f"Błąd wycinania: {exc}"
+
+
+def _process_clip_job(job_id: str) -> None:
+    job = _job_row(job_id)
+    if not job or job["status"] != "queued":
+        return
+    _update_job(job_id, status="running", error_message=None)
+    tmp_dir, file_path, filename_or_err = _cut_clip_to_tmp(
+        job["video_id"],
+        float(job["start_seconds"]),
+        float(job["end_seconds"]),
+        job.get("title_hint"),
+    )
+    finished = _utc_now()
+    if not tmp_dir or not file_path:
+        _update_job(
+            job_id,
+            status="error",
+            error_message=_sanitize_detail(filename_or_err or "Nieznany błąd."),
+            file_path=None,
+            tmp_dir=None,
+            filename=None,
+            finished_at=finished,
         )
-        resp._clip_tmpdir = tmpdir  # cleaned up by BackgroundTasks
-        return resp
-    finally:
-        if not keep:
-            _cleanup(tmpdir)
+        return
+    _update_job(
+        job_id,
+        status="ready",
+        error_message=None,
+        file_path=file_path,
+        tmp_dir=tmp_dir,
+        filename=filename_or_err,
+        finished_at=finished,
+    )
+
+
+def _clip_worker_loop() -> None:
+    while True:
+        job_id = _clip_queue.get()
+        try:
+            _expire_stale_clip_jobs()
+            _process_clip_job(job_id)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                _update_job(
+                    job_id,
+                    status="error",
+                    error_message=_sanitize_detail(f"Błąd workera: {exc}"),
+                    finished_at=_utc_now(),
+                    file_path=None,
+                    tmp_dir=None,
+                )
+            except Exception:
+                pass
+        finally:
+            _clip_queue.task_done()
+
+
+def _ensure_clip_worker() -> None:
+    with _clip_worker_lock:
+        if _clip_worker_started.is_set():
+            return
+        ensure_clip_jobs_table()
+        _expire_stale_clip_jobs()
+        # Re-queue jobs left as queued after a clean restart.
+        conn = db_rw()
+        try:
+            rows = conn.execute(
+                "SELECT job_id FROM panel_clip_jobs WHERE status = 'queued' ORDER BY created_at"
+            ).fetchall()
+        finally:
+            conn.close()
+        thread = threading.Thread(target=_clip_worker_loop, name="jaga-clip-worker", daemon=True)
+        thread.start()
+        _clip_worker_started.set()
+        for row in rows:
+            _clip_queue.put(row["job_id"])
+
+
+@app.on_event("startup")
+def _on_startup() -> None:
+    try:
+        _ensure_clip_worker()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[jaga-panel] UWAGA: nie udało się wystartować clip workera: {exc}", file=sys.stderr)
 
 
 @app.post("/api/clip")
-async def api_clip(req: ClipRequest):
-    video_id = (req.video_id or "").strip()
-    if not VIDEO_ID_RE.match(video_id):
-        return _err("Nieprawidłowy video_id (oczekiwano 11 znaków ID YouTube).", 400)
-    start, end = float(req.start_seconds), float(req.end_seconds)
-    if not (start == start and end == end) or start in (float("inf"), float("-inf")) or end in (float("inf"), float("-inf")):
-        return _err("Nieprawidłowe czasy.", 400)
-    if start < 0:
-        return _err("Czas 'Od' nie może być ujemny.", 400)
-    if end <= start:
-        return _err("Czas 'Do' musi być późniejszy niż 'Od'.", 400)
-    if end - start > MAX_CLIP_SECONDS:
-        return _err(f"Klip może mieć maksymalnie {MAX_CLIP_SECONDS} s (5 min).", 400)
-    if start > 24 * 3600:
-        return _err("Czas 'Od' jest poza zakresem.", 400)
+def api_clip_create(req: ClipRequest):
+    """Enqueue an async clip job; client polls GET /api/clip/{job_id}."""
+    validated = _validate_clip_request(req)
+    if isinstance(validated, JSONResponse):
+        return validated
+    video_id, start, end = validated
 
-    if not _clip_lock.acquire(blocking=False):
-        return _err("Mikrus już wycina inny klip. Poczekaj chwilę i spróbuj ponownie.", 429)
     try:
-        result = await run_in_threadpool(_run_clip, video_id, start, end, req.title_hint)
-    finally:
-        _clip_lock.release()
+        _ensure_clip_worker()
+    except Exception as exc:  # noqa: BLE001
+        return _err(f"Nie można uruchomić kolejki klipów: {exc}", 503)
 
-    if isinstance(result, FileResponse):
-        tmpdir = getattr(result, "_clip_tmpdir", str(Path(result.path).parent))
-        bg = BackgroundTasks()
-        bg.add_task(_cleanup, tmpdir)
-        result.background = bg
-    return result
+    if _count_active_jobs() >= MAX_CLIP_QUEUE:
+        return _err(
+            f"Kolejka klipów jest pełna (max {MAX_CLIP_QUEUE}). Spróbuj za chwilę.",
+            429,
+        )
+
+    job_id = uuid.uuid4().hex
+    now = _utc_now()
+    conn = db_rw()
+    try:
+        conn.execute(
+            """
+            INSERT INTO panel_clip_jobs (
+                job_id, video_id, start_seconds, end_seconds, title_hint,
+                status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)
+            """,
+            (job_id, video_id, start, end, req.title_hint, now, now),
+        )
+        conn.commit()
+    except sqlite3.Error as exc:
+        return _err(f"Błąd bazy (job): {exc}", 500)
+    finally:
+        conn.close()
+
+    _clip_queue.put(job_id)
+    job = _job_row(job_id)
+    body = _job_public(job or {"job_id": job_id, "status": "queued", "video_id": video_id,
+                               "start_seconds": start, "end_seconds": end,
+                               "created_at": now, "updated_at": now})
+    body["poll_url"] = f"/api/clip/{job_id}"
+    return JSONResponse(body, status_code=202)
+
+
+@app.get("/api/clip/{job_id}")
+def api_clip_status(job_id: str):
+    if not CLIP_JOB_ID_RE.match(job_id):
+        return _err("Nieprawidłowy job_id.", 400)
+    try:
+        _expire_stale_clip_jobs()
+    except Exception:
+        pass
+    job = _job_row(job_id)
+    if not job:
+        return _err("Nie znaleziono joba klipu.", 404)
+    return JSONResponse(_job_public(job))
+
+
+@app.get("/api/clip/{job_id}/download")
+def api_clip_download(job_id: str, background_tasks: BackgroundTasks):
+    if not CLIP_JOB_ID_RE.match(job_id):
+        return _err("Nieprawidłowy job_id.", 400)
+    job = _job_row(job_id)
+    if not job:
+        return _err("Nie znaleziono joba klipu.", 404)
+    if job["status"] == "expired":
+        return _err("Klip wygasł — wytnij ponownie.", 410)
+    if job["status"] != "ready":
+        return _err(f"Klip jeszcze niegotowy (status: {job['status']}).", 409)
+    path = job.get("file_path")
+    tmp_dir = job.get("tmp_dir")
+    if not path or not Path(path).is_file():
+        _update_job(
+            job_id,
+            status="error",
+            error_message="Brak pliku klipu na dysku.",
+            file_path=None,
+            tmp_dir=None,
+        )
+        _cleanup(tmp_dir)
+        return _err("Brak pliku klipu na dysku — wytnij ponownie.", 404)
+
+    filename = job.get("filename") or Path(path).name
+    media = "video/mp4" if Path(path).suffix.lower() == ".mp4" else "application/octet-stream"
+    resp = FileResponse(path, media_type=media, filename=filename)
+
+    def _after_download() -> None:
+        _cleanup(tmp_dir)
+        _update_job(
+            job_id,
+            status="downloaded",
+            file_path=None,
+            tmp_dir=None,
+            updated_at=_utc_now(),
+        )
+
+    background_tasks.add_task(_after_download)
+    return resp
 
 
 # --------------------------------------------------------------------------- #
@@ -755,7 +1120,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
         </button>
         <div id="cutProgress" class="hidden mt-2">
           <div class="h-1 rounded-full bg-zinc-800 overflow-hidden"><div class="h-full w-1/3 bg-jaga-yellow/80 animate-pulse rounded-full"></div></div>
-          <div class="mt-1.5 text-[11px] text-zinc-500 text-center">Mikrus pobiera i wycina fragment (zwykle 10–60 s). Nie zamykaj karty.</div>
+          <div id="cutProgressLabel" class="mt-1.5 text-[11px] text-zinc-500 text-center">Klip w kolejce na Mikrusie…</div>
         </div>
       </div>
     </div>
@@ -998,26 +1363,63 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     if (state.selected && !isNaN(a)) el('player').src = 'https://www.youtube.com/embed/' + state.selected.video_id + '?start=' + Math.floor(a) + '&autoplay=1&rel=0';
   });
 
+  function setCutProgress(msg) {
+    const n = el('cutProgressLabel');
+    if (n) n.textContent = msg;
+  }
+  async function pollClipJob(jobId, onStatus) {
+    const started = Date.now();
+    const maxMs = 15 * 60 * 1000;
+    while (Date.now() - started < maxMs) {
+      const r = await api('/api/clip/' + encodeURIComponent(jobId));
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || ('Błąd ' + r.status));
+      if (onStatus) onStatus(j);
+      if (j.status === 'ready') return j;
+      if (j.status === 'error' || j.status === 'expired') throw new Error(j.error || ('Job: ' + j.status));
+      if (j.status === 'downloaded') throw new Error('Klip został już pobrany.');
+      await new Promise((res) => setTimeout(res, 1500));
+    }
+    throw new Error('Timeout oczekiwania na klip (15 min).');
+  }
   async function downloadClip(videoId, start, end, titleHint, btn, progress) {
     const label = btn.querySelector('span');
     const orig = label.textContent;
-    btn.disabled = true; label.textContent = 'Mikrus wycina klip…';
+    btn.disabled = true; label.textContent = 'Kolejka…';
     const spinner = document.createElement('span');
     spinner.className = 'spin inline-block w-4 h-4 rounded-full border-2 border-zinc-950/30 border-t-zinc-950';
     btn.prepend(spinner);
-    if (progress) progress.classList.remove('hidden');
+    if (progress) { progress.classList.remove('hidden'); setCutProgress('Dodawanie do kolejki na Mikrusie…'); }
     try {
       const r = await api('/api/clip', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ video_id: videoId, start_seconds: start, end_seconds: end, title_hint: titleHint || null }) });
+      let created = {};
+      try { created = await r.json(); } catch (e) { created = {}; }
       if (!r.ok) {
-        let msg = 'Błąd ' + r.status;
-        try { const j = await r.json(); msg = j.error || msg; if (j.detail) console.warn(j.detail); }
-        catch (e) { msg = 'Serwer/bramka zwróciła błąd ' + r.status + ' (np. timeout proxy). Spróbuj krótszy klip.'; }
+        let msg = created.error || ('Błąd ' + r.status);
+        if (created.detail) console.warn(created.detail);
+        if (!created.error && (r.status === 502 || r.status === 504)) msg = 'Serwer/bramka zwróciła błąd ' + r.status + '. Spróbuj krótszy klip.';
         throw new Error(msg);
       }
-      const blob = await r.blob();
-      const cd = r.headers.get('content-disposition') || '';
+      const jobId = created.job_id;
+      if (!jobId) throw new Error('Brak job_id w odpowiedzi.');
+      label.textContent = 'W kolejce…';
+      setCutProgress('Klip w kolejce — Mikrus wycina max. 1 fragment naraz.');
+      const job = await pollClipJob(jobId, (j) => {
+        if (j.status === 'queued') { label.textContent = 'W kolejce…'; setCutProgress('Czeka w kolejce na Mikrusie…'); }
+        else if (j.status === 'running') { label.textContent = 'Wycina…'; setCutProgress('Mikrus pobiera i wycina fragment (zwykle 10–60 s). Nie zamykaj karty.'); }
+      });
+      label.textContent = 'Pobieranie…';
+      setCutProgress('Pobieranie gotowego MP4…');
+      const dr = await api(job.download_url || ('/api/clip/' + encodeURIComponent(jobId) + '/download'));
+      if (!dr.ok) {
+        let msg = 'Błąd pobierania ' + dr.status;
+        try { const jj = await dr.json(); msg = jj.error || msg; } catch (e) {}
+        throw new Error(msg);
+      }
+      const blob = await dr.blob();
+      const cd = dr.headers.get('content-disposition') || '';
       const m = cd.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
-      const fname = m ? decodeURIComponent(m[1]) : 'jaga_' + videoId + '.mp4';
+      const fname = m ? decodeURIComponent(m[1]) : (job.filename || ('jaga_' + videoId + '.mp4'));
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a'); a.href = url; a.download = fname; document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 30000);
