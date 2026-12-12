@@ -841,9 +841,10 @@ def _cut_clip_to_tmp(
         "--no-progress",
         "--download-sections",
         f"*{fmt_sec(start)}-{fmt_sec(end)}",
-        "--force-keyframes-at-cuts",
+        # Prefer H.264 (avc1) stream copy — skip --force-keyframes-at-cuts
+        # (full CPU re-encode on Mikrus) and heavy AV1 (itag=398).
         "-f",
-        "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/b[ext=mp4]/best",
+        "bv*[height<=720][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/best",
         "--merge-output-format",
         "mp4",
         "-o",
