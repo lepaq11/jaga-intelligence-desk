@@ -7,7 +7,8 @@ Uruchomienie:
     PANEL_PORT=8090 ./.venv/bin/python panel_web.py
 
 Klipy: POST /api/clip → job async (kolejka max 5, 1 cut naraz); poll GET /api/clip/{id};
-potem GET /api/clip/{id}/download. Stan w tabeli panel_clip_jobs (CREATE IF NOT EXISTS).
+GET /api/clips (ostatnie 20); GET /api/clip/{id}/download (?inline=1 = podgląd).
+Stan w tabeli panel_clip_jobs (CREATE IF NOT EXISTS).
 
 Konfiguracja (.env w katalogu projektu lub obok tego pliku, albo zmienne środowiskowe):
     PANEL_USER=jaga              (opcjonalnie, domyślnie "jaga")
@@ -789,12 +790,16 @@ def _job_public(job: dict[str, Any]) -> dict[str, Any]:
         "finished_at": job.get("finished_at"),
         "filename": job.get("filename"),
         "error": job.get("error_message"),
+        "error_message": job.get("error_message"),
         "download_url": None,
+        "preview_url": None,
         "file_size": None,
         "expires_in_seconds": None,
     }
     if job["status"] == "ready":
-        out["download_url"] = f"/api/clip/{job['job_id']}/download"
+        jid = job["job_id"]
+        out["download_url"] = f"/api/clip/{jid}/download"
+        out["preview_url"] = f"/api/clip/{jid}/download?inline=1"
         path = job.get("file_path")
         if path:
             try:
@@ -1069,9 +1074,34 @@ def api_clip_status(job_id: str):
     return JSONResponse(_job_public(job))
 
 
+@app.get("/api/clips")
+def api_clips_list():
+    """Last 20 clip jobs for the persistent queue / download panel."""
+    try:
+        _ensure_clip_worker()
+        _expire_stale_clip_jobs()
+    except Exception:
+        pass
+    conn = db_rw()
+    try:
+        rows = conn.execute(
+            """
+            SELECT * FROM panel_clip_jobs
+            ORDER BY created_at DESC
+            LIMIT 20
+            """
+        ).fetchall()
+    except sqlite3.Error as exc:
+        return _err(f"Błąd bazy (clips): {exc}", 500)
+    finally:
+        conn.close()
+    items = [_job_public(dict(row)) for row in rows]
+    return JSONResponse({"items": items, "count": len(items)})
+
+
 @app.get("/api/clip/{job_id}/download")
-def api_clip_download(job_id: str):
-    """Serve ready MP4. File stays until TTL expiry (see _expire_stale_clip_jobs)."""
+def api_clip_download(job_id: str, inline: int = 0):
+    """Serve ready MP4. ``?inline=1`` for ``<video>`` preview; default forces download."""
     if not CLIP_JOB_ID_RE.match(job_id):
         return _err("Nieprawidłowy job_id.", 400)
     try:
@@ -1102,9 +1132,18 @@ def api_clip_download(job_id: str):
     # ASCII-safe Content-Disposition filename (Chrome / Basic Auth downloads).
     safe_name = re.sub(r"[^\w.\-]+", "_", filename) or "jaga_clip.mp4"
     media = "video/mp4" if Path(path).suffix.lower() == ".mp4" else "application/octet-stream"
-    resp = FileResponse(path, media_type=media, filename=safe_name)
-    resp.headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
+    as_inline = bool(inline)
+    disposition = "inline" if as_inline else "attachment"
+    resp = FileResponse(
+        path,
+        media_type=media,
+        filename=safe_name,
+        content_disposition_type=disposition,
+    )
+    resp.headers["Content-Disposition"] = f'{disposition}; filename="{safe_name}"'
     resp.headers["Cache-Control"] = "no-store"
+    if as_inline:
+        resp.headers["Accept-Ranges"] = "bytes"
     return resp
 
 
@@ -1774,6 +1813,21 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   <div class="md:hidden max-w-[1600px] mx-auto px-4 pb-3 flex items-center gap-2 text-xs overflow-x-auto" id="statsMobile"></div>
 </header>
 
+<section class="max-w-[1600px] mx-auto px-4 sm:px-6 pt-4">
+  <div class="rounded-2xl border border-zinc-800 bg-ink-900 overflow-hidden">
+    <div class="px-4 py-3 border-b border-zinc-800 flex items-center justify-between gap-2">
+      <div>
+        <div class="font-semibold text-sm">Kolejka i gotowe klipy MP4</div>
+        <div class="text-[11px] text-zinc-500">Ostatnie 20 jobów · odświeżanie przy aktywnym wycinaniu</div>
+      </div>
+      <button id="clipsRefresh" type="button" class="text-xs rounded-lg border border-zinc-700 px-2.5 py-1.5 hover:bg-zinc-800">Odśwież</button>
+    </div>
+    <div id="clipsList" class="divide-y divide-zinc-800/80 max-h-[360px] overflow-y-auto text-sm">
+      <div class="px-4 py-6 text-center text-zinc-500 text-xs">Ładowanie kolejki klipów…</div>
+    </div>
+  </div>
+</section>
+
 <!-- ========== TAB: Streamy ========== -->
 <div id="tabStreams" class="max-w-[1600px] mx-auto px-4 sm:px-6 py-5 space-y-4">
   <div class="flex flex-wrap gap-2 items-center">
@@ -1996,6 +2050,8 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   const state = { q: '', channel: '', jaga: true, sort: 'newest', offset: 0, limit: 40, total: 0, items: [], selected: null, loading: false, source_kind: 'streams', video_id: '', tab: 'streams' };
   const streams = { q: '', channel: '', status: '', freshness: 'all', offset: 0, limit: 40, total: 0, items: [], loading: false };
   let jobsPollTimer = null;
+  let clipsPollTimer = null;
+  const clipPreviewOpen = new Set();
 
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const pad = (n) => String(n).padStart(2, '0');
@@ -2319,25 +2375,121 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     const n = el('cutProgressLabel');
     if (n) n.textContent = msg;
   }
+  function fmtClipRange(job) {
+    return fmt(job.start_seconds) + '–' + fmt(job.end_seconds);
+  }
+  function clipStatusLabel(st) {
+    if (st === 'ready') return 'gotowy';
+    if (st === 'queued') return 'w kolejce';
+    if (st === 'running') return 'wycina';
+    if (st === 'error') return 'błąd';
+    if (st === 'expired') return 'wygasł';
+    return st || '?';
+  }
+  function clipStatusClass(st) {
+    if (st === 'ready') return 'bg-emerald-950 text-emerald-300 border-emerald-800/60';
+    if (st === 'queued') return 'bg-zinc-800 text-zinc-300 border-zinc-700';
+    if (st === 'running') return 'bg-jaga-yellow/15 text-jaga-yellow border-jaga-yellow/40';
+    if (st === 'error') return 'bg-red-950 text-red-300 border-red-900/60';
+    return 'bg-zinc-900 text-zinc-500 border-zinc-800';
+  }
+  function renderClips(items) {
+    const box = el('clipsList');
+    if (!box) return;
+    if (!items || !items.length) {
+      box.innerHTML = '<div class="px-4 py-6 text-center text-zinc-500 text-xs">Brak jobów klipów — wytnij fragment z segmentu lub własnego linku.</div>';
+      return;
+    }
+    box.innerHTML = items.map((job) => {
+      const jid = job.job_id;
+      const mb = (job.file_size != null) ? (Number(job.file_size) / 1048576).toFixed(1) : '?';
+      const mins = (job.expires_in_seconds != null) ? Math.max(0, Math.round(Number(job.expires_in_seconds) / 60)) : null;
+      const href = job.download_url || ('/api/clip/' + encodeURIComponent(jid) + '/download');
+      const preview = job.preview_url || (href + (href.includes('?') ? '&' : '?') + 'inline=1');
+      const fname = job.filename || ('jaga_' + (job.video_id || 'clip') + '.mp4');
+      const open = clipPreviewOpen.has(jid);
+      let actions = '';
+      if (job.status === 'ready') {
+        actions =
+          '<div class="mt-2 flex flex-wrap gap-2">' +
+            '<a href="' + esc(href) + '" download="' + esc(fname) + '" ' +
+              'class="inline-flex items-center gap-1.5 rounded-lg border border-jaga-yellow/50 bg-jaga-yellow/15 hover:bg-jaga-yellow/25 text-jaga-yellow font-semibold px-3 py-1.5 text-xs">' +
+              'Pobierz MP4 (' + esc(mb) + ' MB)</a>' +
+            '<button type="button" data-clip-preview="' + esc(jid) + '" ' +
+              'class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 hover:bg-zinc-800 px-3 py-1.5 text-xs">' +
+              (open ? 'Ukryj podgląd' : 'Podgląd') + '</button>' +
+          '</div>' +
+          (mins != null ? '<div class="mt-1 text-[11px] text-zinc-500">Link ważny ok. ' + esc(mins) + ' min.</div>' : '') +
+          '<div id="clipPrev-' + esc(jid) + '" class="' + (open ? '' : 'hidden') + ' mt-2">' +
+            (open
+              ? '<video controls preload="metadata" class="w-full max-h-56 rounded-lg bg-black" src="' + esc(preview) + '"></video>'
+              : '') +
+          '</div>';
+      } else if (job.status === 'error') {
+        actions = '<div class="mt-1.5 text-xs text-red-400">' + esc(job.error_message || job.error || 'Błąd wycinania') + '</div>';
+      }
+      return '<div class="px-4 py-3" data-clip-job="' + esc(jid) + '">' +
+        '<div class="flex flex-wrap items-center gap-2">' +
+          '<span class="rounded-md border px-2 py-0.5 text-[11px] font-medium ' + clipStatusClass(job.status) + '">' + esc(clipStatusLabel(job.status)) + '</span>' +
+          '<span class="font-mono text-xs text-zinc-300">' + esc(fmtClipRange(job)) + '</span>' +
+          '<span class="text-[11px] text-zinc-500 truncate">YT ' + esc(job.video_id || '') + '</span>' +
+          '<span class="ml-auto text-[11px] text-zinc-600">' + esc((job.created_at || '').replace('T', ' ').slice(0, 19)) + '</span>' +
+        '</div>' + actions +
+      '</div>';
+    }).join('');
+  }
+  function scheduleClipsPoll(items) {
+    const busy = (items || []).some((j) => j.status === 'queued' || j.status === 'running');
+    if (clipsPollTimer) { clearTimeout(clipsPollTimer); clipsPollTimer = null; }
+    if (busy) clipsPollTimer = setTimeout(() => loadClips(true), 2000);
+  }
+  async function loadClips(silent) {
+    try {
+      const r = await api('/api/clips');
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || ('Błąd ' + r.status));
+      const items = d.items || [];
+      renderClips(items);
+      scheduleClipsPoll(items);
+    } catch (e) {
+      if (!silent) {
+        const box = el('clipsList');
+        if (box) box.innerHTML = '<div class="px-4 py-4 text-center text-red-400 text-xs">' + esc(e.message) + '</div>';
+      }
+      scheduleClipsPoll([{ status: 'running' }]);
+    }
+  }
+  el('clipsList').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-clip-preview]');
+    if (!btn) return;
+    const jid = btn.dataset.clipPreview;
+    if (clipPreviewOpen.has(jid)) clipPreviewOpen.delete(jid);
+    else clipPreviewOpen.add(jid);
+    loadClips(true);
+  });
+  el('clipsRefresh').addEventListener('click', () => loadClips(false));
   function showClipDownloadLink(job, container) {
     if (!container || !job) return;
     const href = job.download_url || ('/api/clip/' + encodeURIComponent(job.job_id) + '/download');
+    const preview = job.preview_url || (href + (href.includes('?') ? '&' : '?') + 'inline=1');
     const fname = job.filename || ('jaga_' + (job.video_id || 'clip') + '.mp4');
     const mb = (job.file_size != null) ? (Number(job.file_size) / 1048576).toFixed(1) : '?';
     const mins = (job.expires_in_seconds != null) ? Math.max(1, Math.round(Number(job.expires_in_seconds) / 60)) : 15;
+    const jid = job.job_id;
     container.innerHTML =
-      '<a id="clipDlLink" href="' + esc(href) + '" download="' + esc(fname) + '" ' +
+      '<a href="' + esc(href) + '" download="' + esc(fname) + '" ' +
       'class="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-jaga-yellow/50 bg-jaga-yellow/15 hover:bg-jaga-yellow/25 text-jaga-yellow font-semibold py-2.5 text-sm">' +
       '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0 4-4m-4 4-4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>' +
       'Pobierz MP4 (' + esc(mb) + ' MB)</a>' +
-      '<div class="mt-1.5 text-[11px] text-zinc-500 text-center">Kliknij, żeby zapisać w Pobranych (Chrome). Link ważny ok. ' + esc(mins) + ' min.</div>';
+      '<button type="button" data-insp-preview="' + esc(jid) + '" class="mt-2 w-full rounded-xl border border-zinc-700 hover:bg-zinc-800 py-2 text-xs">Podgląd</button>' +
+      '<div id="inspPrev-' + esc(jid) + '" class="hidden mt-2"><video controls preload="metadata" class="w-full max-h-48 rounded-lg bg-black" src="' + esc(preview) + '"></video></div>' +
+      '<div class="mt-1.5 text-[11px] text-zinc-500 text-center">Kliknij „Pobierz MP4”, żeby zapisać w Pobranych (Chrome). Link ważny ok. ' + esc(mins) + ' min.</div>';
     container.classList.remove('hidden');
-    // Best-effort auto download (may be blocked after async poll — button remains).
-    try {
-      const a = document.createElement('a');
-      a.href = href; a.download = fname; a.rel = 'noopener';
-      a.style.display = 'none'; document.body.appendChild(a); a.click(); a.remove();
-    } catch (e) {}
+    const pbtn = container.querySelector('[data-insp-preview]');
+    if (pbtn) pbtn.addEventListener('click', () => {
+      const box = el('inspPrev-' + jid);
+      if (box) box.classList.toggle('hidden');
+    });
   }
   async function pollClipJob(jobId, onStatus) {
     const started = Date.now();
@@ -2377,16 +2529,19 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       if (!jobId) throw new Error('Brak job_id w odpowiedzi.');
       label.textContent = 'W kolejce…';
       setCutProgress('Klip w kolejce — Mikrus wycina max. 1 fragment naraz.');
+      loadClips(true);
       const job = await pollClipJob(jobId, (j) => {
         if (j.status === 'queued') { label.textContent = 'W kolejce…'; setCutProgress('Czeka w kolejce na Mikrusie…'); }
         else if (j.status === 'running') { label.textContent = 'Wycina…'; setCutProgress('Mikrus pobiera i wycina fragment (zwykle 10–60 s). Nie zamykaj karty.'); }
       });
       setCutProgress('Klip gotowy — kliknij „Pobierz MP4”.');
       showClipDownloadLink(job, dlBox);
+      loadClips(true);
       const mb = (job.file_size != null) ? (Number(job.file_size) / 1048576).toFixed(1) : '?';
-      toast('Klip gotowy (' + mb + ' MB). Jeśli Chrome nie pobrał — kliknij „Pobierz MP4”.');
+      toast('Klip gotowy (' + mb + ' MB) — użyj „Pobierz MP4” w kolejce lub poniżej.');
     } catch (e) {
       toast('Nie udało się wyciąć klipu: ' + e.message, 'err', 6000);
+      loadClips(true);
     } finally {
       spinner.remove(); label.textContent = orig; btn.disabled = false;
       if (progress) progress.classList.add('hidden');
@@ -2508,6 +2663,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   renderFreshness();
   placeInspector();
   loadMeta();
+  loadClips(false);
   setTab('streams');
 })();
 </script>
