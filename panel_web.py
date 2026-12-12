@@ -34,10 +34,11 @@ import threading
 import time
 import unicodedata
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
@@ -60,6 +61,12 @@ DISCOVER_STEP = "discover"
 MAX_WORKFLOW_OUTPUT_CHARS = 48_000
 WORKFLOW_TIMEOUT_SECONDS = 7200
 MAX_PROCESS_NEW_STREAMS = 8
+WARSAW_TZ = ZoneInfo("Europe/Warsaw")
+ARCHIVE_AFTER_DAYS = 3
+STREAM_DATE_ORDER_SQL = (
+    "COALESCE(NULLIF(TRIM(v.upload_date), ''), '00000000') DESC, "
+    "COALESCE(v.discovered_at, '') DESC"
+)
 
 # One heavy yt-dlp/ffmpeg/pipeline process at a time on Mikrus (clips + workflow).
 _heavy_lock = threading.Lock()
@@ -208,6 +215,53 @@ def fmt_date(d: Any) -> str | None:
     if re.fullmatch(r"\d{8}", s):
         return f"{s[6:8]}.{s[4:6]}.{s[0:4]}"
     return s
+
+
+def parse_yyyymmdd(value: Any) -> date | None:
+    s = str(value or "").strip()
+    if not re.fullmatch(r"\d{8}", s):
+        return None
+    try:
+        return date(int(s[0:4]), int(s[4:6]), int(s[6:8]))
+    except ValueError:
+        return None
+
+
+def archive_cutoff_yyyymmdd(today: date | None = None) -> str:
+    """Oldest YYYYMMDD still considered fresh (≤ ARCHIVE_AFTER_DAYS ago, Warsaw)."""
+    base = today or datetime.now(WARSAW_TZ).date()
+    return (base - timedelta(days=ARCHIVE_AFTER_DAYS)).strftime("%Y%m%d")
+
+
+def transmission_date_meta(upload_date: Any) -> dict[str, Any]:
+    """Readable date, relative label, and [ARCHIWUM] flag for a stream date."""
+    fmt = fmt_date(upload_date)
+    parsed = parse_yyyymmdd(upload_date)
+    if parsed is None:
+        return {
+            "upload_date_fmt": fmt,
+            "upload_date_relative": None,
+            "days_ago": None,
+            "is_archive": False,
+        }
+    today = datetime.now(WARSAW_TZ).date()
+    days_ago = (today - parsed).days
+    if days_ago < 0:
+        relative = "w przyszłości"
+    elif days_ago == 0:
+        relative = "dziś"
+    elif days_ago == 1:
+        relative = "wczoraj"
+    elif days_ago <= ARCHIVE_AFTER_DAYS:
+        relative = f"{days_ago} dni temu"
+    else:
+        relative = f"{days_ago} dni temu"
+    return {
+        "upload_date_fmt": fmt,
+        "upload_date_relative": relative,
+        "days_ago": days_ago,
+        "is_archive": days_ago > ARCHIVE_AFTER_DAYS,
+    }
 
 
 def fmt_time(seconds: float) -> str:
@@ -390,11 +444,17 @@ def api_segments(
 
     if sort == "relevance":
         order_sql = (
-            "ORDER BY s.relevance_score DESC, v.upload_date DESC, s.video_id, s.start_seconds ASC"
+            "ORDER BY s.relevance_score DESC, "
+            + STREAM_DATE_ORDER_SQL
+            + ", s.video_id, s.start_seconds ASC"
         )
     else:
         sort = "newest"
-        order_sql = "ORDER BY v.upload_date DESC, s.video_id, s.start_seconds ASC"
+        order_sql = (
+            "ORDER BY "
+            + STREAM_DATE_ORDER_SQL
+            + ", s.video_id, s.start_seconds ASC"
+        )
 
     try:
         conn = db()
@@ -429,6 +489,7 @@ def api_segments(
     for r in rows:
         start = float(r["start_seconds"] or 0)
         end = float(r["end_seconds"] or 0)
+        date_meta = transmission_date_meta(r["upload_date"])
         items.append(
             {
                 "segment_id": r["segment_id"],
@@ -436,7 +497,10 @@ def api_segments(
                 "channel_name": r["channel_name"] or "Nieznany kanał",
                 "title": r["title"] or "(bez tytułu)",
                 "upload_date": r["upload_date"],
-                "upload_date_fmt": fmt_date(r["upload_date"]),
+                "upload_date_fmt": date_meta["upload_date_fmt"],
+                "upload_date_relative": date_meta["upload_date_relative"],
+                "is_archive": date_meta["is_archive"],
+                "days_ago": date_meta["days_ago"],
                 "duration": r["duration"],
                 "source_kind": r["source_kind"],
                 "start_time": r["start_time"] or fmt_time(start),
@@ -1270,7 +1334,8 @@ def _unprocessed_stream_ids(limit: int = MAX_PROCESS_NEW_STREAMS) -> list[str]:
                   'waiting_for_post_live_captions', 'post_live_captions_not_visible_to_ytdlp',
                   'only_live_chat_or_subtitles_not_ready'
               )
-            ORDER BY upload_date DESC, discovered_at DESC
+            ORDER BY COALESCE(NULLIF(TRIM(upload_date), ''), '00000000') DESC,
+                     COALESCE(discovered_at, '') DESC
             LIMIT ?
             """,
             (limit,),
@@ -1340,6 +1405,7 @@ def api_streams(
     q: str = "",
     channel: str = "",
     status: str = "",
+    freshness: str = "all",
     limit: int = 50,
     offset: int = 0,
 ) -> JSONResponse:
@@ -1350,6 +1416,21 @@ def api_streams(
     if channel.strip():
         where.append("v.channel_name = ?")
         params.append(channel.strip())
+    freshness_key = (freshness or "all").strip().lower()
+    cutoff = archive_cutoff_yyyymmdd()
+    if freshness_key in ("fresh", "fresh_only"):
+        # ≤3 days ago (Warsaw) or missing date
+        where.append(
+            "(v.upload_date IS NULL OR TRIM(v.upload_date) = '' OR v.upload_date >= ?)"
+        )
+        params.append(cutoff)
+    elif freshness_key in ("archive", "archiwum"):
+        where.append(
+            "(v.upload_date IS NOT NULL AND TRIM(v.upload_date) <> '' AND v.upload_date < ?)"
+        )
+        params.append(cutoff)
+    elif freshness_key not in ("", "all"):
+        return JSONResponse({"error": "Nieznany filtr świeżości."}, status_code=400)
     status_key = status.strip().lower()
     if status_key and status_key != "all":
         if status_key == "discovered":
@@ -1402,7 +1483,7 @@ def api_streams(
                 GROUP BY video_id
             ) j ON j.video_id = v.video_id
             {where_sql}
-            ORDER BY v.upload_date DESC, v.discovered_at DESC
+            ORDER BY {STREAM_DATE_ORDER_SQL}
             LIMIT ? OFFSET ?
             """,
             [*params, limit, offset],
@@ -1415,13 +1496,17 @@ def api_streams(
     items = []
     for r in rows:
         ts = r["transcript_status"] or "not_started"
+        date_meta = transmission_date_meta(r["upload_date"])
         items.append(
             {
                 "video_id": r["video_id"],
                 "title": r["title"] or "(bez tytułu)",
                 "channel_name": r["channel_name"] or "Nieznany kanał",
                 "upload_date": r["upload_date"],
-                "upload_date_fmt": fmt_date(r["upload_date"]),
+                "upload_date_fmt": date_meta["upload_date_fmt"],
+                "upload_date_relative": date_meta["upload_date_relative"],
+                "is_archive": date_meta["is_archive"],
+                "days_ago": date_meta["days_ago"],
                 "duration": r["duration"],
                 "duration_fmt": fmt_duration(r["duration"]),
                 "transcript_status": ts,
@@ -1440,6 +1525,8 @@ def api_streams(
             "total": total,
             "limit": limit,
             "offset": offset,
+            "freshness": freshness_key if freshness_key else "all",
+            "archive_cutoff": cutoff,
             "has_more": offset + len(items) < total,
             "items": items,
         }
@@ -1693,6 +1780,11 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
         <option value="no_subtitles">no_subtitles</option>
         <option value="failed">failed</option>
       </select>
+      <div class="inline-flex rounded-xl border border-zinc-800 bg-ink-950 p-1 text-xs font-medium" id="freshnessToggle">
+        <button data-fresh="all" class="px-3 py-1.5 rounded-lg">Wszystkie</button>
+        <button data-fresh="fresh" class="px-3 py-1.5 rounded-lg">Tylko świeże (≤3 dni)</button>
+        <button data-fresh="archive" class="px-3 py-1.5 rounded-lg">Tylko [ARCHIWUM]</button>
+      </div>
     </div>
     <div id="streamChannels" class="mt-3 flex gap-2 overflow-x-auto pb-1"></div>
   </div>
@@ -1886,7 +1978,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   const el = (id) => document.getElementById(id);
   const MAX_CLIP = 300;
   const state = { q: '', channel: '', jaga: true, sort: 'newest', offset: 0, limit: 40, total: 0, items: [], selected: null, loading: false, source_kind: 'streams', video_id: '', tab: 'streams' };
-  const streams = { q: '', channel: '', status: '', offset: 0, limit: 40, total: 0, items: [], loading: false };
+  const streams = { q: '', channel: '', status: '', freshness: 'all', offset: 0, limit: 40, total: 0, items: [], loading: false };
   let jobsPollTimer = null;
 
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1994,17 +2086,33 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     const c = colors[st] || 'border-zinc-700 text-zinc-400';
     return '<span class="rounded-md border px-1.5 py-0.5 text-[11px] font-medium ' + c + '">' + esc(st) + '</span>';
   }
+  function archiveBadge(isArchive) {
+    return isArchive ? '<span class="rounded-md border border-zinc-500/60 bg-zinc-800/80 text-zinc-300 px-1.5 py-0.5 text-[11px] font-semibold tracking-wide">[ARCHIWUM]</span>' : '';
+  }
+  function dateLabel(s) {
+    const d = s.upload_date_fmt || '';
+    const rel = s.upload_date_relative || '';
+    if (!d && !rel) return 'brak daty';
+    return d + (rel ? ' · ' + rel : '');
+  }
+  function renderFreshness() {
+    document.querySelectorAll('#freshnessToggle button').forEach((b) => {
+      const on = b.dataset.fresh === streams.freshness;
+      b.className = 'px-3 py-1.5 rounded-lg ' + (on ? 'bg-zinc-800 text-jaga-yellow' : 'text-zinc-400 hover:text-zinc-200');
+    });
+  }
   function streamCard(s) {
     const diag = s.skip_reason || s.subtitle_diagnostic || '';
-    return '<article class="rounded-2xl border border-zinc-800 bg-ink-900 p-3.5 sm:p-4">' +
+    const dim = s.is_archive ? 'opacity-70' : '';
+    return '<article class="rounded-2xl border border-zinc-800 bg-ink-900 p-3.5 sm:p-4 ' + dim + '">' +
       '<div class="flex items-center gap-2 text-xs flex-wrap">' +
         '<span class="rounded-md bg-jaga-red/15 text-red-300 border border-jaga-red/30 px-2 py-0.5 font-medium">' + esc(s.channel_name) + '</span>' +
-        '<span class="text-zinc-500">' + esc(s.upload_date_fmt || '') + '</span>' +
+        '<span class="text-zinc-400">' + esc(dateLabel(s)) + '</span>' +
         (s.duration_fmt ? '<span class="font-mono rounded-md bg-zinc-800/80 text-zinc-200 px-2 py-0.5">' + esc(s.duration_fmt) + '</span>' : '') +
         pipelineBadge(s.pipeline_status) +
         '<span class="text-zinc-500">Jaga: <strong class="text-zinc-200">' + esc(s.jaga_segments) + '</strong>/' + esc(s.total_segments) + '</span>' +
       '</div>' +
-      '<div class="mt-1.5 text-sm font-medium text-zinc-100">' + esc(s.title) + '</div>' +
+      '<div class="mt-1.5 text-sm font-medium text-zinc-100 flex flex-wrap items-center gap-2">' + archiveBadge(s.is_archive) + '<span>' + esc(s.title) + '</span></div>' +
       '<div class="mt-1 text-[11px] text-zinc-500 font-mono">' + esc(s.video_id) + (s.live_status ? ' · live_status=' + esc(s.live_status) : '') + '</div>' +
       (diag ? '<div class="mt-2 text-xs text-amber-200/90 line-clamp-2">' + esc(diag) + '</div>' : '') +
       '<div class="mt-3 flex flex-wrap gap-2">' +
@@ -2020,7 +2128,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       streams.offset = 0;
       el('streamList').innerHTML = '<div class="space-y-2.5">' + [1,2,3].map(() => '<div class="h-24 rounded-2xl border border-zinc-800 bg-ink-900 animate-pulse"></div>').join('') + '</div>';
     }
-    const p = new URLSearchParams({ q: streams.q, channel: streams.channel, status: streams.status, limit: streams.limit, offset: streams.offset });
+    const p = new URLSearchParams({ q: streams.q, channel: streams.channel, status: streams.status, freshness: streams.freshness || 'all', limit: streams.limit, offset: streams.offset });
     try {
       const r = await api('/api/streams?' + p);
       const d = await r.json();
@@ -2085,14 +2193,15 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     const rel = s.relevance_score ? '<span class="rounded-md border border-jaga-yellow/30 bg-jaga-yellow/10 text-yellow-200 px-1.5 py-0.5 text-[11px] font-medium">★ ' + esc(s.relevance_score) + '</span>' : '';
     const jaga = s.is_jaga_related ? '' : '<span class="rounded-md border border-zinc-700 text-zinc-500 px-1.5 py-0.5 text-[11px]">spoza Jagi</span>';
     const active = state.selected && state.selected.segment_id === s.segment_id ? 'active' : '';
-    return '<article class="card cursor-pointer rounded-2xl border border-zinc-800 bg-ink-900 p-3.5 sm:p-4 ' + active + '" data-id="' + s.segment_id + '">' +
+    const dim = s.is_archive ? 'opacity-70' : '';
+    return '<article class="card cursor-pointer rounded-2xl border border-zinc-800 bg-ink-900 p-3.5 sm:p-4 ' + active + ' ' + dim + '" data-id="' + s.segment_id + '">' +
       '<div class="flex items-center gap-2 text-xs flex-wrap">' +
         '<span class="rounded-md bg-jaga-red/15 text-red-300 border border-jaga-red/30 px-2 py-0.5 font-medium">' + esc(s.channel_name) + '</span>' +
-        '<span class="text-zinc-500">' + esc(s.upload_date_fmt || '') + '</span>' +
+        '<span class="text-zinc-400">' + esc(dateLabel(s)) + '</span>' +
         '<span class="font-mono rounded-md bg-zinc-800/80 text-zinc-200 px-2 py-0.5">' + esc(s.start_time) + ' – ' + esc(s.end_time) + '</span>' +
         rel + jaga +
       '</div>' +
-      '<div class="mt-1.5 text-[13px] text-zinc-400 truncate">' + esc(s.title) + '</div>' +
+      '<div class="mt-1.5 text-[13px] text-zinc-400 truncate flex items-center gap-2">' + archiveBadge(s.is_archive) + '<span class="truncate">' + esc(s.title) + '</span></div>' +
       '<p class="mt-2 text-sm leading-relaxed text-zinc-200 clamp4">' + highlight(s.text, state.q) + '</p>' +
       (terms ? '<div class="mt-2 flex flex-wrap gap-1.5">' + terms + '</div>' : '') +
     '</article>';
@@ -2141,7 +2250,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     el('inspEmpty').classList.add('hidden');
     el('inspBody').classList.remove('hidden');
     el('iChannel').textContent = s.channel_name;
-    el('iDate').textContent = s.upload_date_fmt || '';
+    el('iDate').textContent = (s.is_archive ? '[ARCHIWUM] ' : '') + dateLabel(s);
     el('iTitle').textContent = s.title;
     el('iLink').href = s.youtube_url;
     el('iTime').textContent = s.start_time + ' – ' + s.end_time;
@@ -2333,6 +2442,10 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   });
   el('streamSearch').addEventListener('input', (e) => { clearTimeout(sdeb); sdeb = setTimeout(() => { streams.q = e.target.value.trim(); loadStreams(); }, 280); });
   el('streamStatus').addEventListener('change', (e) => { streams.status = e.target.value; loadStreams(); });
+  el('freshnessToggle').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-fresh]'); if (!b) return;
+    streams.freshness = b.dataset.fresh; renderFreshness(); loadStreams();
+  });
   el('streamChannels').addEventListener('click', (e) => { const b = e.target.closest('[data-sch]'); if (!b) return; streams.channel = b.dataset.sch; loadMeta(); loadStreams(); });
   el('streamMore').addEventListener('click', () => loadStreams(true));
   el('streamRefresh').addEventListener('click', () => { loadMeta(); loadStreams(); loadJobs(); });
@@ -2376,6 +2489,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   });
 
   renderToggle();
+  renderFreshness();
   placeInspector();
   loadMeta();
   setTab('streams');
