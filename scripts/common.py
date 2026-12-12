@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sqlite3
+import subprocess
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -106,3 +109,127 @@ def connect_db(db_path: Path | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+# --------------------------------------------------------------------------- #
+# Stream transmission dates (YYYYMMDD)
+# --------------------------------------------------------------------------- #
+_YYYYMMDD_RE = re.compile(r"^\d{8}$")
+STREAM_DATE_FETCH_TIMEOUT = 45
+STREAM_DATE_BACKFILL_LIMIT = 15
+
+
+def _epoch_to_yyyymmdd(value: Any) -> str | None:
+    if value is None:
+        return None
+    try:
+        if isinstance(value, (int, float)):
+            epoch = int(value)
+        else:
+            text = str(value).strip()
+            if not text or text.lower() in {"na", "none", "null"}:
+                return None
+            if not text.lstrip("-").isdigit():
+                return None
+            epoch = int(text)
+        if epoch > 1_000_000_000_000:
+            epoch //= 1000
+        if epoch <= 0:
+            return None
+        return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y%m%d")
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
+
+
+def _yyyymmdd_from_raw(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text.lower() in {"", "na", "none", "null"}:
+        return None
+    if len(text) >= 8 and text[:8].isdigit() and _YYYYMMDD_RE.match(text[:8]):
+        return text[:8]
+    return None
+
+
+def normalize_stream_upload_date(
+    *,
+    release_date: Any = None,
+    upload_date: Any = None,
+    release_timestamp: Any = None,
+    timestamp: Any = None,
+) -> str | None:
+    """Prefer stream release_* fields, then upload_date / timestamp → YYYYMMDD."""
+    for raw in (release_date, upload_date):
+        parsed = _yyyymmdd_from_raw(raw)
+        if parsed:
+            return parsed
+    for raw in (release_timestamp, timestamp):
+        parsed = _epoch_to_yyyymmdd(raw)
+        if parsed:
+            return parsed
+    return None
+
+
+def normalize_stream_upload_date_from_mapping(data: dict[str, Any] | None) -> str | None:
+    if not data:
+        return None
+    return normalize_stream_upload_date(
+        release_date=data.get("release_date"),
+        upload_date=data.get("upload_date"),
+        release_timestamp=data.get("release_timestamp"),
+        timestamp=data.get("timestamp"),
+    )
+
+
+def youtube_watch_url(video_id: str) -> str:
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def fetch_stream_upload_date(
+    video_id: str,
+    *,
+    url: str | None = None,
+    timeout: int = STREAM_DATE_FETCH_TIMEOUT,
+) -> str | None:
+    """Probe a single video for its real stream/transmission date via yt-dlp."""
+    if not video_id or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        return None
+    target = (url or "").strip() or youtube_watch_url(video_id)
+    cmd = [
+        "yt-dlp",
+        "--skip-download",
+        "--no-warnings",
+        "--print",
+        "%(release_date)s|%(upload_date)s|%(release_timestamp)s|%(timestamp)s",
+        target,
+    ]
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    line = (result.stdout or "").strip().splitlines()
+    if not line:
+        return None
+    parts = line[0].split("|")
+    while len(parts) < 4:
+        parts.append("")
+    return normalize_stream_upload_date(
+        release_date=parts[0],
+        upload_date=parts[1],
+        release_timestamp=parts[2],
+        timestamp=parts[3],
+    )
+
+
+def update_video_upload_date(conn: sqlite3.Connection, video_id: str, upload_date: str) -> None:
+    conn.execute(
+        "UPDATE videos SET upload_date = ? WHERE video_id = ?",
+        (upload_date, video_id),
+    )

@@ -19,9 +19,13 @@ from typing import Any
 
 from common import (
     CHANNELS_CONFIG_PATH,
+    STREAM_DATE_BACKFILL_LIMIT,
     connect_db,
+    fetch_stream_upload_date,
     load_yaml,
+    normalize_stream_upload_date_from_mapping,
     setup_logging,
+    update_video_upload_date,
 )
 
 logger = setup_logging("discover_youtube")
@@ -121,31 +125,55 @@ def fetch_channel_entries(url: str, max_latest: int) -> list[dict[str, Any]]:
 
 
 def _normalize_upload_date(entry: dict[str, Any]) -> str | None:
-    """Best-effort YouTube publish date as YYYYMMDD."""
-    raw = entry.get("upload_date") or entry.get("release_date")
-    if raw is not None:
-        text = str(raw).strip()
-        if len(text) >= 8 and text[:8].isdigit():
-            return text[:8]
+    """Best-effort stream transmission date as YYYYMMDD (release_* preferred)."""
+    return normalize_stream_upload_date_from_mapping(entry)
 
-    for key in ("timestamp", "release_timestamp"):
-        ts = entry.get(key)
-        if ts is None:
+
+def resolve_upload_date(
+    entry: dict[str, Any],
+    *,
+    video_id: str | None,
+    url: str | None,
+) -> str | None:
+    """Use flat-playlist fields; if missing, probe the single video."""
+    dated = _normalize_upload_date(entry)
+    if dated:
+        return dated
+    if not video_id:
+        return None
+    logger.info("upload_date missing for %s — probing yt-dlp for real stream date", video_id)
+    return fetch_stream_upload_date(video_id, url=url)
+
+
+def backfill_missing_stream_dates(
+    conn,
+    *,
+    limit: int = STREAM_DATE_BACKFILL_LIMIT,
+) -> int:
+    """Fill empty upload_date for existing stream rows. Returns updated count."""
+    rows = conn.execute(
+        """
+        SELECT video_id, url FROM videos
+        WHERE source_kind = 'streams'
+          AND (upload_date IS NULL OR TRIM(upload_date) = '')
+        ORDER BY discovered_at DESC
+        LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
+    updated = 0
+    for row in rows:
+        video_id = row["video_id"]
+        dated = fetch_stream_upload_date(video_id, url=row["url"])
+        if not dated:
+            logger.warning("Could not backfill upload_date for %s", video_id)
             continue
-        try:
-            if isinstance(ts, (int, float)):
-                epoch = int(ts)
-            else:
-                text = str(ts).strip()
-                if not text.isdigit():
-                    continue
-                epoch = int(text)
-            if epoch > 1_000_000_000_000:
-                epoch //= 1000
-            return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y%m%d")
-        except (TypeError, ValueError, OSError):
-            continue
-    return None
+        update_video_upload_date(conn, video_id, dated)
+        updated += 1
+        logger.info("Backfilled upload_date=%s for stream %s", dated, video_id)
+    if updated:
+        conn.commit()
+    return updated
 
 
 UPCOMING_LIVE_STATUSES = frozenset({"is_upcoming", "upcoming"})
@@ -194,11 +222,12 @@ def normalize_entry(
     )
     duration = entry.get("duration")
     live_status = extract_live_status(entry)
+    upload_date = resolve_upload_date(entry, video_id=video_id, url=url)
     return {
         "video_id": video_id,
         "title": entry.get("title"),
         "url": url,
-        "upload_date": _normalize_upload_date(entry),
+        "upload_date": upload_date,
         "duration": int(duration) if duration is not None else None,
         "channel_id": channel["id"],
         "channel_name": channel["name"],
@@ -254,6 +283,12 @@ def discover(conn) -> dict[str, Any]:
     skipped_non_streams_source = 0
     channels_checked = 0
     sources_checked = 0
+    dates_backfilled = 0
+
+    try:
+        dates_backfilled = backfill_missing_stream_dates(conn)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Stream date backfill failed: %s", exc)
 
     for channel in channels:
         channels_checked += 1
@@ -341,6 +376,7 @@ def discover(conn) -> dict[str, Any]:
         "skipped_existing_count": skipped_existing,
         "skipped_not_past_stream_count": skipped_not_past_stream,
         "skipped_non_streams_source_count": skipped_non_streams_source,
+        "dates_backfilled_count": dates_backfilled,
         "channels_checked": channels_checked,
         "sources_checked": sources_checked,
         "new_videos": new_videos,
@@ -361,6 +397,7 @@ def main() -> int:
             "skipped_existing_count": 0,
             "skipped_not_past_stream_count": 0,
             "skipped_non_streams_source_count": 0,
+            "dates_backfilled_count": 0,
             "channels_checked": 0,
             "sources_checked": 0,
             "new_videos": [],
@@ -372,11 +409,12 @@ def main() -> int:
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     logger.info(
         "Done: %d new, %d existing, %d not-past-stream, %d non-streams-source, "
-        "%d channel(s), %d source(s)",
+        "%d dates backfilled, %d channel(s), %d source(s)",
         summary["new_videos_count"],
         summary["skipped_existing_count"],
         summary["skipped_not_past_stream_count"],
         summary["skipped_non_streams_source_count"],
+        summary["dates_backfilled_count"],
         summary["channels_checked"],
         summary["sources_checked"],
     )

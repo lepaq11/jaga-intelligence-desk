@@ -32,7 +32,10 @@ from common import (
     PROJECT_ROOT,
     RAW_TRANSCRIPTS_DIR,
     connect_db,
+    fetch_stream_upload_date,
+    normalize_stream_upload_date_from_mapping,
     setup_logging,
+    update_video_upload_date,
 )
 
 logger = setup_logging("download_subtitles")
@@ -529,6 +532,30 @@ def looks_like_live_event_not_started(output: str) -> bool:
     return any(marker in text for marker in LIVE_EVENT_NOT_STARTED_MARKERS)
 
 
+def maybe_fill_upload_date(
+    conn,
+    video: dict[str, Any],
+    metadata: dict[str, Any] | None,
+) -> str | None:
+    """Fill videos.upload_date when missing, preferring stream release_* fields."""
+    existing = str(video.get("upload_date") or "").strip()
+    if existing:
+        return existing
+    dated = normalize_stream_upload_date_from_mapping(metadata)
+    if not dated:
+        dated = fetch_stream_upload_date(
+            video["video_id"],
+            url=video.get("url"),
+        )
+    if not dated:
+        return None
+    update_video_upload_date(conn, video["video_id"], dated)
+    conn.commit()
+    video["upload_date"] = dated
+    logger.info("Filled upload_date=%s for %s", dated, video["video_id"])
+    return dated
+
+
 def update_video(
     conn,
     video_id: str,
@@ -659,6 +686,11 @@ def process_video(conn, video: dict[str, Any], *, force: bool = False, ignore_li
                 metadata.get("duration"), metadata.get("upload_date"), metadata.get("timestamp"),
                 metadata.get("release_timestamp"), subs, auto_caps
             )
+
+        try:
+            maybe_fill_upload_date(conn, video, metadata)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not fill upload_date for %s: %s", video_id, exc)
 
         live_status = metadata.get("live_status")
         db_live_status = f"{live_status} (is_live={metadata.get('is_live')}, was_live={metadata.get('was_live')})" if metadata else None
