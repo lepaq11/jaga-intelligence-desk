@@ -171,7 +171,10 @@ def backfill_missing_stream_dates(
         update_video_upload_date(conn, video_id, dated)
         updated += 1
         logger.info("Backfilled upload_date=%s for stream %s", dated, video_id)
-    if updated:
+        # Commit every 5 rows so a killed process still keeps most dates.
+        if updated % 5 == 0:
+            conn.commit()
+    if updated % 5 != 0:
         conn.commit()
     return updated
 
@@ -345,8 +348,8 @@ def discover(conn) -> dict[str, Any]:
                     )
                     continue
 
-                video = normalize_entry(entry, channel, source)
-                if not video["video_id"]:
+                video_id = entry.get("id")
+                if not video_id:
                     logger.warning(
                         "Skipping entry without video_id on %s source %s",
                         channel["id"],
@@ -354,9 +357,19 @@ def discover(conn) -> dict[str, Any]:
                     )
                     continue
 
-                if video_exists(conn, video["video_id"]):
+                # Skip before resolve_upload_date / normalize_entry — avoid re-probing.
+                if video_exists(conn, video_id):
                     skipped_existing += 1
-                    logger.info("Skipping existing video %s", video["video_id"])
+                    logger.info("Skipping existing video %s", video_id)
+                    continue
+
+                video = normalize_entry(entry, channel, source)
+                if not video["video_id"]:
+                    logger.warning(
+                        "Skipping entry without video_id on %s source %s",
+                        channel["id"],
+                        source["url"],
+                    )
                     continue
 
                 insert_video(conn, video)
