@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -117,10 +118,10 @@ def test_no_hallucinations_mock() -> None:
     assert "Messi" not in res["primary"]
     assert "Real Madryt" not in res["primary"]
 
-def test_cli_integration() -> None:
-    test_db = create_test_database()
-    conn = sqlite3.connect(test_db)
-    
+def test_cli_integration(tmp_db: Path) -> None:
+    """CLI mock provider via subprocess — uses JAGA_DB_PATH, no network/API key."""
+    conn = sqlite3.connect(tmp_db)
+
     conn.execute(
         "INSERT INTO videos(video_id, title, status) VALUES ('vid123', 'Tytuł', 'processed')"
     )
@@ -139,20 +140,23 @@ def test_cli_integration() -> None:
     )
     conn.commit()
     conn.close()
-    
-    env = {DB_PATH_ENV: str(test_db)}
-    cmd = [sys.executable, str(ROOT / "scripts" / "generate_tweet_drafts.py"), "--claim-id", "123", "--provider", "mock"]
-    res = subprocess.run(cmd, env=env, capture_output=True, text=True)
-    
+
+    env = os.environ.copy()
+    env[DB_PATH_ENV] = str(tmp_db)
+    cmd = [
+        sys.executable,
+        str(ROOT / "scripts" / "generate_tweet_drafts.py"),
+        "--claim-id",
+        "123",
+        "--provider",
+        "mock",
+    ]
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True, cwd=str(ROOT))
+
     assert res.returncode == 0, f"CLI execution failed with stderr: {res.stderr}"
     data = json.loads(res.stdout)
     assert data["claim_id"] == 123
     assert data["topic_type"] == "schedule"
-
-    try:
-        test_db.unlink()
-    except OSError:
-        pass
 
 
 def test_person_role_grounding() -> None:
@@ -202,5 +206,11 @@ if __name__ == "__main__":
     test_max_chars_limits()
     test_no_hallucinations_mock()
     test_person_role_grounding()
-    test_cli_integration()
+    _db = create_test_database()
+    os.environ[DB_PATH_ENV] = str(_db)
+    try:
+        test_cli_integration(_db)
+    finally:
+        if _db.exists():
+            _db.unlink()
     print("ALL tweet draft tests passed successfully!")

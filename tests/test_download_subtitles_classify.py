@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 from download_subtitles import (  # noqa: E402
     SKIP_REASON_DEFERRED_SUBS,
@@ -89,7 +89,7 @@ def test_classify_using_metadata() -> None:
 def test_process_video_flow_mocked() -> None:
     import download_subtitles
     calls = []
-    
+
     def mock_run_metadata(url):
         calls.append(("metadata", url))
         class MockCompletedProcess:
@@ -97,7 +97,7 @@ def test_process_video_flow_mocked() -> None:
             stdout = '{"live_status": "none"}'
             stderr = ""
         return MockCompletedProcess(), {"cookies_used": False}
-        
+
     def mock_run_subs(url):
         calls.append(("subs", url))
         class MockCompletedProcess:
@@ -106,23 +106,29 @@ def test_process_video_flow_mocked() -> None:
             stderr = ""
         return MockCompletedProcess(), {"cookies_used": False}
 
+    def mock_fill_upload_date(conn, video, metadata=None):
+        # Keep unit tests offline (no HTML / yt-dlp date probe).
+        return None
+
     orig_meta = download_subtitles.run_yt_dlp_metadata
     orig_subs = download_subtitles.run_yt_dlp_subs
+    orig_fill = download_subtitles.maybe_fill_upload_date
     try:
         download_subtitles.run_yt_dlp_metadata = mock_run_metadata
         download_subtitles.run_yt_dlp_subs = mock_run_subs
-        
+        download_subtitles.maybe_fill_upload_date = mock_fill_upload_date
+
         class MockConn:
             def commit(self):
                 pass
             def execute(self, *args, **kwargs):
                 pass
-        
+
         # Test normal video
         video = {"video_id": "test_normal", "url": "https://youtube.com/watch?v=normal", "transcript_status": "not_started"}
         res = download_subtitles.process_video(MockConn(), video)
         assert calls == [("metadata", "https://youtube.com/watch?v=normal"), ("subs", "https://youtube.com/watch?v=normal")]
-        
+
         # Test upcoming video
         calls.clear()
         def mock_run_metadata_upcoming(url):
@@ -133,13 +139,13 @@ def test_process_video_flow_mocked() -> None:
                 stderr = ""
             return MockCompletedProcess(), {"cookies_used": False}
         download_subtitles.run_yt_dlp_metadata = mock_run_metadata_upcoming
-        
+
         video_upcoming = {"video_id": "test_upcoming", "url": "https://youtube.com/watch?v=upcoming", "transcript_status": "not_started"}
         res_upcoming = download_subtitles.process_video(MockConn(), video_upcoming)
         assert calls == [("metadata", "https://youtube.com/watch?v=upcoming")]
         assert res_upcoming["transcript_status"] == "download_deferred"
         assert res_upcoming["skip_reason"] == "live_event_not_started"
-        
+
         # Test overwriting live_status in DB
         db_updates = []
         class MockConnWithDB:
@@ -148,7 +154,7 @@ def test_process_video_flow_mocked() -> None:
             def execute(self, sql, params):
                 if "UPDATE videos" in sql:
                     db_updates.append(params)
-                    
+
         calls.clear()
         # Mock metadata probe returning "was_live" when original was "live"
         def mock_run_metadata_was_live(url):
@@ -158,14 +164,14 @@ def test_process_video_flow_mocked() -> None:
                 stdout = '{"live_status": "was_live"}'
                 stderr = ""
             return MockCompletedProcess(), {"cookies_used": False}
-            
+
         download_subtitles.run_yt_dlp_metadata = mock_run_metadata_was_live
-        
+
         video_stale = {"video_id": "test_stale", "url": "https://youtube.com/watch?v=stale", "live_status": "live", "transcript_status": "not_started"}
         res_stale = download_subtitles.process_video(MockConnWithDB(), video_stale)
         assert len(db_updates) == 1
-        # The update tuple is: (status, transcript_path, processed_at, live_status, scheduled_start, subtitle_diagnostic, skip_reason, video_id)
-        assert db_updates[0][3] == "was_live"
+        # DB stores annotated live_status: "was_live (is_live=..., was_live=...)"
+        assert str(db_updates[0][3]).startswith("was_live")
 
         # Test PO token warning detection
         db_updates.clear()
@@ -178,18 +184,19 @@ def test_process_video_flow_mocked() -> None:
                 stderr = "WARNING: There are missing subtitles languages because a PO token was not provided."
             return MockCompletedProcess(), {"cookies_used": False}
         download_subtitles.run_yt_dlp_subs = mock_run_subs_po_warning
-        
+
         video_po = {"video_id": "test_po", "url": "https://youtube.com/watch?v=po", "live_status": "was_live", "transcript_status": "not_started"}
         res_po = download_subtitles.process_video(MockConnWithDB(), video_po)
         assert len(db_updates) == 1
         # Check diagnostic contains the Warning suffix
         assert "PO token missing/required" in db_updates[0][5]
-        # Check that live_status is still "was_live"
-        assert db_updates[0][3] == "was_live"
-        
+        # Check that live_status still starts with was_live
+        assert str(db_updates[0][3]).startswith("was_live")
+
     finally:
         download_subtitles.run_yt_dlp_metadata = orig_meta
         download_subtitles.run_yt_dlp_subs = orig_subs
+        download_subtitles.maybe_fill_upload_date = orig_fill
 
 
 def test_was_live_diagnostics() -> None:

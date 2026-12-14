@@ -30,8 +30,12 @@ Obecnie zaimplementowane są pierwsze etapy MVP:
 ```text
 jaga-intelligence-desk/
   requirements.txt
+  requirements-dev.txt   # pytest, ruff (CI / lokalne testy)
+  pyproject.toml         # pytest + ruff
   README.md
   schema.sql
+  panel_web.py           # lekki panel FastAPI (Mikrus)
+  .github/workflows/ci.yml
   config/
     channels.yaml        # konfiguracja kanałów YouTube
     watch_terms.yaml     # słowa kluczowe do przyszłej analizy transkrypcji
@@ -42,6 +46,9 @@ jaga-intelligence-desk/
   logs/                  # logi skryptów
   apps/
     jaga_desk.py         # lokalny panel NiceGUI do review claims
+  tests/                 # pytest (nigdy nie używa data/jaga.sqlite)
+    conftest.py
+    test_*.py
   scripts/
     common.py            # wspólne helpery: ścieżki, logowanie, config, DB
     init_db.py           # inicjalizacja bazy i wczytanie kanałów
@@ -75,10 +82,17 @@ do repozytorium). Domyślnie **nie usuwa** starszych kopii. Opcja `--keep-last N
 zostawia tylko N najnowszych plików w `backups/` (używana też przez
 `scripts/update_vm.sh` z `--keep-last 30`). Nie backupuje `.env`, cookies, VTT ani logów.
 
-**Testy** (`scripts/test_extract_claims_safety.py`, `scripts/test_claim_grounding.py`
-i przyszłe) używają wyłącznie
-tymczasowej bazy w katalogu systemowym (`tempfile`), nigdy `data/jaga.sqlite` — nie
-czyszczą produkcyjnej bazy. Subprocesy testowe dostają zmienną `JAGA_DB_PATH`.
+**Testy** żyją w `tests/` (pytest). Fixture `tmp_db` w `tests/conftest.py` tworzy
+tymczasową bazę ze `schema.sql`, ustawia `JAGA_DB_PATH` i **wywala test**, jeśli
+mtime `data/jaga.sqlite` się zmieni (albo jeśli test utworzy produkcyjną bazę).
+Subprocesy testowe dostają `JAGA_DB_PATH` z pełnym `os.environ`.
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+pytest -q                  # domyślnie bez markerów integration
+pytest -m integration      # testy wymagające ffmpeg / yt-dlp / sieci / GEMINI_API_KEY
+python tests/test_claim_grounding.py   # nadal działa jako skrypt
+```
 
 W panelie NiceGUI jest też przycisk **Backup database**.
 
@@ -506,7 +520,8 @@ Claim z `validation_warning` trafia do bazy ze statusem **`needs_verification`**
 Test walidacji:
 
 ```bash
-python scripts/test_claim_grounding.py
+pytest tests/test_claim_grounding.py -q
+# albo: python tests/test_claim_grounding.py
 ```
 
 Szablon promptu: `config/prompts/extract_claims.md` (sekcja GROUNDING).
