@@ -16,6 +16,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 from common import CONFIG_DIR, connect_db, resolve_db_path, setup_logging
+from people_config import (
+    claim_assigns_former_jaga_role,
+    decision_makers_prompt_list,
+    strong_jaga_person_entities,
+)
 from term_disambiguation import (
     fold_polish,
     has_jaga_disambiguation_context,
@@ -76,26 +81,12 @@ GROUNDING_EVIDENCE_MARKERS = (
     "bialostocki",
 )
 
-STRONG_JAGA_PERSON_ENTITIES = (
-    "masłowski",
-    "maslowski",
-    "łukasz masłowski",
-    "lukasz maslowski",
-    "siemieniec",
-    "adrian siemieniec",
-    "płatek",
-    "platek",
-    "wojtuszek",
-    "mazurek",
-    "abramowicz",
-    "imaz",
-    "romanczuk",
-    "szmyt",
-    "vital",
-    "perchel",
-    "maciej szymański",
-    "maciej szymanski",
-)
+def _strong_jaga_person_entities() -> tuple[str, ...]:
+    return strong_jaga_person_entities()
+
+
+# Populated from config/people.yaml (current). Kept as a name for older imports/tests.
+STRONG_JAGA_PERSON_ENTITIES = _strong_jaga_person_entities()
 
 JAGA_ROLE_PHRASES = (
     "prezes",
@@ -113,6 +104,7 @@ VALIDATION_WARNINGS = frozenset(
         "ambiguous_club_context",
         "person_role_not_supported_by_quote",
         "weak_quote_context",
+        "former_person_jaga_role",
     }
 )
 
@@ -153,7 +145,7 @@ ZASADY EKSTRAKCJI I REDAKCJI (KRYTYCZNE):
    - żarty / ironiczne komentarze / wypowiedzi retoryczne (oznaczaj ostrożnie i wprost w opisie, lub je pomijaj, jeśli nie mają wartości redakcyjnej).
 
 OSOBY DECYZYJNE I OPERACYJNE:
-Wzmianki o osobach decyzyjnych Jagiellonii — m.in. Szymański, Masłowski, Siemieniec, Płatek —
+Wzmianki o osobach decyzyjnych Jagiellonii — m.in. {decision_makers} —
 mogą być claimem, jeśli dotyczą: struktury klubu, pionu sportowego, transferów, budżetu,
 wyboru dyrektora sportowego, odpowiedzialności za okienko transferowe lub skautingu.
 Nie pomijaj takich wątków tylko dlatego, że brakuje nazwiska zawodnika na boisku.
@@ -585,6 +577,7 @@ def build_claims_prompt(segment: dict[str, Any]) -> str:
         relevance_score=segment.get("relevance_score") or 0,
         relevant_excerpt=relevant_excerpt,
         text=text,
+        decision_makers=decision_makers_prompt_list(),
     )
 
 
@@ -788,14 +781,16 @@ def evidence_supports_jaga(*, quote: str, segment_text: str) -> bool:
 
 
 def claim_has_strong_jaga_entity(claim: dict[str, Any]) -> bool:
-    return _text_has_any_marker(_claim_surface_text(claim), STRONG_JAGA_PERSON_ENTITIES)
+    return _text_has_any_marker(_claim_surface_text(claim), _strong_jaga_person_entities())
 
 
 def is_known_jaga_person(name: str) -> bool:
     folded = fold_polish(name or "")
     if not folded:
         return False
-    return any(entity in folded or folded in entity for entity in STRONG_JAGA_PERSON_ENTITIES)
+    return any(
+        entity in folded or folded in entity for entity in _strong_jaga_person_entities()
+    )
 
 
 def _people_from_claim(claim: dict[str, Any]) -> list[str]:
@@ -831,12 +826,17 @@ def validate_claim_grounding(
     """Return validation_warning code or None if claim is grounded."""
     quote = claim.get("quote") or ""
     segment = segment_text or ""
+    claim_text = claim.get("claim") or ""
 
     if len(quote.strip()) < 50 or len(quote.strip().split()) < 10:
         return "weak_quote_context"
 
+    if claim_assigns_former_jaga_role(claim_text, quote):
+        return "former_person_jaga_role"
+
     if claim_mentions_jaga_club(claim):
         if evidence_supports_jaga(quote=quote, segment_text=segment):
+            # Still flag former-person role hallucinations even when quote mentions Jaga.
             return None
         if qualifies_jaga_entity_exception(
             claim, segment_text=segment, matched_terms=matched_terms
@@ -844,7 +844,6 @@ def validate_claim_grounding(
             return None
         return "ungrounded_jagiellonia_context"
 
-    claim_text = claim.get("claim") or ""
     folded_claim = fold_polish(claim_text)
     folded_quote = fold_polish(quote)
     role_in_claim = any(role in folded_claim for role in JAGA_ROLE_PHRASES)

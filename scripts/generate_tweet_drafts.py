@@ -226,12 +226,10 @@ def validate_and_sanitize_drafts(draft: dict[str, Any], claim_data: dict[str, An
         "trener jagiellonii": [r"trener[a-z]*\s+jagiellonii", r"szkoleniowiec[a-z]*\s+jagiellonii"],
     }
 
-    # Whitelist maps names (lowercase) to their allowed whitelisted role keys
-    whitelist_roles = {
-        "siemieniec": ["trener jagiellonii"],
-        "masłowski": ["dyrektor jagiellonii"],
-        "pertkiewicz": ["prezes jagiellonii"],
-    }
+    # Whitelist maps folded names/aliases → allowed role keys (config/people.yaml, current only).
+    from people_config import tweet_role_whitelist
+
+    whitelist_roles = tweet_role_whitelist()
 
     flagged = False
     details = []
@@ -250,10 +248,12 @@ def validate_and_sanitize_drafts(draft: dict[str, Any], claim_data: dict[str, An
                         re.search(pattern, quote_text, re.IGNORECASE) or
                         re.search(pattern, topic_text, re.IGNORECASE)
                     )
-                    # Check if whitelisted for someone mentioned
+                    # Check if whitelisted for someone mentioned (current people only;
+                    # former e.g. Masłowski never get "dyrektor jagiellonii").
                     in_whitelist = False
+                    val_folded = val.lower()
                     for name, roles in whitelist_roles.items():
-                        if name in val.lower() and role_key in roles:
+                        if name in val_folded and role_key in roles:
                             in_whitelist = True
                             break
 

@@ -63,12 +63,13 @@ def test_dobrzycki_jagiellonia_hallucination_flagged() -> None:
 
 def test_grounded_jaga_claim_passes() -> None:
     quote = (
-        "W Jagiellonii Białystok potwierdzono, że Łukasz Masłowski zostaje dyrektorem sportowym."
+        "W Jagiellonii Białystok potwierdzono, że Radosław Kucharski zostaje "
+        "dyrektorem sportowym klubu z Podlasia i odpowiada za okienko."
     )
     raw = {
-        "claim": "Łukasz Masłowski zostaje dyrektorem sportowym Jagiellonii.",
+        "claim": "Radosław Kucharski zostaje dyrektorem sportowym Jagiellonii.",
         "quote": quote,
-        "people": ["Łukasz Masłowski"],
+        "people": ["Radosław Kucharski"],
         "confidence": "medium",
         "importance_score": 6,
         "action": "tweet",
@@ -78,9 +79,47 @@ def test_grounded_jaga_claim_passes() -> None:
     assert warning is None
 
 
+def test_former_maslowski_as_current_director_warns() -> None:
+    quote = (
+        "W rozmowie potwierdzono, że dyrektor Jagiellonii Łukasz Masłowski "
+        "nadal prowadzi rozmowy transferowe w Białymstoku tej zimy."
+    )
+    raw = {
+        "claim": "Dyrektor Jagiellonii Łukasz Masłowski prowadzi rozmowy transferowe.",
+        "quote": quote,
+        "people": ["Łukasz Masłowski"],
+        "confidence": "high",
+        "importance_score": 7,
+        "action": "tweet",
+    }
+    normalized = normalize_claim(raw)
+    warning = validate_claim_grounding(normalized, segment_text=quote)
+    assert warning == "former_person_jaga_role", warning
+
+
+def test_former_maslowski_with_past_framing_ok() -> None:
+    quote = (
+        "Przypomnijmy, że były dyrektor Jagiellonii Łukasz Masłowski, dziś w Widzewie, "
+        "wcześniej budował pion sportowy w Białymstoku przez kilka sezonów."
+    )
+    raw = {
+        "claim": "Były dyrektor Jagiellonii Łukasz Masłowski, dziś w Widzewie, budował pion sportowy.",
+        "quote": quote,
+        "people": ["Łukasz Masłowski"],
+        "confidence": "medium",
+        "importance_score": 5,
+        "action": "monitor",
+    }
+    normalized = normalize_claim(raw)
+    warning = validate_claim_grounding(normalized, segment_text=quote)
+    assert warning is None, warning
+
+
 def main() -> int:
     test_dobrzycki_jagiellonia_hallucination_flagged()
     test_grounded_jaga_claim_passes()
+    test_former_maslowski_as_current_director_warns()
+    test_former_maslowski_with_past_framing_ok()
     print("OK: claim grounding tests passed")
     return 0
 

@@ -271,10 +271,9 @@ def find_best_context_anchor(
             if fragment not in cue_norm:
                 continue
             score = len(fragment) + (10 if len(fragment) >= 20 else 0)
-            if any(
-                entity in fragment
-                for entity in ("jagiellonia", "masłowski", "widzew", "jagiellonii")
-            ):
+            from people_config import article_anchor_entities
+
+            if any(entity in fragment for entity in article_anchor_entities()):
                 score += 20
             matched = [fragment]
             if score > best_quote_score:

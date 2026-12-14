@@ -164,15 +164,15 @@ def test_person_role_grounding() -> None:
     
     # 1. Świerczewski must not be labeled as owner of Jagiellonia
     claim_data = {
-        "claim": "Świerczewski rozmawiał z Masłowskim",
-        "quote": "Michał Świerczewski rozmawiał z Łukaszem Masłowskim.",
+        "claim": "Świerczewski rozmawiał z Radosławem Kucharskim",
+        "quote": "Michał Świerczewski rozmawiał z Radosławem Kucharskim.",
         "topic": "rozmowy"
     }
-    # Draft with invalid role
+    # Draft with invalid owner role + valid current director whitelist
     draft = {
-        "primary": "Właściciel Jagiellonii Michał Świerczewski kusił Masłowskiego.",
-        "short": "Michał Świerczewski rozmawiał z dyrektorem Jagiellonii Łukaszem Masłowskim.", # Masłowski is whitelisted for dyrektor jagiellonii, so it is valid
-        "punchy": "Właściciel Jagiellonii, Michał Świerczewski, rozmawiał z Masłowskim.",
+        "primary": "Właściciel Jagiellonii Michał Świerczewski kusił Kucharskiego.",
+        "short": "Michał Świerczewski rozmawiał z dyrektorem Jagiellonii Radosławem Kucharskim.",
+        "punchy": "Właściciel Jagiellonii, Michał Świerczewski, rozmawiał z Kucharskim.",
         "risk_flags": []
     }
     
@@ -182,8 +182,24 @@ def test_person_role_grounding() -> None:
     assert "unsupported_role_attribution" in res["risk_flags"]
     assert "Właściciel Jagiellonii" not in res["primary"]
     assert "właściciel Jagiellonii" not in res["punchy"]
-    # But Masłowski whitelisted role should remain intact
+    # Current director (people.yaml) may keep whitelisted role
     assert "dyrektorem Jagiellonii" in res["short"]
+
+    # Former director Masłowski must never keep „dyrektor Jagiellonii”
+    former_draft = {
+        "primary": "Dyrektor Jagiellonii Łukasz Masłowski wraca do tematu.",
+        "short": "Łukasz Masłowski.",
+        "punchy": "Masłowski.",
+        "risk_flags": [],
+    }
+    former_claim = {
+        "claim": "Masłowski komentuje Widzew",
+        "quote": "Łukasz Masłowski mówił o Widzewie.",
+        "topic": "Widzew",
+    }
+    former_res = validate_and_sanitize_drafts(former_draft, former_claim)
+    assert "dyrektor Jagiellonii" not in former_res["primary"].lower()
+    assert "dyrektorem jagiellonii" not in former_res["primary"].lower()
     
     # 2. Speculation/rumor check: must keep uncertainty markers
     speculation_claim = {

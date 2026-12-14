@@ -1,9 +1,9 @@
 # Watch terms for transcript segmentation / Jaga-related scoring.
 #
-# Disambiguation: pojedyncze nazwiska (np. Szymański, Masłowski) mogą dawać false positives
-# w kontekście innych klubów / reprezentacji. Dla takich osób stosujemy pełne imię+nazwisko
-# albo nazwisko + kontekst Jagiellonii (Białystok, pion sportowy, dyrektor sportowy, …).
-# Logika: scripts/term_disambiguation.py
+# Disambiguation: pojedyncze nazwiska (np. Szymański, Kucharski) mogą dawać false positives
+# w kontekście innych klubów / reprezentacji. Osoby i role kadrowe: config/people.yaml
+# (pełne imię+nazwisko → mocny sygnał; samo nazwisko ambiguous → słaby / wymaga kontekstu Jagi).
+# Logika: scripts/term_disambiguation.py + scripts/people_config.py
 
 watch_terms:
   - Jagiellonia
@@ -15,10 +15,11 @@ watch_terms:
   - Białymstoku
   - Bialystok
   - białostocki
-  - Masłowski
-  - Maslowski
-  - Łukasz Masłowski
-  - Lukasz Maslowski
+  - Radosław Kucharski
+  - Radoslaw Kucharski
+  - Jakub Kucharski
+  - Kucharski
+  - Kucharskiego
   - Maciej Szymański
   - Maciej Szymanski
   - Szymański
@@ -46,9 +47,8 @@ watch_terms:
   - Perchel
 
 # Prefix/stem roots (substring match after diacritic fold)
+# Person stems live in people.yaml matching — keep only club/place stems here.
 watch_stems:
   - jagiellon
   - białyst
   - bialyst
-  - masłow
-  - maslow

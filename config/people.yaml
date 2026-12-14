@@ -1,0 +1,149 @@
+# Osoby powiązane z Jagiellonią — jedno źródło prawdy dla dopasowań,
+# whitelist ról (tweety/claimy) i promptów.
+# Po zmianie kadrowej edytuj TYLKO ten plik (oraz ewent. watch_terms.yaml
+# dla synonimów klubowych / operacyjnych). Zob. README: „Jak zaktualizować osoby…”.
+
+people:
+  # --- Pion sportowy / zarząd (current) ---
+  - full_name: Radosław Kucharski
+    aliases:
+      - Radoslaw Kucharski
+      - Kucharski
+      - Kucharskiego
+    role: dyrektor sportowy Jagiellonii
+    club: Jagiellonia Białystok
+    status: current
+    ambiguous_surname: true
+    active_from: "2026-07"
+    negative_context:
+      - Cezary Kucharski
+      - Legia
+      - Legii
+      - Wisła Płock
+      - Wisla Plock
+
+  - full_name: Maciej Szymański
+    aliases:
+      - Maciej Szymanski
+      - Szymański
+      - Szymanski
+    role: działacz Jagiellonii
+    club: Jagiellonia Białystok
+    status: current
+    ambiguous_surname: true
+
+  - full_name: Adrian Siemieniec
+    aliases:
+      - Siemieniec
+    role: trener Jagiellonii
+    club: Jagiellonia Białystok
+    status: current
+    ambiguous_surname: true
+
+  - full_name: Płatek
+    aliases:
+      - Platek
+    role: działacz Jagiellonii
+    club: Jagiellonia Białystok
+    status: current
+    ambiguous_surname: true
+
+  # --- Zawodnicy / sztab (current) ---
+  - full_name: Jakub Kucharski
+    aliases:
+      - Kucharski
+      - Kucharskiego
+    role: zawodnik Jagiellonii
+    club: Jagiellonia Białystok
+    status: current
+    ambiguous_surname: true
+    active_from: "2026-07"
+    negative_context:
+      - Cezary Kucharski
+      - Legia
+      - Legii
+      - Wisła Płock
+      - Wisla Plock
+
+  - full_name: Imaz
+    aliases: []
+    role: zawodnik Jagiellonii
+    club: Jagiellonia Białystok
+    status: current
+    ambiguous_surname: false
+
+  - full_name: Romanczuk
+    aliases: []
+    role: zawodnik Jagiellonii
+    club: Jagiellonia Białystok
+    status: current
+    ambiguous_surname: false
+
+  - full_name: Pululu
+    aliases: []
+    role: zawodnik Jagiellonii
+    club: Jagiellonia Białystok
+    status: current
+    ambiguous_surname: false
+
+  - full_name: Wdowik
+    aliases: []
+    role: zawodnik Jagiellonii
+    club: Jagiellonia Białystok
+    status: current
+    ambiguous_surname: false
+
+  - full_name: Wojtuszek
+    aliases: []
+    role: zawodnik Jagiellonii
+    club: Jagiellonia Białystok
+    status: current
+    ambiguous_surname: true
+
+  - full_name: Mazurek
+    aliases: []
+    role: zawodnik Jagiellonii
+    club: Jagiellonia Białystok
+    status: current
+    ambiguous_surname: true
+
+  - full_name: Abramowicz
+    aliases: []
+    role: zawodnik Jagiellonii
+    club: Jagiellonia Białystok
+    status: current
+    ambiguous_surname: true
+
+  - full_name: Szmyt
+    aliases: []
+    role: zawodnik Jagiellonii
+    club: Jagiellonia Białystok
+    status: current
+    ambiguous_surname: true
+
+  - full_name: Vital
+    aliases: []
+    role: zawodnik Jagiellonii
+    club: Jagiellonia Białystok
+    status: current
+    ambiguous_surname: true
+
+  - full_name: Perchel
+    aliases: []
+    role: zawodnik Jagiellonii
+    club: Jagiellonia Białystok
+    status: current
+    ambiguous_surname: true
+
+  # --- Byli (nie dają sygnału Jagi w segmentacji) ---
+  - full_name: Łukasz Masłowski
+    aliases:
+      - Lukasz Maslowski
+      - Masłowski
+      - Maslowski
+      - Masłowskiego
+      - Maslowskiego
+    role: były dyrektor sportowy Jagiellonii
+    club: Widzew Łódź
+    status: former
+    ambiguous_surname: true
