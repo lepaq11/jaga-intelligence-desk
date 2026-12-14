@@ -200,6 +200,40 @@ def test_person_role_grounding() -> None:
     former_res = validate_and_sanitize_drafts(former_draft, former_claim)
     assert "dyrektor Jagiellonii" not in former_res["primary"].lower()
     assert "dyrektorem jagiellonii" not in former_res["primary"].lower()
+
+    # Shared bare surname „Kucharski” must not keep a club role
+    bare_claim = {
+        "claim": "Kucharski potwierdził rozmowy",
+        "quote": "Kucharski potwierdził rozmowy",
+        "topic": "transfery",
+    }
+    bare_draft = {
+        "primary": "Dyrektor sportowy Jagiellonii Kucharski potwierdził rozmowy.",
+        "short": "Zawodnik Jagiellonii Kucharski potwierdził rozmowy.",
+        "punchy": "Kucharski potwierdził rozmowy.",
+        "risk_flags": [],
+    }
+    bare_res = validate_and_sanitize_drafts(bare_draft, bare_claim)
+    for field in ("primary", "short", "punchy"):
+        low = bare_res[field].lower()
+        assert "dyrektor" not in low, bare_res[field]
+        assert "zawodnik" not in low, bare_res[field]
+        assert "kucharski" in low
+
+    # Full name in quote may keep the current director role
+    full_claim = {
+        "claim": "Radosław Kucharski potwierdził rozmowy",
+        "quote": "Radosław Kucharski potwierdził",
+        "topic": "transfery",
+    }
+    full_draft = {
+        "primary": "Dyrektor sportowy Jagiellonii Radosław Kucharski potwierdził rozmowy.",
+        "short": "Radosław Kucharski potwierdził.",
+        "punchy": "Radosław Kucharski.",
+        "risk_flags": [],
+    }
+    full_res = validate_and_sanitize_drafts(full_draft, full_claim)
+    assert "dyrektor sportowy jagiellonii" in full_res["primary"].lower()
     
     # 2. Speculation/rumor check: must keep uncertainty markers
     speculation_claim = {

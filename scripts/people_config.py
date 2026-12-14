@@ -237,8 +237,28 @@ def decision_makers_prompt_list() -> str:
     return ", ".join(display) if display else "—"
 
 
+def _shared_current_labels() -> set[str]:
+    """Folded labels used by more than one current person (e.g. Kucharski)."""
+    counts: dict[str, int] = {}
+    for person in current_people():
+        seen_for_person: set[str] = set()
+        for label in person.all_labels:
+            folded = _fold(label)
+            if not folded or folded in seen_for_person:
+                continue
+            seen_for_person.add(folded)
+            counts[folded] = counts.get(folded, 0) + 1
+    return {label for label, n in counts.items() if n > 1}
+
+
 def tweet_role_whitelist() -> dict[str, list[str]]:
-    """Map folded name/alias → allowed tweet role keys (current people only)."""
+    """Map folded name/alias → allowed tweet role keys (current people only).
+
+    Shared bare surnames/aliases (e.g. „Kucharski” for Radosław + Jakub) are
+    intentionally omitted — a role may only be tied to an unambiguous label
+    such as a full name.
+    """
+    shared = _shared_current_labels()
     mapping: dict[str, list[str]] = {}
     for person in current_people():
         keys = role_to_tweet_keys(person.role)
@@ -246,13 +266,36 @@ def tweet_role_whitelist() -> dict[str, list[str]]:
             continue
         for label in person.all_labels:
             folded = _fold(label)
-            if not folded:
+            if not folded or folded in shared:
                 continue
             mapping.setdefault(folded, [])
             for k in keys:
                 if k not in mapping[folded]:
                     mapping[folded].append(k)
     return mapping
+
+
+def label_mentioned_in_text(label: str, text: str) -> bool:
+    """True if *label* (possibly declined) appears in *text* (fold-aware)."""
+    folded_label = _fold(label or "")
+    folded_text = _fold(text or "")
+    if not folded_label or not folded_text:
+        return False
+    if folded_label in folded_text:
+        return True
+    parts = folded_label.split()
+    words = re.findall(r"[a-z0-9]+", folded_text)
+    if not parts or not words:
+        return False
+
+    def _part_hits(part: str) -> bool:
+        if len(part) < 2:
+            return False
+        stem_len = len(part) if len(part) < 6 else max(4, len(part) - 2)
+        stem = part[:stem_len]
+        return any(w.startswith(stem) or stem.startswith(w) for w in words if len(w) >= 2)
+
+    return all(_part_hits(p) for p in parts)
 
 
 def article_anchor_entities() -> tuple[str, ...]:

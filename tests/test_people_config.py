@@ -76,9 +76,10 @@ def test_cezary_kucharski_not_jaga() -> None:
 
 def test_tweet_whitelist_excludes_maslowski_director() -> None:
     wl = tweet_role_whitelist()
-    assert "dyrektor jagiellonii" in wl.get("radosław kucharski", []) or any(
-        "dyrektor jagiellonii" in roles for name, roles in wl.items() if "kucharski" in name
-    )
+    assert "dyrektor jagiellonii" in wl.get("radoslaw kucharski", [])
+    # Shared bare surname must not carry any role.
+    assert "kucharski" not in wl
+    assert "kucharskiego" not in wl
     for name, roles in wl.items():
         if "masłowski" in name or "maslowski" in name:
             assert "dyrektor jagiellonii" not in roles
