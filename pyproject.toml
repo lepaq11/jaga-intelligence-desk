@@ -7,10 +7,7 @@ addopts = "-m 'not integration'"
 
 [tool.ruff]
 target-version = "py39"
-src = ["scripts", "tests", "panel_web.py"]
-# apps/jaga_desk.py has pre-existing undefined `logger` references; leave for a
-# dedicated panel cleanup (out of scope for pytest/CI wiring).
-extend-exclude = ["apps"]
+src = ["scripts", "apps", "tests", "panel_web.py"]
 
 [tool.ruff.lint]
 # Start narrow: syntax errors and undefined names only (avoid a style flood).
