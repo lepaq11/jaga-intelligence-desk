@@ -1424,6 +1424,38 @@ def api_clip_download(job_id: str, inline: int = 0):
 _workflow_queue: queue.Queue[dict[str, Any]] = queue.Queue()
 _workflow_worker_started = threading.Event()
 _workflow_worker_lock = threading.Lock()
+# video_id → "queued" | "running" for in-flight process_stream / process_new work.
+_active_process_streams: dict[str, str] = {}
+_active_process_lock = threading.Lock()
+
+
+def _active_process_snapshot() -> dict[str, str]:
+    with _active_process_lock:
+        return dict(_active_process_streams)
+
+
+def _active_process_get(video_id: str) -> str | None:
+    with _active_process_lock:
+        return _active_process_streams.get(video_id)
+
+
+def _active_process_mark(video_id: str, state: str) -> None:
+    with _active_process_lock:
+        _active_process_streams[video_id] = state
+
+
+def _active_process_clear(video_id: str) -> None:
+    with _active_process_lock:
+        _active_process_streams.pop(video_id, None)
+
+
+def _active_process_try_queue(video_id: str) -> bool:
+    """Mark video as queued if not already active. Returns False if already active."""
+    with _active_process_lock:
+        if video_id in _active_process_streams:
+            return False
+        _active_process_streams[video_id] = "queued"
+        return True
 
 
 def map_pipeline_status(transcript_status: str | None) -> str:
@@ -1671,6 +1703,15 @@ def _unprocessed_stream_ids(limit: int = MAX_PROCESS_NEW_STREAMS) -> list[str]:
         conn.close()
 
 
+def _run_process_stream_pipeline(video_id: str) -> None:
+    """Run full download→parse→segment for one video; keep active until done."""
+    _active_process_mark(video_id, "running")
+    try:
+        _process_pipeline_steps_for_video(video_id)
+    finally:
+        _active_process_clear(video_id)
+
+
 def _workflow_worker_loop() -> None:
     while True:
         task = _workflow_queue.get()
@@ -1679,12 +1720,24 @@ def _workflow_worker_loop() -> None:
             if kind == "discover":
                 _run_discover_job()
             elif kind == "process_stream":
-                _process_pipeline_steps_for_video(task["video_id"])
+                _run_process_stream_pipeline(task["video_id"])
             elif kind == "process_new":
-                for vid in task.get("video_ids") or _unprocessed_stream_ids():
-                    _process_pipeline_steps_for_video(vid)
+                vids = [str(v) for v in (task.get("video_ids") or _unprocessed_stream_ids())]
+                try:
+                    for vid in vids:
+                        if not _active_process_get(vid):
+                            _active_process_mark(vid, "queued")
+                        _run_process_stream_pipeline(vid)
+                finally:
+                    for vid in vids:
+                        _active_process_clear(vid)
         except Exception as exc:  # noqa: BLE001
             print(f"[jaga-panel] workflow worker error: {exc}", file=sys.stderr)
+            # Ensure process_stream task never leaves a stale active entry.
+            if isinstance(task, dict) and task.get("kind") == "process_stream":
+                vid = task.get("video_id")
+                if vid:
+                    _active_process_clear(str(vid))
         finally:
             _workflow_queue.task_done()
 
@@ -1732,6 +1785,7 @@ def api_streams(
     channel: str = "",
     status: str = "",
     freshness: str = "all",
+    jaga_only: str = "false",
     limit: int = 50,
     offset: int = 0,
 ) -> JSONResponse:
@@ -1757,6 +1811,14 @@ def api_streams(
         params.append(cutoff)
     elif freshness_key not in ("", "all"):
         return JSONResponse({"error": "Nieznany filtr świeżości."}, status_code=400)
+    jaga_only_flag = (jaga_only or "").strip().lower() in ("1", "true", "yes", "on")
+    if jaga_only_flag:
+        where.append(
+            "EXISTS ("
+            "SELECT 1 FROM transcript_segments ts "
+            "WHERE ts.video_id = v.video_id AND ts.is_jaga_related = 1"
+            ")"
+        )
     status_key = status.strip().lower()
     if status_key and status_key != "all":
         if status_key == "discovered":
@@ -1819,13 +1881,18 @@ def api_streams(
     finally:
         conn.close()
 
+    active_map = _active_process_snapshot()
     items = []
     for r in rows:
         ts = r["transcript_status"] or "not_started"
         date_meta = transmission_date_meta(r["upload_date"])
+        vid = r["video_id"]
+        active_state = active_map.get(vid)
+        if active_state not in ("queued", "running"):
+            active_state = None
         items.append(
             {
-                "video_id": r["video_id"],
+                "video_id": vid,
                 "title": r["title"] or "(bez tytułu)",
                 "channel_name": r["channel_name"] or "Nieznany kanał",
                 "upload_date": r["upload_date"],
@@ -1842,8 +1909,10 @@ def api_streams(
                 "skip_reason": r["skip_reason"],
                 "jaga_segments": int(r["jaga_segments"] or 0),
                 "total_segments": int(r["total_segments"] or 0),
+                "has_active_job": active_state is not None,
+                "active_state": active_state,
                 "url": r["url"]
-                or f"https://www.youtube.com/watch?v={r['video_id']}",
+                or f"https://www.youtube.com/watch?v={vid}",
             }
         )
     return JSONResponse(
@@ -1852,6 +1921,7 @@ def api_streams(
             "limit": limit,
             "offset": offset,
             "freshness": freshness_key if freshness_key else "all",
+            "jaga_only": jaga_only_flag,
             "archive_cutoff": cutoff,
             "has_more": offset + len(items) < total,
             "items": items,
@@ -1894,13 +1964,25 @@ def api_workflow_process_new() -> JSONResponse:
         )
     if _workflow_queue.qsize() >= 20:
         return _err("Kolejka workflow jest pełna. Spróbuj za chwilę.", 429)
-    _workflow_queue.put({"kind": "process_new", "video_ids": ids})
+    accepted: list[str] = []
+    for vid in ids:
+        if _active_process_try_queue(vid):
+            accepted.append(vid)
+    if not accepted:
+        return JSONResponse(
+            {
+                "ok": True,
+                "queued": 0,
+                "message": "Wszystkie wybrane streamy są już w kolejce lub w toku.",
+            }
+        )
+    _workflow_queue.put({"kind": "process_new", "video_ids": accepted})
     return JSONResponse(
         {
             "ok": True,
-            "queued": len(ids),
-            "video_ids": ids,
-            "message": f"Do kolejki: przetworzenie {len(ids)} streamów.",
+            "queued": len(accepted),
+            "video_ids": accepted,
+            "message": f"Do kolejki: przetworzenie {len(accepted)} streamów.",
         },
         status_code=202,
     )
@@ -1928,13 +2010,17 @@ def api_workflow_process_stream(req: ProcessStreamRequest) -> JSONResponse:
         _ensure_workflow_worker()
     except Exception as exc:  # noqa: BLE001
         return _err(f"Nie można uruchomić workera: {exc}", 503)
+    if not _active_process_try_queue(video_id):
+        return _err("Ten stream jest już w kolejce lub w toku.", 409)
     if _workflow_queue.qsize() >= 20:
+        _active_process_clear(video_id)
         return _err("Kolejka workflow jest pełna. Spróbuj za chwilę.", 429)
     _workflow_queue.put({"kind": "process_stream", "video_id": video_id})
     return JSONResponse(
         {
             "ok": True,
             "video_id": video_id,
+            "active_state": "queued",
             "message": "Przetwarzanie streamu dodane do kolejki (napisy → parse → segmenty).",
         },
         status_code=202,
@@ -1986,10 +2072,17 @@ def api_workflow_jobs(limit: int = 30) -> JSONResponse:
                 "created_at": r["created_at"],
             }
         )
+    active_map = _active_process_snapshot()
+    active_video_ids = [
+        {"video_id": vid, "state": state}
+        for vid, state in sorted(active_map.items())
+        if state in ("queued", "running")
+    ]
     return JSONResponse(
         {
             "running": int(running or 0),
             "queue_size": _workflow_queue.qsize(),
+            "active_video_ids": active_video_ids,
             "items": items,
         }
     )
@@ -2056,12 +2149,21 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   @keyframes toastin{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
   .toast{animation:toastin .18s ease-out}
   .clamp4{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+  .clamp2{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
   .chips-fade{position:relative}
   .chips-fade::after{content:'';position:absolute;top:0;right:0;bottom:0;width:40px;pointer-events:none;background:linear-gradient(90deg,transparent,#111114)}
   .clips-drawer{transform:translateX(100%);transition:transform .22s ease;pointer-events:none}
   .clips-drawer.open{transform:translateX(0);pointer-events:auto}
   @keyframes clipPulse{0%,100%{opacity:1}50%{opacity:.35}}
   .clip-dot{width:7px;height:7px;border-radius:9999px;background:#facc15;animation:clipPulse 1.1s ease-in-out infinite}
+  .stream-thumb{width:120px;height:68px;object-fit:cover;border-radius:8px;background:#27272a;flex-shrink:0}
+  .stream-row{transition:background .12s}
+  .stream-row:hover{background:#16161a}
+  .stream-menu{position:relative}
+  .stream-menu-panel{display:none;position:absolute;right:0;top:calc(100% + 4px);z-index:20;min-width:160px;border-radius:10px;border:1px solid #3f3f46;background:#111114;box-shadow:0 12px 30px -12px rgba(0,0,0,.7);padding:4px}
+  .stream-menu.open .stream-menu-panel{display:block}
+  #bulkBar{transform:translateY(120%);transition:transform .2s ease}
+  #bulkBar.show{transform:translateY(0)}
 </style>
 </head>
 <body class="font-sans antialiased min-h-screen">
@@ -2075,7 +2177,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       </div>
       <div class="min-w-0">
         <div class="font-semibold tracking-tight text-[15px] sm:text-base truncate">Jaga Intelligence Desk</div>
-        <div class="text-[11px] text-zinc-500 truncate">Minione streamy · panel na Mikrusie</div>
+        <div class="text-xs text-zinc-400 truncate">Minione streamy · panel na Mikrusie</div>
       </div>
     </div>
     <div class="inline-flex rounded-xl border border-zinc-800 bg-ink-950 p-1 text-xs font-medium" id="mainTabs">
@@ -2098,15 +2200,15 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
 </header>
 
 <!-- ========== TAB: Streamy ========== -->
-<div id="tabStreams" class="max-w-[1600px] mx-auto px-4 sm:px-6 py-5 space-y-4">
+<div id="tabStreams" class="max-w-[1600px] mx-auto px-4 sm:px-6 py-5 space-y-4 pb-24">
   <div class="flex flex-wrap gap-2 items-center">
     <button id="btnScanStreams" class="rounded-xl bg-jaga-yellow text-zinc-950 font-semibold px-4 py-2 text-sm hover:bg-yellow-300">Skanuj nowe streamy</button>
     <button id="btnProcessNew" class="rounded-xl border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 px-4 py-2 text-sm font-medium">Przetwórz nowe</button>
-    <span id="workflowBadge" class="text-xs text-zinc-500"></span>
+    <span id="workflowBadge" class="text-xs text-zinc-400"></span>
   </div>
   <div class="rounded-2xl border border-zinc-800 bg-ink-900 p-3 sm:p-4">
-    <div class="flex flex-col sm:flex-row gap-2 sm:items-center">
-      <div class="relative flex-1">
+    <div class="flex flex-col sm:flex-row gap-2 sm:items-center flex-wrap">
+      <div class="relative flex-1 min-w-[12rem]">
         <input id="streamSearch" type="search" autocomplete="off" placeholder="Szukaj po tytule / kanale…"
           class="w-full rounded-xl bg-ink-950 border border-zinc-800 focus:border-jaga-yellow/60 outline-none px-3 py-2.5 text-sm placeholder:text-zinc-600">
       </div>
@@ -2124,21 +2226,30 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
         <button data-fresh="fresh" class="px-3 py-1.5 rounded-lg">Tylko świeże (≤3 dni)</button>
         <button data-fresh="archive" class="px-3 py-1.5 rounded-lg">Tylko [ARCHIWUM]</button>
       </div>
+      <button id="streamJagaOnly" type="button" class="rounded-xl border border-zinc-800 bg-ink-950 px-3 py-2 text-xs font-medium text-zinc-400 hover:text-zinc-200">Tylko z Jagą</button>
     </div>
     <div id="streamChannels" class="mt-3 flex gap-2 overflow-x-auto pb-1"></div>
   </div>
-  <div class="flex items-center justify-between px-1 text-xs text-zinc-500">
+  <div class="flex items-center justify-between px-1 text-xs text-zinc-400">
     <div id="streamResultInfo">Ładowanie streamów…</div>
     <button id="streamRefresh" class="hover:text-zinc-200">Odśwież</button>
   </div>
-  <div id="streamList" class="space-y-2.5"></div>
+  <div id="streamList" class="space-y-4"></div>
   <div class="py-2 text-center"><button id="streamMore" class="hidden rounded-xl border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 px-4 py-2 text-sm">Pokaż więcej</button></div>
+
+  <div id="bulkBar" class="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 pointer-events-none">
+    <div class="pointer-events-auto flex flex-wrap items-center gap-3 rounded-2xl border border-zinc-700 bg-ink-900/95 backdrop-blur px-4 py-2.5 shadow-2xl text-sm">
+      <span id="bulkCount" class="text-zinc-300">Zaznaczono 0</span>
+      <button id="bulkProcess" type="button" class="rounded-lg border border-zinc-600 hover:bg-zinc-800 px-3 py-1.5 text-xs font-medium">Przetwórz zaznaczone</button>
+      <button id="bulkClear" type="button" class="rounded-lg border border-zinc-700 hover:bg-zinc-800 px-3 py-1.5 text-xs text-zinc-400">Wyczyść</button>
+    </div>
+  </div>
 
   <section class="rounded-2xl border border-zinc-800 bg-ink-900 overflow-hidden">
     <div class="px-4 py-3 border-b border-zinc-800 flex items-center justify-between gap-2">
       <div>
         <div class="font-semibold text-sm">Kolejka i logi zadań</div>
-        <div class="text-[11px] text-zinc-500">Ostatnie wpisy z <code class="text-zinc-400">workflow_jobs</code></div>
+        <div class="text-xs text-zinc-400">Ostatnie wpisy z <code class="text-zinc-400">workflow_jobs</code></div>
       </div>
       <button id="jobsRefresh" class="text-xs rounded-lg border border-zinc-700 px-2.5 py-1.5 hover:bg-zinc-800">Odśwież logi</button>
     </div>
@@ -2176,7 +2287,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       </div>
     </div>
 
-    <div class="flex items-center justify-between px-1 mb-2 text-xs text-zinc-500">
+    <div class="flex items-center justify-between px-1 mb-2 text-xs text-zinc-400">
       <div id="resultInfo">Ładowanie…</div>
       <button id="refresh" class="hover:text-zinc-200 inline-flex items-center gap-1">
         <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>Odśwież
@@ -2209,7 +2320,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     <div class="p-4 space-y-4">
       <div>
         <div class="flex items-center gap-2 text-xs text-zinc-400 flex-wrap">
-          <span id="iChannel" class="rounded-md bg-jaga-red/15 text-red-300 border border-jaga-red/30 px-2 py-0.5 font-medium"></span>
+          <span id="iChannel" class="rounded-md bg-zinc-800/80 text-zinc-300 border border-zinc-700/80 px-2 py-0.5 font-medium"></span>
           <span id="iDate"></span>
           <a id="iLink" href="#" target="_blank" rel="noopener" class="ml-auto text-jaga-yellow hover:underline inline-flex items-center gap-1">Otwórz na YouTube ↗</a>
         </div>
@@ -2345,8 +2456,12 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   const el = (id) => document.getElementById(id);
   const MAX_CLIP = 300;
   const state = { q: '', channel: '', jaga: true, sort: 'newest', offset: 0, limit: 40, total: 0, items: [], selected: null, loading: false, source_kind: 'streams', video_id: '', tab: 'streams' };
-  const streams = { q: '', channel: '', status: '', freshness: 'all', offset: 0, limit: 40, total: 0, items: [], loading: false };
+  const streams = { q: '', channel: '', status: '', freshness: 'all', jagaOnly: false, offset: 0, limit: 40, total: 0, items: [], loading: false, selected: new Set() };
+  /** @type {Map<string, 'queued'|'running'>} server-sourced active process_stream ids */
+  const activeVideoStates = new Map();
+  const MONTHS_PL = ['stycznia','lutego','marca','kwietnia','maja','czerwca','lipca','sierpnia','września','października','listopada','grudnia'];
   let jobsPollTimer = null;
+  let streamsReloadTimer = null;
   let clipsPollTimer = null;
   const clipPreviewOpen = new Set();
   let clipsShowExpired = false;
@@ -2570,39 +2685,33 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       const m = await r.json();
       if (!r.ok) throw new Error(m.error || 'Błąd');
       watchStems = Array.isArray(m.watch_stems) ? m.watch_stems : [];
-      const stat = (label, val) => '<div class="rounded-lg border border-zinc-800 bg-ink-900 px-2.5 py-1.5 whitespace-nowrap"><span class="text-zinc-500">' + label + '</span> <span class="font-semibold text-zinc-100">' + esc(val) + '</span></div>';
-      const html = stat('Streamy', m.total_streams || m.total_videos) + stat('Segmenty o Jadze', m.total_jaga_segments) + stat('Ostatni stream', m.latest_upload_date_fmt || '—');
+      const stat = (label, val, attrs) => '<div class="whitespace-nowrap text-xs text-zinc-400' + (attrs ? ' ' + attrs : '') + '"><span>' + label + ':</span> <span class="text-zinc-200 tabular-nums">' + esc(val) + '</span></div>';
+      const html = stat('Streamy', m.total_streams || m.total_videos) +
+        '<button type="button" data-goto-jaga-segments class="whitespace-nowrap text-xs text-zinc-400 hover:text-jaga-yellow underline decoration-dotted underline-offset-2">Segmenty o Jadze: <span class="text-zinc-200 tabular-nums">' + esc(m.total_jaga_segments) + '</span></button>' +
+        stat('Ostatni stream', m.latest_upload_date_fmt || '—');
       el('stats').innerHTML = html; el('statsMobile').innerHTML = html;
       const chips = ['<button class="chip shrink-0 rounded-full border border-zinc-800 bg-ink-950 px-3 py-1 text-xs ' + (state.channel === '' ? 'on' : 'text-zinc-400') + '" data-ch="">Wszystkie kanały</button>'];
       for (const c of m.channels) {
         const n = state.jaga ? c.jaga_segments : c.segments;
-        chips.push('<button class="chip shrink-0 rounded-full border border-zinc-800 bg-ink-950 px-3 py-1 text-xs ' + (state.channel === c.channel_name ? 'on' : 'text-zinc-400') + ' hover:text-zinc-100" data-ch="' + esc(c.channel_name) + '">' + esc(c.channel_name) + ' <span class="text-zinc-500">' + n + '</span></button>');
+        chips.push('<button class="chip shrink-0 rounded-full border border-zinc-800 bg-ink-950 px-3 py-1 text-xs ' + (state.channel === c.channel_name ? 'on' : 'text-zinc-400') + ' hover:text-zinc-100" data-ch="' + esc(c.channel_name) + '">' + esc(c.channel_name) + ' <span class="text-zinc-400">' + n + '</span></button>');
       }
       el('channels').innerHTML = chips.join('');
       const schips = ['<button class="chip shrink-0 rounded-full border border-zinc-800 bg-ink-950 px-3 py-1 text-xs ' + (streams.channel === '' ? 'on' : 'text-zinc-400') + '" data-sch="">Wszystkie kanały</button>'];
       for (const c of (m.stream_channels || [])) {
-        schips.push('<button class="chip shrink-0 rounded-full border border-zinc-800 bg-ink-950 px-3 py-1 text-xs ' + (streams.channel === c.channel_name ? 'on' : 'text-zinc-400') + ' hover:text-zinc-100" data-sch="' + esc(c.channel_name) + '">' + esc(c.channel_name) + ' <span class="text-zinc-500">' + c.streams + '</span></button>');
+        schips.push('<button class="chip shrink-0 rounded-full border border-zinc-800 bg-ink-950 px-3 py-1 text-xs ' + (streams.channel === c.channel_name ? 'on' : 'text-zinc-400') + ' hover:text-zinc-100" data-sch="' + esc(c.channel_name) + '">' + esc(c.channel_name) + ' <span class="text-zinc-400">' + c.streams + '</span></button>');
       }
       el('streamChannels').innerHTML = schips.join('');
+      renderJagaOnly();
     } catch (e) {
       el('resultInfo').textContent = 'Nie udało się wczytać statystyk: ' + e.message;
     }
   }
 
-  function pipelineBadge(st) {
-    const colors = {
-      discovered: 'border-zinc-600 text-zinc-300',
-      subtitles_downloaded: 'border-sky-700 text-sky-300',
-      parsed: 'border-violet-700 text-violet-300',
-      segmented: 'border-emerald-700 text-emerald-300',
-      no_subtitles: 'border-amber-700 text-amber-300',
-      failed: 'border-red-700 text-red-300'
-    };
-    const c = colors[st] || 'border-zinc-700 text-zinc-400';
-    return '<span class="rounded-md border px-1.5 py-0.5 text-[11px] font-medium ' + c + '">' + esc(st) + '</span>';
-  }
   function archiveBadge(isArchive) {
     return isArchive ? '<span class="rounded-md border border-zinc-500/60 bg-zinc-800/80 text-zinc-300 px-1.5 py-0.5 text-[11px] font-semibold tracking-wide">[ARCHIWUM]</span>' : '';
+  }
+  function channelBadge(name) {
+    return '<span class="rounded-md bg-zinc-800/80 text-zinc-300 border border-zinc-700/80 px-2 py-0.5 text-xs font-medium">' + esc(name) + '</span>';
   }
   function dateLabel(s) {
     const d = s.upload_date_fmt || '';
@@ -2616,34 +2725,232 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       b.className = 'px-3 py-1.5 rounded-lg ' + (on ? 'bg-zinc-800 text-jaga-yellow' : 'text-zinc-400 hover:text-zinc-200');
     });
   }
-  function streamCard(s) {
+  function renderJagaOnly() {
+    const b = el('streamJagaOnly');
+    if (!b) return;
+    b.className = 'rounded-xl border px-3 py-2 text-xs font-medium ' +
+      (streams.jagaOnly ? 'border-jaga-yellow/50 bg-jaga-yellow/10 text-jaga-yellow' : 'border-zinc-800 bg-ink-950 text-zinc-400 hover:text-zinc-200');
+  }
+  function warsawTodayYmd() {
+    try {
+      return new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Warsaw', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date()).replace(/-/g, '');
+    } catch (e) {
+      const d = new Date();
+      return String(d.getFullYear()) + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0');
+    }
+  }
+  function streamDayKey(s) {
+    const u = String(s.upload_date || '').trim();
+    if (/^\d{8}$/.test(u)) return u;
+    return 'unknown';
+  }
+  function streamDayLabel(dayKey, todayKey) {
+    if (!dayKey || dayKey === 'unknown') return 'Bez daty';
+    const y = Number(dayKey.slice(0, 4)), m = Number(dayKey.slice(4, 6)), d = Number(dayKey.slice(6, 8));
+    if (dayKey === todayKey) return 'Dziś';
+    const yDate = new Date(Date.UTC(y, m - 1, d));
+    const tDate = new Date(Date.UTC(Number(todayKey.slice(0, 4)), Number(todayKey.slice(4, 6)) - 1, Number(todayKey.slice(6, 8))));
+    const diff = Math.round((tDate - yDate) / 86400000);
+    if (diff === 1) return 'Wczoraj';
+    const month = MONTHS_PL[m - 1] || String(m);
+    const yearNow = Number(todayKey.slice(0, 4));
+    return d + ' ' + month + (y !== yearNow ? (' ' + y) : '');
+  }
+  function pluralStreamy(n) {
+    const abs = Math.abs(n);
+    if (abs === 1) return '1 stream';
+    const mod10 = abs % 10, mod100 = abs % 100;
+    if (mod10 >= 2 && mod10 <= 4 && !(mod100 >= 12 && mod100 <= 14)) return abs + ' streamy';
+    return abs + ' streamów';
+  }
+  function groupStreamsByDay(items) {
+    const todayKey = warsawTodayYmd();
+    const order = [];
+    const map = new Map();
+    for (const s of items) {
+      const key = streamDayKey(s);
+      if (!map.has(key)) {
+        map.set(key, []);
+        order.push(key);
+      }
+      map.get(key).push(s);
+    }
+    return order.map((key) => {
+      const groupItems = map.get(key) || [];
+      const jagaCount = groupItems.filter((x) => (Number(x.jaga_segments) || 0) > 0).length;
+      return {
+        key,
+        label: streamDayLabel(key, todayKey),
+        items: groupItems,
+        count: groupItems.length,
+        jagaCount
+      };
+    });
+  }
+  function isDeferredTranscript(ts) {
+    const t = String(ts || '');
+    if (!t) return false;
+    if (t.includes('deferred')) return true;
+    return t === 'waiting_for_post_live_captions' || t === 'post_live_captions_not_visible_to_ytdlp' || t === 'only_live_chat_or_subtitles_not_ready';
+  }
+  function streamActiveState(s) {
+    if (!s) return null;
+    const fromPoll = activeVideoStates.get(s.video_id);
+    if (fromPoll === 'queued' || fromPoll === 'running') return fromPoll;
+    if (s.active_state === 'queued' || s.active_state === 'running') return s.active_state;
+    return null;
+  }
+  function isStreamProcessing(s) {
+    return streamActiveState(s) != null;
+  }
+  function isStreamProcessed(s) {
+    const n = Number(s.total_segments) || 0;
+    if (n > 0) return true;
+    return s.pipeline_status === 'segmented';
+  }
+  function isStreamUnprocessed(s) {
+    if (isStreamProcessing(s)) return false;
+    if (s.pipeline_status === 'failed') return false;
+    if (isDeferredTranscript(s.transcript_status)) return false;
+    if (s.transcript_status === 'no_transcript' || s.pipeline_status === 'no_subtitles') return false;
+    return !isStreamProcessed(s);
+  }
+  function mapStreamUiStatus(s) {
     const diag = s.skip_reason || s.subtitle_diagnostic || '';
-    const dim = s.is_archive ? 'opacity-70' : '';
-    return '<article class="rounded-2xl border border-zinc-800 bg-ink-900 p-3.5 sm:p-4 ' + dim + '">' +
-      '<div class="flex items-center gap-2 text-xs flex-wrap">' +
-        '<span class="rounded-md bg-jaga-red/15 text-red-300 border border-jaga-red/30 px-2 py-0.5 font-medium">' + esc(s.channel_name) + '</span>' +
-        '<span class="text-zinc-400">' + esc(dateLabel(s)) + '</span>' +
-        (s.duration_fmt ? '<span class="font-mono rounded-md bg-zinc-800/80 text-zinc-200 px-2 py-0.5">' + esc(s.duration_fmt) + '</span>' : '') +
-        pipelineBadge(s.pipeline_status) +
-        '<span class="text-zinc-500">Jaga: <strong class="text-zinc-200">' + esc(s.jaga_segments) + '</strong>/' + esc(s.total_segments) + '</span>' +
-      '</div>' +
-      '<div class="mt-1.5 text-sm font-medium text-zinc-100 flex flex-wrap items-center gap-2">' + archiveBadge(s.is_archive) + '<span>' + esc(s.title) + '</span></div>' +
-      '<div class="mt-1 text-[11px] text-zinc-500 font-mono">' + esc(s.video_id) + (s.live_status ? ' · live_status=' + esc(s.live_status) : '') + '</div>' +
-      (diag ? '<div class="mt-2 text-xs text-amber-200/90 line-clamp-2">' + esc(diag) + '</div>' : '') +
-      '<div class="mt-3 flex flex-wrap gap-2">' +
-        '<button data-process="' + esc(s.video_id) + '" class="rounded-lg bg-jaga-yellow text-zinc-950 font-semibold px-3 py-1.5 text-xs hover:bg-yellow-300">Przetwórz stream</button>' +
-        '<button data-show-seg="' + esc(s.video_id) + '" data-title="' + esc(s.title) + '" class="rounded-lg border border-zinc-700 hover:bg-zinc-800 px-3 py-1.5 text-xs">Pokaż segmenty</button>' +
-        '<a href="' + esc(s.url) + '" target="_blank" rel="noopener" class="rounded-lg border border-zinc-700 hover:bg-zinc-800 px-3 py-1.5 text-xs text-jaga-yellow">YouTube ↗</a>' +
+    const active = streamActiveState(s);
+    if (active === 'queued') {
+      return { kind: 'queued', label: 'W kolejce', title: diag || 'Oczekuje w kolejce workflow', html:
+        '<span class="rounded-md border border-zinc-600 bg-zinc-900 text-zinc-300 px-1.5 py-0.5 text-xs font-medium">W kolejce</span>' };
+    }
+    if (active === 'running') {
+      return { kind: 'processing', label: 'Przetwarzanie…', title: diag || 'Job workflow w toku', html:
+        '<span class="inline-flex items-center gap-1.5 rounded-md border border-jaga-yellow/40 bg-jaga-yellow/10 text-yellow-100 px-1.5 py-0.5 text-xs font-medium">' +
+        '<svg class="w-3 h-3 spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v4M12 18v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M2 12h4M18 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8"/></svg>Przetwarzanie…</span>' };
+    }
+    if (s.pipeline_status === 'failed') {
+      return { kind: 'error', label: 'Błąd', title: diag || 'Błąd przetwarzania', html:
+        '<span class="rounded-md border border-red-700/70 bg-red-950/40 text-red-300 px-1.5 py-0.5 text-xs font-medium" title="' + esc(diag || 'Błąd') + '">Błąd</span>' };
+    }
+    if (s.transcript_status === 'no_transcript' || s.pipeline_status === 'no_subtitles') {
+      return { kind: 'no_subs', label: 'Brak napisów', title: diag || 'Brak napisów', html:
+        '<span class="rounded-md border border-zinc-700 bg-zinc-900/80 text-zinc-400 px-1.5 py-0.5 text-xs font-medium" title="' + esc(diag || 'Brak napisów') + '">Brak napisów</span>' };
+    }
+    if (isDeferredTranscript(s.transcript_status)) {
+      return { kind: 'deferred', label: 'Czeka na napisy', title: diag || String(s.transcript_status || ''), html:
+        '<span class="rounded-md border border-zinc-600 bg-zinc-900 text-zinc-300 px-1.5 py-0.5 text-xs font-medium" title="' + esc(diag || s.transcript_status || '') + '">Czeka na napisy</span>' };
+    }
+    if (isStreamProcessed(s)) {
+      const jn = Number(s.jaga_segments) || 0;
+      const tot = Number(s.total_segments) || 0;
+      const tip = 'Segmentów łącznie: ' + tot;
+      if (jn > 0) {
+        return { kind: 'processed_jaga', label: jn + ' o Jadze', title: tip, html:
+          '<span class="rounded-md border border-jaga-yellow/45 bg-jaga-yellow/15 text-yellow-100 px-1.5 py-0.5 text-xs font-semibold tabular-nums" title="' + esc(tip) + '">' + jn + ' o Jadze</span>' };
+      }
+      return { kind: 'processed_zero', label: '0 o Jadze', title: tip, html:
+        '<span class="rounded-md border border-zinc-700 bg-zinc-900 text-zinc-400 px-1.5 py-0.5 text-xs tabular-nums" title="' + esc(tip) + '">0 o Jadze</span>' };
+    }
+    return { kind: 'unprocessed', label: 'Nieprzetworzony', title: diag || 'Brak segmentów i aktywnego joba', html:
+      '<span class="rounded-md border border-zinc-700 bg-zinc-900/80 text-zinc-400 px-1.5 py-0.5 text-xs font-medium">Nieprzetworzony</span>' };
+  }
+  function streamThumb(s) {
+    const src = 'https://i.ytimg.com/vi/' + encodeURIComponent(s.video_id) + '/mqdefault.jpg';
+    return '<a href="' + esc(s.url) + '" target="_blank" rel="noopener" class="block shrink-0" title="Otwórz na YouTube">' +
+      '<img class="stream-thumb" src="' + esc(src) + '" width="120" height="68" loading="lazy" alt="" ' +
+      'onerror="this.onerror=null;this.removeAttribute(\'src\');this.classList.add(\'bg-zinc-800\');">' +
+      '</a>';
+  }
+  function streamRow(s) {
+    const ui = mapStreamUiStatus(s);
+    const diag = s.skip_reason || s.subtitle_diagnostic || '';
+    const tip = [s.video_id, s.live_status ? ('live_status=' + s.live_status) : ''].filter(Boolean).join(' · ');
+    const checked = streams.selected.has(s.video_id) ? ' checked' : '';
+    const processed = isStreamProcessed(s) && !isStreamProcessing(s);
+    const actions = processed
+      ? ('<button data-show-seg="' + esc(s.video_id) + '" data-title="' + esc(s.title) + '" class="rounded-lg border border-zinc-600 hover:bg-zinc-800 px-2.5 py-1.5 text-xs font-medium whitespace-nowrap">Pokaż segmenty</button>' +
+         '<div class="stream-menu">' +
+           '<button type="button" data-menu-toggle class="rounded-lg border border-zinc-700 hover:bg-zinc-800 w-8 h-8 text-xs" aria-label="Więcej">⋯</button>' +
+           '<div class="stream-menu-panel">' +
+             '<button type="button" data-process="' + esc(s.video_id) + '" class="w-full text-left rounded-lg px-3 py-2 text-xs hover:bg-zinc-800">Przetwórz ponownie</button>' +
+             '<a href="' + esc(s.url) + '" target="_blank" rel="noopener" class="block rounded-lg px-3 py-2 text-xs hover:bg-zinc-800 text-jaga-yellow">YouTube ↗</a>' +
+           '</div></div>')
+      : ('<button data-process="' + esc(s.video_id) + '" class="rounded-lg border border-zinc-600 hover:bg-zinc-800 px-2.5 py-1.5 text-xs font-medium whitespace-nowrap">Przetwórz</button>' +
+         '<button data-show-seg="' + esc(s.video_id) + '" data-title="' + esc(s.title) + '" class="rounded-lg border border-zinc-700 hover:bg-zinc-800 px-2.5 py-1.5 text-xs whitespace-nowrap">Pokaż segmenty</button>');
+    return '<article class="stream-row rounded-xl border border-zinc-800/90 bg-ink-900/60 px-2 py-1.5 sm:px-2.5 sm:py-2" data-video-id="' + esc(s.video_id) + '" title="' + esc(tip) + '">' +
+      '<div class="flex items-start gap-2 sm:gap-2.5">' +
+        '<input type="checkbox" class="stream-check mt-6 sm:mt-7 accent-yellow-400 shrink-0" data-check="' + esc(s.video_id) + '"' + checked + '>' +
+        streamThumb(s) +
+        '<div class="min-w-0 flex-1 flex flex-col gap-1 sm:flex-row sm:items-center sm:gap-2.5">' +
+          '<div class="min-w-0 flex-1">' +
+            '<div class="flex flex-wrap items-center gap-1.5 mb-0.5">' + channelBadge(s.channel_name) + archiveBadge(s.is_archive) +
+              (diag ? '<span class="text-amber-300/90 text-xs cursor-help" title="' + esc(diag) + '">⚠</span>' : '') +
+            '</div>' +
+            '<div class="text-sm font-medium text-zinc-100 clamp2 leading-snug">' + esc(s.title) + '</div>' +
+          '</div>' +
+          '<div class="flex flex-wrap items-center gap-1.5 sm:gap-2 sm:shrink-0">' +
+            (s.duration_fmt ? '<span class="font-mono text-xs text-zinc-400 tabular-nums">' + esc(s.duration_fmt) + '</span>' : '') +
+            ui.html +
+            '<div class="flex items-center gap-1.5">' + actions + '</div>' +
+          '</div>' +
+        '</div>' +
       '</div></article>';
   }
-  async function loadStreams(append = false) {
+  function dayGroupHeader(group) {
+    const unprocessed = group.items.filter(isStreamUnprocessed);
+    return '<div class="flex flex-wrap items-center gap-2 px-1 pt-1">' +
+      '<div class="text-sm font-semibold text-zinc-200">' + esc(group.label) +
+        ' <span class="font-normal text-zinc-400">· ' + esc(pluralStreamy(group.count)) +
+        ' · ' + esc(group.jagaCount) + ' z Jagą</span></div>' +
+      (unprocessed.length
+        ? '<button type="button" data-select-day="' + esc(group.key) + '" class="text-xs text-zinc-400 hover:text-zinc-200 underline decoration-dotted">zaznacz wszystkie nieprzetworzone</button>'
+        : '') +
+      '</div>';
+  }
+  function renderStreamList() {
+    if (!streams.items.length) {
+      el('streamList').innerHTML = '<div class="rounded-2xl border border-dashed border-zinc-800 p-10 text-center text-sm text-zinc-400">Brak streamów dla tych filtrów.</div>';
+      updateBulkBar();
+      return;
+    }
+    const groups = groupStreamsByDay(streams.items);
+    el('streamList').innerHTML = groups.map((g) =>
+      '<section class="space-y-1.5" data-day-group="' + esc(g.key) + '">' + dayGroupHeader(g) + g.items.map(streamRow).join('') + '</section>'
+    ).join('');
+    updateBulkBar();
+  }
+  function updateBulkBar() {
+    const n = streams.selected.size;
+    const bar = el('bulkBar');
+    if (!bar) return;
+    bar.classList.toggle('show', n > 0);
+    el('bulkCount').textContent = 'Zaznaczono ' + n;
+  }
+  function applyActiveStatesToItems() {
+    for (const s of streams.items) {
+      const st = activeVideoStates.get(s.video_id) || null;
+      s.active_state = st;
+      s.has_active_job = st != null;
+    }
+  }
+  async function loadStreams(append = false, opts = {}) {
     if (streams.loading) return;
+    const preserve = !!opts.preserve;
+    const prevSelected = preserve ? new Set(streams.selected) : null;
+    const scrollY = preserve ? window.scrollY : null;
     streams.loading = true;
     if (!append) {
       streams.offset = 0;
-      el('streamList').innerHTML = '<div class="space-y-2.5">' + [1,2,3].map(() => '<div class="h-24 rounded-2xl border border-zinc-800 bg-ink-900 animate-pulse"></div>').join('') + '</div>';
+      if (!preserve) streams.selected.clear();
+      if (!preserve) {
+        el('streamList').innerHTML = '<div class="space-y-2">' + [1,2,3,4,5].map(() => '<div class="h-[76px] rounded-xl border border-zinc-800 bg-ink-900 animate-pulse"></div>').join('') + '</div>';
+      }
     }
-    const p = new URLSearchParams({ q: streams.q, channel: streams.channel, status: streams.status, freshness: streams.freshness || 'all', limit: streams.limit, offset: streams.offset });
+    const fetchLimit = append ? streams.limit : Math.max(streams.limit, streams.items.length || streams.limit);
+    const p = new URLSearchParams({
+      q: streams.q, channel: streams.channel, status: streams.status,
+      freshness: streams.freshness || 'all', jaga_only: streams.jagaOnly ? 'true' : 'false',
+      limit: fetchLimit, offset: append ? streams.offset : 0
+    });
     try {
       const r = await api('/api/streams?' + p);
       const d = await r.json();
@@ -2651,13 +2958,34 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       streams.total = d.total;
       streams.items = append ? streams.items.concat(d.items) : d.items;
       streams.offset = streams.items.length;
-      el('streamList').innerHTML = streams.items.length ? streams.items.map(streamCard).join('') :
-        '<div class="rounded-2xl border border-dashed border-zinc-800 p-10 text-center text-sm text-zinc-500">Brak streamów dla tych filtrów.</div>';
+      for (const s of streams.items) {
+        if (s.active_state === 'queued' || s.active_state === 'running') {
+          activeVideoStates.set(s.video_id, s.active_state);
+        } else if (!activeVideoStates.has(s.video_id)) {
+          s.active_state = null;
+          s.has_active_job = false;
+        }
+      }
+      applyActiveStatesToItems();
+      if (preserve && prevSelected) {
+        streams.selected = new Set([...prevSelected].filter((id) => streams.items.some((s) => s.video_id === id)));
+      }
+      renderStreamList();
       el('streamResultInfo').textContent = 'Pokazano ' + streams.items.length + ' z ' + d.total + ' streamów';
       el('streamMore').classList.toggle('hidden', !d.has_more);
+      if (preserve && scrollY != null) window.scrollTo(0, scrollY);
     } catch (e) {
-      el('streamList').innerHTML = '<div class="rounded-2xl border border-red-900/60 bg-red-950/30 p-6 text-sm text-red-200">Błąd: ' + esc(e.message) + '</div>';
+      if (!preserve) {
+        el('streamList').innerHTML = '<div class="rounded-2xl border border-red-900/60 bg-red-950/30 p-6 text-sm text-red-200">Błąd: ' + esc(e.message) + '</div>';
+      }
     } finally { streams.loading = false; }
+  }
+  function scheduleStreamsReload() {
+    if (streamsReloadTimer) clearTimeout(streamsReloadTimer);
+    streamsReloadTimer = setTimeout(() => {
+      streamsReloadTimer = null;
+      if (state.tab === 'streams') loadStreams(false, { preserve: true });
+    }, 350);
   }
   async function loadJobs(silent) {
     try {
@@ -2665,8 +2993,30 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Błąd');
       el('workflowBadge').textContent = 'Kolejka: ' + (d.queue_size || 0) + ' · running: ' + (d.running || 0);
+      const prev = new Map(activeVideoStates);
+      const next = new Map();
+      for (const entry of (d.active_video_ids || [])) {
+        const vid = entry && entry.video_id;
+        const st = entry && entry.state;
+        if (vid && (st === 'queued' || st === 'running')) next.set(vid, st);
+      }
+      let changed = prev.size !== next.size;
+      if (!changed) {
+        for (const [k, v] of next) {
+          if (prev.get(k) !== v) { changed = true; break; }
+        }
+      }
+      const finished = [];
+      for (const id of prev.keys()) {
+        if (!next.has(id)) finished.push(id);
+      }
+      activeVideoStates.clear();
+      for (const [k, v] of next) activeVideoStates.set(k, v);
+      applyActiveStatesToItems();
+      if (finished.length && state.tab === 'streams') scheduleStreamsReload();
+      else if (changed && state.tab === 'streams' && streams.items.length) renderStreamList();
       if (!d.items.length) {
-        el('jobsList').innerHTML = '<div class="p-6 text-xs text-zinc-500 text-center">Brak zadań — uruchom skan lub przetwarzanie.</div>';
+        el('jobsList').innerHTML = '<div class="p-6 text-xs text-zinc-400 text-center">Brak zadań — uruchom skan lub przetwarzanie.</div>';
         return;
       }
       el('jobsList').innerHTML = d.items.map((j) => {
@@ -2674,13 +3024,13 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
         const preview = (j.stderr_preview || j.stdout_preview || '').slice(0, 280);
         return '<div class="px-4 py-3">' +
           '<div class="flex flex-wrap items-center gap-2 text-xs">' +
-            '<span class="font-mono text-zinc-500">#' + j.job_id + '</span>' +
+            '<span class="font-mono text-zinc-400">#' + j.job_id + '</span>' +
             '<span class="rounded-md bg-zinc-800 px-1.5 py-0.5">' + esc(j.step) + '</span>' +
             '<span class="font-medium ' + st + '">' + esc(j.status) + '</span>' +
-            '<span class="text-zinc-500 truncate">' + esc(j.video_id) + '</span>' +
-            '<span class="ml-auto text-zinc-600">' + esc((j.finished_at || j.started_at || '').replace('T', ' ').slice(0, 19)) + '</span>' +
+            '<span class="text-zinc-400 truncate">' + esc(j.video_id) + '</span>' +
+            '<span class="ml-auto text-zinc-400">' + esc((j.finished_at || j.started_at || '').replace('T', ' ').slice(0, 19)) + '</span>' +
           '</div>' +
-          (preview ? '<pre class="mt-1.5 text-[11px] text-zinc-500 whitespace-pre-wrap break-words max-h-20 overflow-hidden">' + esc(preview) + '</pre>' : '') +
+          (preview ? '<pre class="mt-1.5 text-xs text-zinc-400 whitespace-pre-wrap break-words max-h-20 overflow-hidden">' + esc(preview) + '</pre>' : '') +
         '</div>';
       }).join('');
     } catch (e) {
@@ -2714,7 +3064,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     const body = snippetAroundHit(s.text, hitTerms, 200);
     return '<article class="card cursor-pointer rounded-2xl border border-zinc-800 bg-ink-900 p-3.5 sm:p-4 ' + active + ' ' + dim + '" data-id="' + s.segment_id + '">' +
       '<div class="flex items-center gap-2 text-xs flex-wrap">' +
-        '<span class="rounded-md bg-jaga-red/15 text-red-300 border border-jaga-red/30 px-2 py-0.5 font-medium">' + esc(s.channel_name) + '</span>' +
+        channelBadge(s.channel_name) +
         '<span class="text-zinc-400">' + esc(dateLabel(s)) + '</span>' +
         '<span class="font-mono rounded-md bg-zinc-800/80 text-zinc-200 px-2 py-0.5">' + esc(range) + '</span>' +
         rel + jaga + chip +
@@ -3156,6 +3506,11 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     const b = e.target.closest('[data-fresh]'); if (!b) return;
     streams.freshness = b.dataset.fresh; renderFreshness(); loadStreams();
   });
+  el('streamJagaOnly').addEventListener('click', () => {
+    streams.jagaOnly = !streams.jagaOnly;
+    renderJagaOnly();
+    loadStreams();
+  });
   el('streamChannels').addEventListener('click', (e) => { const b = e.target.closest('[data-sch]'); if (!b) return; streams.channel = b.dataset.sch; loadMeta(); loadStreams(); });
   el('streamMore').addEventListener('click', () => loadStreams(true));
   el('streamRefresh').addEventListener('click', () => { loadMeta(); loadStreams(); loadJobs(); });
@@ -3168,11 +3523,62 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     try { await queueWorkflow('/api/workflow/process-new'); setTimeout(() => { loadStreams(); loadJobs(); }, 1500); }
     catch (e) { toast(e.message, 'err'); }
   });
+  async function enqueueProcessStream(videoId, { quiet } = {}) {
+    const r = await api('/api/workflow/process-stream', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ video_id: videoId })
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 429) {
+      const err = new Error(j.error || 'Kolejka pełna');
+      err.code = 429;
+      throw err;
+    }
+    if (r.status === 409) {
+      const err = new Error(j.error || 'Już w kolejce');
+      err.code = 409;
+      throw err;
+    }
+    if (!r.ok) throw new Error(j.error || ('Błąd ' + r.status));
+    activeVideoStates.set(videoId, 'queued');
+    applyActiveStatesToItems();
+    if (!quiet) toast(j.message || 'Dodano do kolejki.');
+    return j;
+  }
   el('streamList').addEventListener('click', async (e) => {
+    const menuBtn = e.target.closest('[data-menu-toggle]');
+    if (menuBtn) {
+      const menu = menuBtn.closest('.stream-menu');
+      document.querySelectorAll('.stream-menu.open').forEach((m) => { if (m !== menu) m.classList.remove('open'); });
+      if (menu) menu.classList.toggle('open');
+      e.stopPropagation();
+      return;
+    }
+    const selectDay = e.target.closest('[data-select-day]');
+    if (selectDay) {
+      const key = selectDay.dataset.selectDay;
+      const group = groupStreamsByDay(streams.items).find((g) => g.key === key);
+      if (group) {
+        for (const s of group.items) {
+          if (isStreamUnprocessed(s)) streams.selected.add(s.video_id);
+        }
+        renderStreamList();
+      }
+      return;
+    }
     const proc = e.target.closest('[data-process]');
     if (proc) {
-      try { await queueWorkflow('/api/workflow/process-stream', { video_id: proc.dataset.process }); }
-      catch (err) { toast(err.message, 'err'); }
+      const vid = proc.dataset.process;
+      if (activeVideoStates.has(vid)) { toast('Ten stream jest już w kolejce lub w toku.', 'err'); return; }
+      try {
+        await enqueueProcessStream(vid);
+        renderStreamList();
+        loadJobs();
+        startJobsPoll();
+      } catch (err) {
+        if (err.code === 409) toast(err.message || 'Już w kolejce', 'err');
+        else toast(err.message, 'err');
+      }
       return;
     }
     const show = e.target.closest('[data-show-seg]');
@@ -3181,6 +3587,70 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       el('segVideoFilter').classList.remove('hidden');
       el('segVideoFilterLabel').textContent = show.dataset.title || state.video_id;
       setTab('segments');
+    }
+  });
+  el('streamList').addEventListener('change', (e) => {
+    const cb = e.target.closest('[data-check]');
+    if (!cb) return;
+    if (cb.checked) streams.selected.add(cb.dataset.check);
+    else streams.selected.delete(cb.dataset.check);
+    updateBulkBar();
+  });
+  el('bulkClear').addEventListener('click', () => {
+    streams.selected.clear();
+    renderStreamList();
+  });
+  el('bulkProcess').addEventListener('click', async () => {
+    const ids = Array.from(streams.selected);
+    const toSend = ids.filter((id) => !activeVideoStates.has(id));
+    if (!toSend.length) { toast('Brak streamów do przetworzenia (pominięto już w toku).'); return; }
+    let added = 0;
+    let skipped = 0;
+    for (let i = 0; i < toSend.length; i++) {
+      const vid = toSend[i];
+      try {
+        await enqueueProcessStream(vid, { quiet: true });
+        added += 1;
+        streams.selected.delete(vid);
+      } catch (err) {
+        if (err.code === 409) {
+          skipped += 1;
+          streams.selected.delete(vid);
+          continue;
+        }
+        if (err.code === 429) {
+          toast('Dodano ' + added + ' z ' + toSend.length + ', kolejka pełna – spróbuj za chwilę', 'err', 5000);
+          renderStreamList();
+          loadJobs();
+          startJobsPoll();
+          return;
+        }
+        toast(err.message, 'err');
+        break;
+      }
+    }
+    if (added) toast('Dodano do kolejki: ' + added + (skipped ? (' · pominięto ' + skipped) : ''));
+    else if (skipped) toast('Pominięto ' + skipped + ' (już w kolejce lub w toku).');
+    renderStreamList();
+    loadJobs();
+    startJobsPoll();
+  });
+  function gotoJagaSegments() {
+    state.jaga = true;
+    state.video_id = '';
+    el('segVideoFilter').classList.add('hidden');
+    renderToggle();
+    setTab('segments');
+  }
+  el('stats').addEventListener('click', (e) => {
+    if (e.target.closest('[data-goto-jaga-segments]')) gotoJagaSegments();
+  });
+  el('statsMobile').addEventListener('click', (e) => {
+    if (e.target.closest('[data-goto-jaga-segments]')) gotoJagaSegments();
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.stream-menu')) {
+      document.querySelectorAll('.stream-menu.open').forEach((m) => m.classList.remove('open'));
     }
   });
   el('segVideoFilterClear').addEventListener('click', () => {
@@ -3200,6 +3670,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
 
   renderToggle();
   renderFreshness();
+  renderJagaOnly();
   placeInspector();
   loadMeta();
   loadClips(false);
