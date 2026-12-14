@@ -11,12 +11,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from panel_web import (  # noqa: E402
+    _term_search_needles,
     estimate_hit_seconds,
     find_first_term_span,
+    find_term_spans,
     fold_polish,
     fmt_range_label,
     parse_matched_terms,
     parse_terms,
+    term_highlights_text,
 )
 
 
@@ -82,6 +85,41 @@ def test_fold_polish_and_first_span() -> None:
     span2 = find_first_term_span(text, ["Masłowski"])
     assert span2 is not None
     assert "maslowskim" == fold_polish(text[span2[0] : span2[1]])
+
+
+def test_term_needles_do_not_over_stem() -> None:
+    needles = _term_search_needles("prezes")
+    assert needles == ["prezes"]
+    needles2 = _term_search_needles("budżet")
+    assert fold_polish("budżet") in needles2
+    assert all(n == fold_polish("budżet") or len(n) >= 6 for n in needles2)
+    # Long terms may strip 1–2 chars but stay ≥ 6.
+    jaga = _term_search_needles("Jagiellonia")
+    assert "jagiellonia" in jaga
+    assert "jagiellon" in jaga
+    assert all(len(n) >= 6 for n in jaga)
+
+
+def test_highlight_rejects_false_friends() -> None:
+    assert find_term_spans("Wystąpił prezydent na konferencji.", ["prezes"]) == []
+    assert term_highlights_text("Wystąpił prezydent na konferencji.", ["prezes"]) == ""
+    assert find_term_spans("Coś go budzi rano.", ["budżet"]) == []
+    assert term_highlights_text("Coś go budzi rano.", ["budżet"]) == ""
+
+
+def test_highlight_polish_inflection() -> None:
+    stems = ["jagiellon", "masłow", "maslow"]
+    text = "Mówili o Jagiellonii i o Jagiellonią oraz o Masłowskiego."
+    hits = term_highlights_text(text, ["Jagiellonia", "Masłowski"], stems)
+    folded = fold_polish(hits)
+    assert "jagiellonii" in folded
+    assert "jagiellonia" in folded  # Jagiellonią → jagiellonia after fold
+    assert "maslowskiego" in folded
+
+
+def test_highlight_requires_word_start() -> None:
+    assert find_term_spans("megajaga na boisku", ["Jaga"]) == []
+    assert find_first_term_span("Jaga wygrywa", ["Jaga"]) is not None
 
 
 def test_estimate_hit_and_range_label() -> None:

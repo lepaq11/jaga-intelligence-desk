@@ -286,23 +286,62 @@ def parse_terms(raw: Any) -> list[str]:
     return list(parse_matched_terms(raw)["matched_terms"])
 
 
-def _term_search_needles(term: str) -> list[str]:
-    """Folded needles for a term, including short stems for Polish inflection."""
+def load_watch_stems() -> list[str]:
+    """Load watch_stems from config/watch_terms.yaml (empty if missing)."""
+    path = PROJECT_ROOT / "config" / "watch_terms.yaml"
+    if not path.is_file():
+        return []
+    try:
+        import yaml  # local: PyYAML used elsewhere in the project
+
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return []
+    stems = data.get("watch_stems") or []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in stems:
+        s = fold_polish(str(raw).strip())
+        if len(s) < 6 or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+    return out
+
+
+_WATCH_STEMS_CACHE: list[str] | None = None
+
+
+def get_watch_stems() -> list[str]:
+    global _WATCH_STEMS_CACHE
+    if _WATCH_STEMS_CACHE is None:
+        _WATCH_STEMS_CACHE = load_watch_stems()
+    return _WATCH_STEMS_CACHE
+
+
+def _term_search_needles(term: str, stems: list[str] | None = None) -> list[str]:
+    """Folded needles for a term; optional config stems; stem length ≥ 6."""
     needle = fold_polish(term)
     if len(needle) < 2:
         return []
     out = [needle]
-    # Jagiellonia ↔ Jagiellonii, Masłowski ↔ Maslowskim: share a stem prefix.
-    if len(needle) >= 6:
-        out.append(needle[:-1])
-        out.append(needle[:-2])
-    elif len(needle) >= 5:
-        out.append(needle[:-1])
-    # Prefer longer needles first; callers still pick earliest span.
+    # Inflection shortcuts only for long terms; never shrink below 6 chars.
+    if len(needle) >= 7:
+        for cut in (1, 2):
+            stem = needle[:-cut]
+            if len(stem) >= 6:
+                out.append(stem)
+    for st in stems or []:
+        fs = fold_polish(st)
+        if len(fs) < 6:
+            continue
+        # Stem belongs to this term (prefix either way: Jaga↔jagiellon, Masłowski↔masłow).
+        if needle.startswith(fs) or fs.startswith(needle):
+            out.append(fs)
     dedup: list[str] = []
     seen: set[str] = set()
     for n in out:
-        if len(n) < 4 and n != needle:
+        if n != needle and len(n) < 6:
             continue
         if n not in seen:
             seen.add(n)
@@ -310,25 +349,74 @@ def _term_search_needles(term: str) -> list[str]:
     return dedup
 
 
-def find_first_term_span(text: str, terms: list[str]) -> tuple[int, int] | None:
-    """Return (start, end) of first fold-aware term hit in *text*, or None."""
+def _is_word_start(folded: str, idx: int) -> bool:
+    return idx <= 0 or not folded[idx - 1].isalpha()
+
+
+def _find_at_word_start(folded: str, needle: str, start: int = 0) -> int:
+    pos = start
+    while True:
+        idx = folded.find(needle, pos)
+        if idx < 0:
+            return -1
+        if _is_word_start(folded, idx):
+            return idx
+        pos = idx + 1
+
+
+def find_term_spans(
+    text: str,
+    terms: list[str],
+    stems: list[str] | None = None,
+) -> list[tuple[int, int]]:
+    """All fold-aware, word-start spans for *terms* (and related stems)."""
     if not text or not terms:
-        return None
+        return []
+    stem_list = list(stems) if stems is not None else get_watch_stems()
     folded = fold_polish(text)
-    best: tuple[int, int] | None = None
+    ranges: list[tuple[int, int]] = []
     for term in terms:
-        for needle in _term_search_needles(term):
-            idx = folded.find(needle)
-            if idx < 0:
-                continue
-            end = idx + len(needle)
-            # Extend over trailing letters of the same word (declension suffix).
-            while end < len(folded) and folded[end].isalpha():
-                end += 1
-            if best is None or idx < best[0] or (idx == best[0] and end > best[1]):
-                best = (idx, end)
-            break
-    return best
+        for needle in _term_search_needles(term, stem_list):
+            pos = 0
+            while True:
+                idx = _find_at_word_start(folded, needle, pos)
+                if idx < 0:
+                    break
+                end = idx + len(needle)
+                while end < len(folded) and folded[end].isalpha():
+                    end += 1
+                ranges.append((idx, end))
+                pos = idx + max(1, len(needle))
+    if not ranges:
+        return []
+    ranges.sort(key=lambda r: (r[0], -r[1]))
+    merged: list[tuple[int, int]] = []
+    for a, b in ranges:
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def find_first_term_span(
+    text: str,
+    terms: list[str],
+    stems: list[str] | None = None,
+) -> tuple[int, int] | None:
+    """Return (start, end) of first fold-aware term hit in *text*, or None."""
+    spans = find_term_spans(text, terms, stems)
+    return spans[0] if spans else None
+
+
+def term_highlights_text(
+    text: str,
+    terms: list[str],
+    stems: list[str] | None = None,
+) -> str:
+    """Return the substring(s) that would be highlighted, joined; for tests."""
+    spans = find_term_spans(text, terms, stems)
+    return "|".join(text[a:b] for a, b in spans)
 
 
 def estimate_hit_seconds(
@@ -574,6 +662,7 @@ def api_meta() -> JSONResponse:
             "channels": [dict(r) for r in rows],
             "stream_channels": [dict(r) for r in stream_channels],
             "max_clip_seconds": MAX_CLIP_SECONDS,
+            "watch_stems": get_watch_stems(),
         }
     )
 
@@ -1969,8 +2058,10 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   .clamp4{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
   .chips-fade{position:relative}
   .chips-fade::after{content:'';position:absolute;top:0;right:0;bottom:0;width:40px;pointer-events:none;background:linear-gradient(90deg,transparent,#111114)}
-  .clips-drawer{transform:translateX(100%);transition:transform .22s ease}
-  .clips-drawer.open{transform:translateX(0)}
+  .clips-drawer{transform:translateX(100%);transition:transform .22s ease;pointer-events:none}
+  .clips-drawer.open{transform:translateX(0);pointer-events:auto}
+  @keyframes clipPulse{0%,100%{opacity:1}50%{opacity:.35}}
+  .clip-dot{width:7px;height:7px;border-radius:9999px;background:#facc15;animation:clipPulse 1.1s ease-in-out infinite}
 </style>
 </head>
 <body class="font-sans antialiased min-h-screen">
@@ -1995,6 +2086,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     <button id="btnClips" type="button" class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 px-3 py-2 text-xs sm:text-sm font-medium text-zinc-200 whitespace-nowrap" title="Kolejka i gotowe klipy MP4">
       <svg class="w-4 h-4 text-jaga-yellow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/></svg>
       Klipy
+      <span id="clipsBusyDot" class="clip-dot hidden shrink-0" title="Wycinanie w toku"></span>
       <span id="clipsCount" class="hidden rounded-md bg-zinc-800 text-zinc-300 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums">0</span>
     </button>
     <button id="btnCustom" class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 px-3 py-2 text-xs sm:text-sm font-medium text-zinc-200 whitespace-nowrap">
@@ -2227,27 +2319,24 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   </div>
 </div>
 
-<div id="clipsOverlay" class="fixed inset-0 z-50 hidden">
-  <div id="clipsBg" class="absolute inset-0 bg-black/60"></div>
-  <aside id="clipsDrawer" class="clips-drawer absolute inset-y-0 right-0 w-full max-w-md bg-ink-950 border-l border-zinc-800 shadow-2xl flex flex-col">
-    <div class="px-4 py-3 border-b border-zinc-800 flex items-center justify-between gap-2">
-      <div>
-        <div class="font-semibold text-sm">Kolejka i gotowe klipy MP4</div>
-        <div class="text-[11px] text-zinc-500">Ostatnie 20 jobów · polling przy aktywnym wycinaniu</div>
-      </div>
-      <div class="flex items-center gap-2">
-        <button id="clipsRefresh" type="button" class="text-xs rounded-lg border border-zinc-700 px-2.5 py-1.5 hover:bg-zinc-800">Odśwież</button>
-        <button id="clipsClose" type="button" class="text-xs rounded-lg border border-zinc-700 px-2.5 py-1.5 hover:bg-zinc-800">Zamknij</button>
-      </div>
+<aside id="clipsDrawer" class="clips-drawer fixed inset-y-0 right-0 z-40 w-full max-w-md bg-ink-950 border-l border-zinc-800 shadow-2xl flex flex-col" aria-hidden="true">
+  <div class="px-4 py-3 border-b border-zinc-800 flex items-center justify-between gap-2">
+    <div>
+      <div class="font-semibold text-sm">Kolejka i gotowe klipy MP4</div>
+      <div class="text-[11px] text-zinc-500">Ostatnie 20 jobów · polling przy aktywnym wycinaniu</div>
     </div>
-    <div id="clipsList" class="divide-y divide-zinc-800/80 flex-1 overflow-y-auto text-sm">
-      <div class="px-4 py-6 text-center text-zinc-500 text-xs">Ładowanie kolejki klipów…</div>
+    <div class="flex items-center gap-2">
+      <button id="clipsRefresh" type="button" class="text-xs rounded-lg border border-zinc-700 px-2.5 py-1.5 hover:bg-zinc-800">Odśwież</button>
+      <button id="clipsClose" type="button" class="text-xs rounded-lg border border-zinc-700 px-2.5 py-1.5 hover:bg-zinc-800">Zamknij</button>
     </div>
-    <div class="px-4 py-2 border-t border-zinc-800 text-[11px] text-zinc-500">
-      <button id="clipsToggleExpired" type="button" class="hover:text-zinc-200 underline decoration-dotted">pokaż wygasłe</button>
-    </div>
-  </aside>
-</div>
+  </div>
+  <div id="clipsList" class="divide-y divide-zinc-800/80 flex-1 overflow-y-auto text-sm">
+    <div class="px-4 py-6 text-center text-zinc-500 text-xs">Ładowanie kolejki klipów…</div>
+  </div>
+  <div class="px-4 py-2 border-t border-zinc-800 text-[11px] text-zinc-500">
+    <button id="clipsToggleExpired" type="button" class="hover:text-zinc-200 underline decoration-dotted">pokaż wygasłe</button>
+  </div>
+</aside>
 
 <div id="toasts" class="fixed bottom-4 left-1/2 -translate-x-1/2 z-[60] flex flex-col gap-2 items-center pointer-events-none"></div>
 
@@ -2263,6 +2352,10 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   let clipsShowExpired = false;
   let clipsDrawerOpen = false;
   let lastClipStatuses = {};
+  const clipsAutoOpenedReady = new Set();
+  const clipsDismissedJobs = new Set();
+  let latestClipItems = [];
+  let watchStems = [];
 
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const pad = (n) => String(n).padStart(2, '0');
@@ -2270,6 +2363,19 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   const POLISH_FOLD = {'ą':'a','ć':'c','ę':'e','ł':'l','ń':'n','ó':'o','ś':'s','ź':'z','ż':'z'};
   function foldPl(s) {
     return String(s || '').toLowerCase().replace(/[ąćęłńóśźż]/g, (c) => POLISH_FOLD[c] || c);
+  }
+  function isWordStart(folded, idx) {
+    return idx <= 0 || !/[a-z]/.test(folded[idx - 1]);
+  }
+  function findAtWordStart(folded, needle, from) {
+    let pos = from || 0;
+    while (pos <= folded.length - needle.length) {
+      const idx = folded.indexOf(needle, pos);
+      if (idx < 0) return -1;
+      if (isWordStart(folded, idx)) return idx;
+      pos = idx + 1;
+    }
+    return -1;
   }
   function fmtClock(sec, forceHours) {
     sec = Math.max(0, Math.round(Number(sec) || 0));
@@ -2292,9 +2398,18 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     const needle = foldPl(term);
     if (needle.length < 2) return [];
     const out = [needle];
-    if (needle.length >= 6) { out.push(needle.slice(0, -1)); out.push(needle.slice(0, -2)); }
-    else if (needle.length >= 5) out.push(needle.slice(0, -1));
-    return out.filter((n, i, arr) => (n.length >= 4 || n === needle) && arr.indexOf(n) === i);
+    if (needle.length >= 7) {
+      for (const cut of [1, 2]) {
+        const stem = needle.slice(0, -cut);
+        if (stem.length >= 6) out.push(stem);
+      }
+    }
+    for (const st of (watchStems || [])) {
+      const fs = foldPl(st);
+      if (fs.length < 6) continue;
+      if (needle.startsWith(fs) || fs.startsWith(needle)) out.push(fs);
+    }
+    return out.filter((n, i, arr) => (n === needle || n.length >= 6) && arr.indexOf(n) === i);
   }
   function scoreBadge(score) {
     const n = Number(score) || 0;
@@ -2326,8 +2441,8 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     for (const term of termList) {
       for (const needle of termNeedles(term)) {
         let from = 0;
-        while (from <= folded.length - needle.length) {
-          const idx = folded.indexOf(needle, from);
+        while (true) {
+          const idx = findAtWordStart(folded, needle, from);
           if (idx < 0) break;
           let end = idx + needle.length;
           while (end < folded.length && /[a-z]/.test(folded[end])) end++;
@@ -2362,7 +2477,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     let best = -1, bestEnd = -1;
     for (const term of termList) {
       for (const needle of termNeedles(term)) {
-        const idx = folded.indexOf(needle);
+        const idx = findAtWordStart(folded, needle, 0);
         if (idx < 0) continue;
         let end = idx + needle.length;
         while (end < folded.length && /[a-z]/.test(folded[end])) end++;
@@ -2454,6 +2569,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       const r = await api('/api/meta');
       const m = await r.json();
       if (!r.ok) throw new Error(m.error || 'Błąd');
+      watchStems = Array.isArray(m.watch_stems) ? m.watch_stems : [];
       const stat = (label, val) => '<div class="rounded-lg border border-zinc-800 bg-ink-900 px-2.5 py-1.5 whitespace-nowrap"><span class="text-zinc-500">' + label + '</span> <span class="font-semibold text-zinc-100">' + esc(val) + '</span></div>';
       const html = stat('Streamy', m.total_streams || m.total_videos) + stat('Segmenty o Jadze', m.total_jaga_segments) + stat('Ostatni stream', m.latest_upload_date_fmt || '—');
       el('stats').innerHTML = html; el('statsMobile').innerHTML = html;
@@ -2753,39 +2869,57 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     const active = (items || []).filter((j) => j.status === 'queued' || j.status === 'running').length;
     const ready = (items || []).filter((j) => j.status === 'ready').length;
     const badge = el('clipsCount');
+    const dot = el('clipsBusyDot');
+    if (dot) dot.classList.toggle('hidden', active === 0);
     if (!badge) return;
-    const n = active + ready;
-    if (!n) { badge.classList.add('hidden'); badge.textContent = '0'; return; }
+    const parts = [];
+    if (active) parts.push(active + ' w toku');
+    if (ready) parts.push(ready + (ready === 1 ? ' gotowy' : ' gotowe'));
+    if (!parts.length) {
+      badge.classList.add('hidden');
+      badge.textContent = '';
+      badge.removeAttribute('title');
+      return;
+    }
     badge.classList.remove('hidden');
-    badge.textContent = String(active) + '/' + String(ready);
-    badge.title = 'Aktywne: ' + active + ' · gotowe: ' + ready;
+    badge.textContent = parts.join(' · ');
+    badge.title = 'W toku (queued/running): ' + active + ' · gotowe: ' + ready;
   }
   function maybeAutoOpenClips(items) {
     let open = false;
     for (const job of (items || [])) {
-      const prev = lastClipStatuses[job.job_id];
-      if (prev !== undefined && prev !== job.status && (job.status === 'running' || job.status === 'ready')) {
+      const jid = job.job_id;
+      const prev = lastClipStatuses[jid];
+      if (job.status === 'ready' && prev !== undefined && prev !== 'ready'
+          && !clipsAutoOpenedReady.has(jid) && !clipsDismissedJobs.has(jid)) {
+        clipsAutoOpenedReady.add(jid);
         open = true;
       }
     }
     const next = {};
     (items || []).forEach((j) => { next[j.job_id] = j.status; });
     lastClipStatuses = next;
-    if (open) openClipsDrawer();
+    if (open) openClipsDrawer(false);
   }
-  function openClipsDrawer() {
+  function openClipsDrawer(manual) {
     clipsDrawerOpen = true;
-    el('clipsOverlay').classList.remove('hidden');
-    requestAnimationFrame(() => el('clipsDrawer').classList.add('open'));
+    const drawer = el('clipsDrawer');
+    drawer.setAttribute('aria-hidden', 'false');
+    requestAnimationFrame(() => drawer.classList.add('open'));
   }
   function closeClipsDrawer() {
     clipsDrawerOpen = false;
-    el('clipsDrawer').classList.remove('open');
-    setTimeout(() => { if (!clipsDrawerOpen) el('clipsOverlay').classList.add('hidden'); }, 220);
+    for (const job of latestClipItems) {
+      if (job && job.job_id != null) clipsDismissedJobs.add(job.job_id);
+    }
+    const drawer = el('clipsDrawer');
+    drawer.classList.remove('open');
+    drawer.setAttribute('aria-hidden', 'true');
   }
   function renderClips(items) {
     const box = el('clipsList');
     if (!box) return;
+    latestClipItems = items || [];
     updateClipsCount(items);
     const visible = (items || []).filter((j) => clipsShowExpired || j.status !== 'expired');
     const expiredN = (items || []).filter((j) => j.status === 'expired').length;
@@ -2867,9 +3001,8 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     loadClips(true);
   });
   el('clipsRefresh').addEventListener('click', () => loadClips(false));
-  el('btnClips').addEventListener('click', () => openClipsDrawer());
+  el('btnClips').addEventListener('click', () => openClipsDrawer(true));
   el('clipsClose').addEventListener('click', () => closeClipsDrawer());
-  el('clipsBg').addEventListener('click', () => closeClipsDrawer());
   el('clipsToggleExpired').addEventListener('click', () => {
     clipsShowExpired = !clipsShowExpired;
     loadClips(true);
@@ -2935,15 +3068,13 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       if (!jobId) throw new Error('Brak job_id w odpowiedzi.');
       label.textContent = 'W kolejce…';
       setCutProgress('Klip w kolejce — Mikrus wycina max. 1 fragment naraz.');
-      openClipsDrawer();
       loadClips(true);
       const job = await pollClipJob(jobId, (j) => {
         if (j.status === 'queued') { label.textContent = 'W kolejce…'; setCutProgress('Czeka w kolejce na Mikrusie…'); }
-        else if (j.status === 'running') { label.textContent = 'Wycina…'; setCutProgress('Mikrus pobiera i wycina fragment (zwykle 10–60 s). Nie zamykaj karty.'); openClipsDrawer(); }
+        else if (j.status === 'running') { label.textContent = 'Wycina…'; setCutProgress('Mikrus pobiera i wycina fragment (zwykle 10–60 s). Nie zamykaj karty.'); }
       });
       setCutProgress('Klip gotowy — kliknij „Pobierz MP4”.');
       showClipDownloadLink(job, dlBox);
-      openClipsDrawer();
       loadClips(true);
       const mb = (job.file_size != null) ? (Number(job.file_size) / 1048576).toFixed(1) : '?';
       toast('Klip gotowy (' + mb + ' MB) — użyj „Pobierz MP4” w kolejce lub poniżej.');
