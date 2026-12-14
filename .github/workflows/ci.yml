@@ -29,8 +29,7 @@ jobs:
           pip install -r requirements.txt -r requirements-dev.txt
 
       - name: Ruff (syntax / undefined names)
-        # apps/ excluded in pyproject (pre-existing undefined logger in jaga_desk)
-        run: ruff check scripts tests panel_web.py
+        run: ruff check .
 
       - name: py_compile all Python sources
         run: |

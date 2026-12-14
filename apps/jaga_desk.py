@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -15,6 +16,8 @@ from urllib.parse import urlencode
 
 from nicegui import app, run as nicegui_run
 from nicegui import ui
+
+logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
