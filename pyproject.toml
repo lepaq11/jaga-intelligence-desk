@@ -1,3 +1,8 @@
+[project]
+name = "jaga-intelligence-desk"
+version = "0.0.0"
+requires-python = ">=3.14"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
@@ -6,7 +11,7 @@ markers = [
 addopts = "-m 'not integration'"
 
 [tool.ruff]
-target-version = "py39"
+target-version = "py314"
 src = ["scripts", "apps", "tests", "panel_web.py"]
 
 [tool.ruff.lint]

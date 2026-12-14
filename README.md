@@ -102,9 +102,9 @@ W `.gitignore` ignorowane są m.in.: `data/`, `logs/`, `transcripts/raw/`, `expo
 
 ## Wymagania
 
-- Python 3.9+ (testowane na Ubuntu VM 24.04)
+- Python 3.14 (Mikrus)
 - `yt-dlp`, `pyyaml`, `google-genai` i `nicegui` (instalowane z `requirements.txt`)
-- `tmux` (panel na VM), opcjonalnie Deno w `~/.deno` (solver JS dla yt-dlp)
+- `tmux` (panel na Mikrusie), opcjonalnie Deno w `~/.deno` (solver JS dla yt-dlp)
 
 ## VM operations
 
