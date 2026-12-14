@@ -391,16 +391,29 @@ opcjonalnie skraca bloki sponsorowe na początku segmentu, ocenia segmenty
 wobec `config/watch_terms.yaml` i zapisuje wynik do `transcript_segments`.
 
 **Disambiguation nazwisk:** pojedyncze nazwiska w `watch_terms.yaml` (np. *Szymański*,
-*Masłowski*, nazwiska zawodników) mogą dawać false positives — inny piłkarz / reprezentacja
-vs osoba z Jagiellonii. Moduł `scripts/term_disambiguation.py` stosuje reguły:
+*Kucharski*, nazwiska zawodników) mogą dawać false positives — inny piłkarz / reprezentacja
+vs osoba z Jagiellonii. Moduł `scripts/term_disambiguation.py` (osoby z `config/people.yaml`)
+stosuje reguły:
 
-- samo nazwisko → słaby sygnał (+1), **nie** oznacza segmentu jako Jaga-related bez kontekstu;
-- pełne imię+nazwisko (np. *Maciej Szymański*) → mocny sygnał;
+- samo nazwisko ambiguous → słaby sygnał (+1), **nie** oznacza segmentu jako Jaga-related bez kontekstu;
+- pełne imię+nazwisko (np. *Radosław Kucharski*, *Maciej Szymański*) → mocny sygnał;
 - nazwisko + kontekst Jagiellonii (Białystok, pion sportowy, dyrektor sportowy, …) → mocny sygnał;
-- nazwisko + negatywny kontekst (Legia, reprezentacja, kadra, piłkarz, …) bez Jagi → pomijane.
+- nazwisko + negatywny kontekst (Legia, reprezentacja, kadra, Cezary Kucharski, …) bez Jagi → pomijane;
+- osoby ze `status: former` (np. *Łukasz Masłowski*) **nie** dają sygnału Jagi w segmentacji.
 
 W GUI **Debug transcript search** przy takim trafieniu pojawia ostrzeżenie:
 *Ambiguous surname match — requires Jaga context.*
+
+#### Jak zaktualizować osoby po zmianach kadrowych
+
+Edytuj **tylko** [`config/people.yaml`](config/people.yaml):
+
+1. Ustaw `status: former` i nowy `club` / `role` dla odchodzącej osoby.
+2. Dodaj nową osobę z `status: current`, `role`, `aliases` (odmiany, wariant bez polskich znaków) oraz ewentualnie `ambiguous_surname: true` i `negative_context`.
+3. Jeśli potrzebujesz nowych fraz w segmentacji (pełne imię w `watch_terms`), dopisz je w [`config/watch_terms.yaml`](config/watch_terms.yaml) — bez hardcodu w Pythonie.
+4. Nie trzeba przeliczać starych segmentów/claimów w bazie; nowe reguły obowiązują przy kolejnych przebiegach pipeline’u.
+
+Skrypty czytające osoby: `term_disambiguation.py`, `extract_claims.py`, `generate_tweet_drafts.py`, `create_article_draft.py` (przez `scripts/people_config.py`).
 
 ```bash
 python scripts/segment_transcript.py --limit 3

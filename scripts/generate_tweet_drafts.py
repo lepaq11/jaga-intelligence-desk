@@ -195,13 +195,14 @@ def generate_mock_tweets(claim_data: dict[str, Any], max_chars: int = 280) -> di
 def sanitize_unsupported_role(text: str) -> str:
     """Remove unsupported role phrases followed or preceded by name, or alone."""
     phrases_to_strip = [
-        r"właściciel[a-z]*\s+jagiellonii,?\s*",
-        r"prezes[a-z]*\s+jagiellonii,?\s*",
-        r"dyrektor[a-z]*\s+jagiellonii,?\s*",
-        r"zawodnik[a-z]*\s+jagiellonii,?\s*",
-        r"piłkarz[a-z]*\s+jagiellonii,?\s*",
-        r"trener[a-z]*\s+jagiellonii,?\s*",
-        r"szkoleniowiec[a-z]*\s+jagiellonii,?\s*",
+        r"właściciel\w*\s+jagiellonii,?\s*",
+        r"prezes\w*\s+jagiellonii,?\s*",
+        r"dyrektor\w*(?:\s+sportow\w*)?\s+jagiellonii,?\s*",
+        r"zawodnik\w*\s+jagiellonii,?\s*",
+        r"piłkarz\w*\s+jagiellonii,?\s*",
+        r"pomocnik\w*\s+jagiellonii,?\s*",
+        r"trener\w*\s+jagiellonii,?\s*",
+        r"szkoleniowiec\w*\s+jagiellonii,?\s*",
     ]
     cleaned = text
     for p in phrases_to_strip:
@@ -219,19 +220,27 @@ def validate_and_sanitize_drafts(draft: dict[str, Any], claim_data: dict[str, An
     topic_text = (claim_data.get("topic") or "").lower()
 
     role_patterns = {
-        "właściciel jagiellonii": [r"właściciel[a-z]*\s+jagiellonii"],
-        "prezes jagiellonii": [r"prezes[a-z]*\s+jagiellonii"],
-        "dyrektor jagiellonii": [r"dyrektor[a-z]*\s+jagiellonii"],
-        "zawodnik jagiellonii": [r"zawodnik[a-z]*\s+jagiellonii", r"piłkarz[a-z]*\s+jagiellonii"],
-        "trener jagiellonii": [r"trener[a-z]*\s+jagiellonii", r"szkoleniowiec[a-z]*\s+jagiellonii"],
+        "właściciel jagiellonii": [r"właściciel\w*\s+jagiellonii"],
+        "prezes jagiellonii": [r"prezes\w*\s+jagiellonii"],
+        "dyrektor jagiellonii": [r"dyrektor\w*(?:\s+sportow\w*)?\s+jagiellonii"],
+        "zawodnik jagiellonii": [
+            r"zawodnik\w*\s+jagiellonii",
+            r"piłkarz\w*\s+jagiellonii",
+            r"pomocnik\w*\s+jagiellonii",
+        ],
+        "trener jagiellonii": [r"trener\w*\s+jagiellonii", r"szkoleniowiec\w*\s+jagiellonii"],
     }
 
-    # Whitelist maps names (lowercase) to their allowed whitelisted role keys
-    whitelist_roles = {
-        "siemieniec": ["trener jagiellonii"],
-        "masłowski": ["dyrektor jagiellonii"],
-        "pertkiewicz": ["prezes jagiellonii"],
-    }
+    # Whitelist maps unambiguous folded names → role keys (config/people.yaml, current only).
+    # Shared surnames like „Kucharski” are omitted from the map.
+    from people_config import label_mentioned_in_text, tweet_role_whitelist
+
+    whitelist_roles = tweet_role_whitelist()
+    role_context_markers = (
+        "dyrektor", "pomocnik", "zawodnik", "piłkarz", "pilkarz", "trener", "prezes", "szkoleniowiec",
+    )
+    source_blob = f"{quote_text} {claim_text} {topic_text}"
+    has_role_context = any(m in source_blob for m in role_context_markers)
 
     flagged = False
     details = []
@@ -250,10 +259,23 @@ def validate_and_sanitize_drafts(draft: dict[str, Any], claim_data: dict[str, An
                         re.search(pattern, quote_text, re.IGNORECASE) or
                         re.search(pattern, topic_text, re.IGNORECASE)
                     )
-                    # Check if whitelisted for someone mentioned
+                    # Whitelist only for unambiguous labels (full name etc.).
+                    # Bare shared surnames never whitelist a role; require full name
+                    # in the quote/claim or an explicit role cue in the source.
                     in_whitelist = False
                     for name, roles in whitelist_roles.items():
-                        if name in val.lower() and role_key in roles:
+                        if role_key not in roles:
+                            continue
+                        if not label_mentioned_in_text(name, val):
+                            continue
+                        if " " in name.strip():
+                            if label_mentioned_in_text(name, quote_text) or label_mentioned_in_text(
+                                name, claim_text
+                            ) or has_role_context:
+                                in_whitelist = True
+                                break
+                        else:
+                            # Unique single-token label (e.g. Siemieniec).
                             in_whitelist = True
                             break
 

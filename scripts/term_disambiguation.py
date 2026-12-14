@@ -5,6 +5,12 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from people_config import (
+    ambiguous_surname_groups,
+    former_person_labels_folded,
+    people_jaga_terms,
+)
+
 _POLISH_FOLD = str.maketrans(
     {
         "ą": "a",
@@ -33,16 +39,6 @@ STRONG_JAGA_TERMS = {
     "jagielloński",
     "jagiellońska",
     "białymstoku",
-}
-
-PEOPLE_JAGA_TERMS = {
-    "siemieniec",
-    "masłowski",
-    "maslowski",
-    "pululu",
-    "imaz",
-    "romanczuk",
-    "wdowik",
 }
 
 WEAK_CONTEXT_TERMS = {
@@ -82,10 +78,6 @@ JAGA_DISAMBIGUATION_CONTEXT = (
     "Bialystok",
     "Białymstoku",
     "białostocki",
-    "Masłowski",
-    "Maslowski",
-    "Łukasz Masłowski",
-    "Lukasz Maslowski",
     "dyrektor sportowy",
     "pion sportowy",
     "prezes",
@@ -108,7 +100,8 @@ NEGATIVE_DISAMBIGUATION_CONTEXT = (
     "Sebastian",
 )
 
-JAGA_DISAMBIGUATION_STEMS = ("jagiellon", "bialyst", "maslow")
+# Club stems only — person stems (e.g. former Masłowski) come from people.yaml matching, not here.
+JAGA_DISAMBIGUATION_STEMS = ("jagiellon", "bialyst")
 
 MIN_STRONG_CONTEXT_SCORE = 5
 
@@ -120,30 +113,40 @@ class AmbiguousPersonTerm:
     bare_labels: tuple[str, ...]
     full_names: tuple[str, ...] = ()
     bare_weight: int = 1
+    negative_context: tuple[str, ...] = ()
 
 
-AMBIGUOUS_PERSON_TERMS: tuple[AmbiguousPersonTerm, ...] = (
-    AmbiguousPersonTerm(
-        ("Szymański", "Szymanski"),
-        ("Maciej Szymański", "Maciej Szymanski"),
-        bare_weight=1,
-    ),
-    AmbiguousPersonTerm(
-        ("Masłowski", "Maslowski"),
-        ("Łukasz Masłowski", "Lukasz Maslowski"),
-        bare_weight=1,
-    ),
-    AmbiguousPersonTerm(("Siemieniec",), ("Adrian Siemieniec",), bare_weight=1),
-    AmbiguousPersonTerm(("Płatek", "Platek"), bare_weight=1),
-    AmbiguousPersonTerm(("Wojtuszek",), bare_weight=1),
-    AmbiguousPersonTerm(("Mazurek",), bare_weight=1),
-    AmbiguousPersonTerm(("Abramowicz",), bare_weight=1),
-    AmbiguousPersonTerm(("Imaz",), bare_weight=1),
-    AmbiguousPersonTerm(("Romanczuk",), bare_weight=1),
-    AmbiguousPersonTerm(("Szmyt",), bare_weight=1),
-    AmbiguousPersonTerm(("Vital",), bare_weight=1),
-    AmbiguousPersonTerm(("Perchel",), bare_weight=1),
-)
+def _people_jaga_terms_live() -> set[str]:
+    return people_jaga_terms()
+
+
+def _ambiguous_person_terms_live() -> tuple[AmbiguousPersonTerm, ...]:
+    return tuple(
+        AmbiguousPersonTerm(
+            group.bare_labels,
+            group.full_names,
+            bare_weight=group.bare_weight,
+            negative_context=group.negative_context,
+        )
+        for group in ambiguous_surname_groups()
+    )
+
+
+# Back-compat module-level names used by tests/imports; refreshed from YAML.
+def _refresh_derived() -> None:
+    global PEOPLE_JAGA_TERMS, AMBIGUOUS_PERSON_TERMS, _AMBIGUOUS_BARE_KEYS
+    PEOPLE_JAGA_TERMS = _people_jaga_terms_live()
+    AMBIGUOUS_PERSON_TERMS = _ambiguous_person_terms_live()
+    _AMBIGUOUS_BARE_KEYS = {
+        normalize_for_compare(label): entry
+        for entry in AMBIGUOUS_PERSON_TERMS
+        for label in entry.bare_labels
+    }
+
+
+PEOPLE_JAGA_TERMS: set[str] = set()
+AMBIGUOUS_PERSON_TERMS: tuple[AmbiguousPersonTerm, ...] = ()
+_AMBIGUOUS_BARE_KEYS: dict[str, AmbiguousPersonTerm] = {}
 
 
 def _fold(text: str) -> str:
@@ -160,11 +163,15 @@ def normalize_for_compare(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-_AMBIGUOUS_BARE_KEYS: dict[str, AmbiguousPersonTerm] = {
-    normalize_for_compare(label): entry
-    for entry in AMBIGUOUS_PERSON_TERMS
-    for label in entry.bare_labels
-}
+_refresh_derived()
+
+
+def ambiguous_entry_for_term(term: str) -> AmbiguousPersonTerm | None:
+    return _AMBIGUOUS_BARE_KEYS.get(normalize_for_compare(term))
+
+
+def is_ambiguous_bare_label(term: str) -> bool:
+    return ambiguous_entry_for_term(term) is not None
 
 
 def term_in_text(term: str, text: str) -> bool:
@@ -187,16 +194,14 @@ def stem_in_text(stem: str, text: str) -> bool:
     return norm_stem in fold_polish(text)
 
 
-def ambiguous_entry_for_term(term: str) -> AmbiguousPersonTerm | None:
-    return _AMBIGUOUS_BARE_KEYS.get(normalize_for_compare(term))
-
-
-def is_ambiguous_bare_label(term: str) -> bool:
-    return ambiguous_entry_for_term(term) is not None
-
-
-def has_negative_disambiguation_context(text: str) -> bool:
-    return any(term_in_text(term, text) for term in NEGATIVE_DISAMBIGUATION_CONTEXT)
+def has_negative_disambiguation_context(
+    text: str,
+    extra: tuple[str, ...] | list[str] | None = None,
+) -> bool:
+    markers = list(NEGATIVE_DISAMBIGUATION_CONTEXT)
+    if extra:
+        markers.extend(extra)
+    return any(term_in_text(term, text) for term in markers)
 
 
 def has_jaga_disambiguation_context(
@@ -234,8 +239,20 @@ def _match_ambiguous_person(
 ) -> tuple[list[str], list[str], int]:
     """Return (strong_matches, weak_matches, score_delta)."""
     if not any(term_in_text(label, text) for label in entry.bare_labels):
+        # Full name alone (without bare hit) still counts as strong.
+        for full_name in entry.full_names:
+            if term_in_text(full_name, text):
+                return [full_name], [], MIN_STRONG_CONTEXT_SCORE
         return [], [], 0
 
+    person_negative = has_negative_disambiguation_context(text, entry.negative_context)
+    # Explicit rival-person markers (e.g. Cezary Kucharski) block Jaga signal unless
+    # a strong club marker is present — not merely „transfer” / operational fluff.
+    strong_club = any(term_in_text(t, text) for t in STRONG_JAGA_TERMS) or any(
+        stem_in_text(s, text) for s in JAGA_DISAMBIGUATION_STEMS
+    )
+    if person_negative and not strong_club:
+        return [], [], 0
     if negative and not jaga_ctx:
         return [], [], 0
 
@@ -256,32 +273,38 @@ def score_jaga_segment(
     watch_stems: list[str] | None = None,
 ) -> tuple[int, dict[str, Any], int]:
     """Return (is_jaga_related, matched_info_dict, relevance_score)."""
+    _refresh_derived()
+    people_terms = PEOPLE_JAGA_TERMS
+    ambiguous_terms = AMBIGUOUS_PERSON_TERMS
+
     negative = has_negative_disambiguation_context(text)
     jaga_ctx = has_jaga_disambiguation_context(text, watch_stems)
-    
+
     strong_hits: list[str] = []
     weak_hits: list[str] = []
     handled_ambiguous: set[str] = set()
 
-    for entry in AMBIGUOUS_PERSON_TERMS:
-        if any(term_in_text(label, text) for label in entry.bare_labels):
-            for label in entry.bare_labels:
-                handled_ambiguous.add(normalize_for_compare(label))
-            if negative and not jaga_ctx:
-                continue
-            if jaga_ctx:
-                strong_hits.append(entry.bare_labels[0])
-            else:
-                weak_hits.append(entry.bare_labels[0])
+    for entry in ambiguous_terms:
+        strong, weak, _delta = _match_ambiguous_person(
+            text, entry, negative=negative, jaga_ctx=jaga_ctx
+        )
+        for label in entry.bare_labels:
+            handled_ambiguous.add(normalize_for_compare(label))
+        strong_hits.extend(strong)
+        weak_hits.extend(weak)
+
+    former_labels = former_person_labels_folded()
 
     for term in watch_terms:
         key = normalize_for_compare(term)
+        if key in former_labels:
+            continue
         if key in handled_ambiguous or ambiguous_entry_for_term(term):
             continue
         if not term_in_text(term, text):
             continue
-        
-        if key in STRONG_JAGA_TERMS or key in PEOPLE_JAGA_TERMS:
+
+        if key in STRONG_JAGA_TERMS or key in people_terms:
             strong_hits.append(term)
         elif key in WEAK_CONTEXT_TERMS:
             weak_hits.append(term)
@@ -291,10 +314,11 @@ def score_jaga_segment(
                 if st in key or key in st:
                     is_strong = True
                     break
-            for pt in PEOPLE_JAGA_TERMS:
-                if pt in key or key in pt:
-                    is_strong = True
-                    break
+            if not is_strong:
+                for pt in people_terms:
+                    if pt in key or key in pt:
+                        is_strong = True
+                        break
             if is_strong:
                 strong_hits.append(term)
             else:
@@ -309,10 +333,11 @@ def score_jaga_segment(
                     if folded_stem in st or st in folded_stem:
                         is_strong_stem = True
                         break
-                for pt in PEOPLE_JAGA_TERMS:
-                    if folded_stem in pt or pt in folded_stem:
-                        is_strong_stem = True
-                        break
+                if not is_strong_stem:
+                    for pt in people_terms:
+                        if folded_stem in pt or pt in folded_stem:
+                            is_strong_stem = True
+                            break
                 if is_strong_stem:
                     if stem not in strong_hits:
                         strong_hits.append(stem)
@@ -336,9 +361,12 @@ def score_jaga_segment(
         score = 0
 
     score = min(score, 10)
-    
+
     if is_jaga:
-        reason = f"Segment classified as Jaga-related because it contains strong Jaga/people terms: {', '.join(strong_hits)}."
+        reason = (
+            "Segment classified as Jaga-related because it contains strong "
+            f"Jaga/people terms: {', '.join(strong_hits)}."
+        )
         if weak_hits:
             reason += f" Weak context terms also matched: {', '.join(weak_hits)}."
     else:
@@ -347,7 +375,7 @@ def score_jaga_segment(
     matched_info = {
         "strong": strong_hits,
         "weak": weak_hits,
-        "reason": reason
+        "reason": reason,
     }
     return is_jaga, matched_info, score
 
@@ -363,6 +391,7 @@ def has_jaga_watch_terms(
 
 def debug_term_match(term: str, text: str) -> tuple[bool, str | None]:
     """Return (matched, optional_warning) for debug transcript search."""
+    _refresh_derived()
     if not _debug_term_matches_literal(term, text):
         return False, None
 
@@ -370,7 +399,10 @@ def debug_term_match(term: str, text: str) -> tuple[bool, str | None]:
     if entry is None:
         folded = fold_polish(term)
         for amb in AMBIGUOUS_PERSON_TERMS:
-            if any(folded == fold_polish(label) or fold_polish(label) in folded for label in amb.bare_labels):
+            if any(
+                folded == fold_polish(label) or fold_polish(label) in folded
+                for label in amb.bare_labels
+            ):
                 if any(term_in_text(label, text) for label in amb.bare_labels):
                     entry = amb
                     break
@@ -381,7 +413,7 @@ def debug_term_match(term: str, text: str) -> tuple[bool, str | None]:
     if any(term_in_text(fn, text) for fn in entry.full_names):
         return True, None
 
-    negative = has_negative_disambiguation_context(text)
+    negative = has_negative_disambiguation_context(text, entry.negative_context)
     jaga_ctx = has_jaga_disambiguation_context(text)
     if jaga_ctx and not negative:
         return True, None
@@ -401,6 +433,7 @@ def _debug_term_matches_literal(term: str, text: str) -> bool:
 
 def segment_has_strong_operational_terms(segment: dict[str, Any]) -> bool:
     """True when segment text warrants a no_claims note (disambiguation-aware)."""
+    _refresh_derived()
     text = segment.get("text") or ""
     matched_raw = segment.get("matched_terms")
     if matched_raw:

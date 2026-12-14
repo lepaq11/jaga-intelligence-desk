@@ -54,8 +54,10 @@ GROUNDING — ANTYHALUCYNACJE (KRYTYCZNE):
 KAŻDY CLAIM O JAGIELLONII musi spełnić co najmniej jeden warunek:
 1. W tym samym polu quote pada Jagiellonia / Jaga / Białystok / białostocki, LUB
 2. W bezpośrednim sąsiedztwie wypowiedzi w quote pada Jagiellonia / Jaga / Białystok, LUB
-3. Osoba jest na whitelist mocnych encji Jagiellonii (np. Masłowski, Siemieniec, Płatek)
-   i segment dotyczy jej roli w Jadze — wtedy też bez dopisywania faktów spoza tekstu.
+3. Osoba jest na whitelist mocnych encji Jagiellonii (osoby current z config/people.yaml,
+   np. {decision_makers}) i segment dotyczy jej roli w Jadze — wtedy też bez dopisywania
+   faktów spoza tekstu. Nie przypisuj obecnym ról osobom ze statusem former (np. były dyrektor),
+   chyba że cytat wprost mówi o przeszłości.
 
 OSOBY spoza Jagiellonii:
 - Jeśli osoba nie jest znana jako encja Jagiellonii, NIE przypisuj jej funkcji w Jagiellonii
@@ -64,7 +66,7 @@ OSOBY spoza Jagiellonii:
   → claim NIE MOŻE brzmieć „prezes Jagiellonii”.
 
 OSOBY DECYZYJNE I OPERACYJNE:
-Wzmianki o osobach decyzyjnych Jagiellonii — m.in. Szymański, Masłowski, Siemieniec, Płatek —
+Wzmianki o osobach decyzyjnych Jagiellonii — m.in. {decision_makers} —
 mogą być claimem, jeśli dotyczą: struktury klubu, pionu sportowego, transferów, budżetu,
 wyboru dyrektora sportowego, odpowiedzialności za okienko transferowe lub skautingu.
 Nie pomijaj takich wątków tylko dlatego, że brakuje nazwiska zawodnika na boisku.

@@ -54,11 +54,13 @@ def test_generic_terms_downranking() -> None:
     assert "Jagiellonia" in matched_info_2["strong"]
     assert "transfer" in matched_info_2["weak"]
 
-    # Combining generic terms with a person term should also make it Jaga-related
-    text_person = "Dyrektor sportowy Masłowski pilotuje ten transfer."
-    is_jaga_3, matched_info_3, relevance_3 = score_jaga_segment(text_person, watch_terms + ["Masłowski"])
+    # Combining generic terms with a current director should also make it Jaga-related
+    text_person = "Dyrektor sportowy Radosław Kucharski pilotuje ten transfer."
+    is_jaga_3, matched_info_3, relevance_3 = score_jaga_segment(
+        text_person, watch_terms + ["Radosław Kucharski", "Kucharski"]
+    )
     assert is_jaga_3 == 1, f"Expected is_jaga=1, got {is_jaga_3}"
-    assert "Masłowski" in matched_info_3["strong"]
+    assert any("Kucharski" in t for t in matched_info_3["strong"]), matched_info_3
     assert "transfer" in matched_info_3["weak"]
 
 
