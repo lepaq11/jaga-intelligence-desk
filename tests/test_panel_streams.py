@@ -1,9 +1,11 @@
-"""API tests for panel /api/streams (jaga_only + has_active_job)."""
+"""API tests for panel /api/streams and process_stream active tracking."""
 from __future__ import annotations
 
 import importlib
 import sqlite3
 import sys
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -16,13 +18,15 @@ if str(ROOT) not in sys.path:
 
 
 @pytest.fixture()
-def panel_client(tmp_db: Path, monkeypatch: pytest.MonkeyPatch):
+def panel_mod(tmp_db: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("PANEL_USER", "jaga")
     monkeypatch.setenv("PANEL_PASS", "test-panel-pass-streams")
     monkeypatch.setenv("JAGA_DB_PATH", str(tmp_db))
     import panel_web as pw
 
     importlib.reload(pw)
+    with pw._active_process_lock:
+        pw._active_process_streams.clear()
     pw.ensure_workflow_jobs_table()
     now = datetime.now(timezone.utc).isoformat()
     conn = sqlite3.connect(tmp_db)
@@ -60,30 +64,16 @@ def panel_client(tmp_db: Path, monkeypatch: pytest.MonkeyPatch):
 
     auth = ("jaga", "test-panel-pass-streams")
     with TestClient(pw.app) as client:
-        # Insert after startup: worker marks leftover running jobs as interrupted.
-        now2 = datetime.now(timezone.utc).isoformat()
-        conn2 = sqlite3.connect(tmp_db)
-        try:
-            conn2.execute(
-                """
-                INSERT INTO workflow_jobs(
-                  video_id, step, command, status, started_at, created_at
-                ) VALUES ('bbbbbbbbbbb', 'subtitles', 'x', 'running', ?, ?)
-                """,
-                (now2, now2),
-            )
-            conn2.commit()
-        finally:
-            conn2.close()
-        yield client, auth
+        yield pw, client, auth
+    with pw._active_process_lock:
+        pw._active_process_streams.clear()
 
 
-def test_streams_jaga_only_filter(panel_client) -> None:
-    client, auth = panel_client
+def test_streams_jaga_only_filter(panel_mod) -> None:
+    _pw, client, auth = panel_mod
     all_resp = client.get("/api/streams", auth=auth)
     assert all_resp.status_code == 200
-    all_data = all_resp.json()
-    assert all_data["total"] == 3
+    assert all_resp.json()["total"] == 3
 
     jaga_resp = client.get("/api/streams", params={"jaga_only": "true"}, auth=auth)
     assert jaga_resp.status_code == 200
@@ -94,10 +84,82 @@ def test_streams_jaga_only_filter(panel_client) -> None:
     assert data["items"][0]["jaga_segments"] == 1
 
 
-def test_streams_has_active_job_flag(panel_client) -> None:
-    client, auth = panel_client
-    resp = client.get("/api/streams", auth=auth)
-    assert resp.status_code == 200
-    by_id = {item["video_id"]: item for item in resp.json()["items"]}
+def test_process_stream_duplicate_returns_409(panel_mod, monkeypatch: pytest.MonkeyPatch) -> None:
+    pw, client, auth = panel_mod
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_pipeline(video_id: str) -> None:
+        started.set()
+        release.wait(timeout=5)
+
+    monkeypatch.setattr(pw, "_process_pipeline_steps_for_video", fake_pipeline)
+
+    r1 = client.post(
+        "/api/workflow/process-stream",
+        json={"video_id": "bbbbbbbbbbb"},
+        auth=auth,
+    )
+    assert r1.status_code == 202
+
+    # Immediately after enqueue (before or while running) duplicate must 409.
+    r2 = client.post(
+        "/api/workflow/process-stream",
+        json={"video_id": "bbbbbbbbbbb"},
+        auth=auth,
+    )
+    assert r2.status_code == 409
+    assert "kolejce" in (r2.json().get("error") or "").lower() or "toku" in (
+        r2.json().get("error") or ""
+    ).lower()
+
+    streams = client.get("/api/streams", auth=auth).json()
+    by_id = {item["video_id"]: item for item in streams["items"]}
     assert by_id["bbbbbbbbbbb"]["has_active_job"] is True
+    assert by_id["bbbbbbbbbbb"]["active_state"] in ("queued", "running")
+
+    jobs = client.get("/api/workflow/jobs", auth=auth).json()
+    active_ids = {e["video_id"]: e["state"] for e in jobs.get("active_video_ids") or []}
+    assert "bbbbbbbbbbb" in active_ids
+    assert active_ids["bbbbbbbbbbb"] in ("queued", "running")
+
+    assert started.wait(timeout=3)
+    release.set()
+    # Wait until active registry clears after full pipeline returns.
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        if pw._active_process_get("bbbbbbbbbbb") is None:
+            break
+        time.sleep(0.05)
+    assert pw._active_process_get("bbbbbbbbbbb") is None
+
+    streams_after = client.get("/api/streams", auth=auth).json()
+    by_id_after = {item["video_id"]: item for item in streams_after["items"]}
+    assert by_id_after["bbbbbbbbbbb"]["has_active_job"] is False
+    assert by_id_after["bbbbbbbbbbb"]["active_state"] is None
+
+
+def test_streams_has_active_job_for_queued(panel_mod, monkeypatch: pytest.MonkeyPatch) -> None:
+    pw, client, auth = panel_mod
+    gate = threading.Event()
+
+    def blocked_pipeline(video_id: str) -> None:
+        gate.wait(timeout=5)
+
+    monkeypatch.setattr(pw, "_process_pipeline_steps_for_video", blocked_pipeline)
+
+    # Mark queued without waiting for worker to pick up: call try_queue + inspect API.
+    assert pw._active_process_try_queue("bbbbbbbbbbb") is True
+    streams = client.get("/api/streams", auth=auth).json()
+    by_id = {item["video_id"]: item for item in streams["items"]}
+    assert by_id["bbbbbbbbbbb"]["has_active_job"] is True
+    assert by_id["bbbbbbbbbbb"]["active_state"] == "queued"
     assert by_id["aaaaaaaaaaa"]["has_active_job"] is False
+    assert by_id["aaaaaaaaaaa"]["active_state"] is None
+
+    jobs = client.get("/api/workflow/jobs", auth=auth).json()
+    active = {e["video_id"]: e["state"] for e in jobs.get("active_video_ids") or []}
+    assert active.get("bbbbbbbbbbb") == "queued"
+
+    pw._active_process_clear("bbbbbbbbbbb")
+    gate.set()

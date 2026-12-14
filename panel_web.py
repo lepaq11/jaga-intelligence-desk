@@ -1424,6 +1424,38 @@ def api_clip_download(job_id: str, inline: int = 0):
 _workflow_queue: queue.Queue[dict[str, Any]] = queue.Queue()
 _workflow_worker_started = threading.Event()
 _workflow_worker_lock = threading.Lock()
+# video_id → "queued" | "running" for in-flight process_stream / process_new work.
+_active_process_streams: dict[str, str] = {}
+_active_process_lock = threading.Lock()
+
+
+def _active_process_snapshot() -> dict[str, str]:
+    with _active_process_lock:
+        return dict(_active_process_streams)
+
+
+def _active_process_get(video_id: str) -> str | None:
+    with _active_process_lock:
+        return _active_process_streams.get(video_id)
+
+
+def _active_process_mark(video_id: str, state: str) -> None:
+    with _active_process_lock:
+        _active_process_streams[video_id] = state
+
+
+def _active_process_clear(video_id: str) -> None:
+    with _active_process_lock:
+        _active_process_streams.pop(video_id, None)
+
+
+def _active_process_try_queue(video_id: str) -> bool:
+    """Mark video as queued if not already active. Returns False if already active."""
+    with _active_process_lock:
+        if video_id in _active_process_streams:
+            return False
+        _active_process_streams[video_id] = "queued"
+        return True
 
 
 def map_pipeline_status(transcript_status: str | None) -> str:
@@ -1671,6 +1703,15 @@ def _unprocessed_stream_ids(limit: int = MAX_PROCESS_NEW_STREAMS) -> list[str]:
         conn.close()
 
 
+def _run_process_stream_pipeline(video_id: str) -> None:
+    """Run full download→parse→segment for one video; keep active until done."""
+    _active_process_mark(video_id, "running")
+    try:
+        _process_pipeline_steps_for_video(video_id)
+    finally:
+        _active_process_clear(video_id)
+
+
 def _workflow_worker_loop() -> None:
     while True:
         task = _workflow_queue.get()
@@ -1679,12 +1720,24 @@ def _workflow_worker_loop() -> None:
             if kind == "discover":
                 _run_discover_job()
             elif kind == "process_stream":
-                _process_pipeline_steps_for_video(task["video_id"])
+                _run_process_stream_pipeline(task["video_id"])
             elif kind == "process_new":
-                for vid in task.get("video_ids") or _unprocessed_stream_ids():
-                    _process_pipeline_steps_for_video(vid)
+                vids = [str(v) for v in (task.get("video_ids") or _unprocessed_stream_ids())]
+                try:
+                    for vid in vids:
+                        if not _active_process_get(vid):
+                            _active_process_mark(vid, "queued")
+                        _run_process_stream_pipeline(vid)
+                finally:
+                    for vid in vids:
+                        _active_process_clear(vid)
         except Exception as exc:  # noqa: BLE001
             print(f"[jaga-panel] workflow worker error: {exc}", file=sys.stderr)
+            # Ensure process_stream task never leaves a stale active entry.
+            if isinstance(task, dict) and task.get("kind") == "process_stream":
+                vid = task.get("video_id")
+                if vid:
+                    _active_process_clear(str(vid))
         finally:
             _workflow_queue.task_done()
 
@@ -1799,20 +1852,6 @@ def api_streams(
     except (FileNotFoundError, sqlite3.Error) as exc:
         return JSONResponse({"error": str(exc)}, status_code=503)
     try:
-        # workflow_jobs may not exist yet on a fresh DB — tolerate missing table.
-        try:
-            conn.execute("SELECT 1 FROM workflow_jobs LIMIT 1").fetchone()
-            has_jobs_table = True
-        except sqlite3.Error:
-            has_jobs_table = False
-        active_job_sql = (
-            "EXISTS ("
-            "SELECT 1 FROM workflow_jobs w "
-            "WHERE w.video_id = v.video_id AND w.status = 'running'"
-            ") AS has_active_job"
-            if has_jobs_table
-            else "0 AS has_active_job"
-        )
         total = conn.execute(
             f"SELECT COUNT(*) FROM videos v {where_sql}", params
         ).fetchone()[0]
@@ -1822,8 +1861,7 @@ def api_streams(
                    v.transcript_status, v.live_status, v.subtitle_diagnostic, v.skip_reason,
                    v.url, v.discovered_at, v.status AS video_status,
                    COALESCE(j.jaga_segments, 0) AS jaga_segments,
-                   COALESCE(j.total_segments, 0) AS total_segments,
-                   {active_job_sql}
+                   COALESCE(j.total_segments, 0) AS total_segments
             FROM videos v
             LEFT JOIN (
                 SELECT video_id,
@@ -1843,13 +1881,18 @@ def api_streams(
     finally:
         conn.close()
 
+    active_map = _active_process_snapshot()
     items = []
     for r in rows:
         ts = r["transcript_status"] or "not_started"
         date_meta = transmission_date_meta(r["upload_date"])
+        vid = r["video_id"]
+        active_state = active_map.get(vid)
+        if active_state not in ("queued", "running"):
+            active_state = None
         items.append(
             {
-                "video_id": r["video_id"],
+                "video_id": vid,
                 "title": r["title"] or "(bez tytułu)",
                 "channel_name": r["channel_name"] or "Nieznany kanał",
                 "upload_date": r["upload_date"],
@@ -1866,9 +1909,10 @@ def api_streams(
                 "skip_reason": r["skip_reason"],
                 "jaga_segments": int(r["jaga_segments"] or 0),
                 "total_segments": int(r["total_segments"] or 0),
-                "has_active_job": bool(r["has_active_job"]),
+                "has_active_job": active_state is not None,
+                "active_state": active_state,
                 "url": r["url"]
-                or f"https://www.youtube.com/watch?v={r['video_id']}",
+                or f"https://www.youtube.com/watch?v={vid}",
             }
         )
     return JSONResponse(
@@ -1920,13 +1964,25 @@ def api_workflow_process_new() -> JSONResponse:
         )
     if _workflow_queue.qsize() >= 20:
         return _err("Kolejka workflow jest pełna. Spróbuj za chwilę.", 429)
-    _workflow_queue.put({"kind": "process_new", "video_ids": ids})
+    accepted: list[str] = []
+    for vid in ids:
+        if _active_process_try_queue(vid):
+            accepted.append(vid)
+    if not accepted:
+        return JSONResponse(
+            {
+                "ok": True,
+                "queued": 0,
+                "message": "Wszystkie wybrane streamy są już w kolejce lub w toku.",
+            }
+        )
+    _workflow_queue.put({"kind": "process_new", "video_ids": accepted})
     return JSONResponse(
         {
             "ok": True,
-            "queued": len(ids),
-            "video_ids": ids,
-            "message": f"Do kolejki: przetworzenie {len(ids)} streamów.",
+            "queued": len(accepted),
+            "video_ids": accepted,
+            "message": f"Do kolejki: przetworzenie {len(accepted)} streamów.",
         },
         status_code=202,
     )
@@ -1954,13 +2010,17 @@ def api_workflow_process_stream(req: ProcessStreamRequest) -> JSONResponse:
         _ensure_workflow_worker()
     except Exception as exc:  # noqa: BLE001
         return _err(f"Nie można uruchomić workera: {exc}", 503)
+    if not _active_process_try_queue(video_id):
+        return _err("Ten stream jest już w kolejce lub w toku.", 409)
     if _workflow_queue.qsize() >= 20:
+        _active_process_clear(video_id)
         return _err("Kolejka workflow jest pełna. Spróbuj za chwilę.", 429)
     _workflow_queue.put({"kind": "process_stream", "video_id": video_id})
     return JSONResponse(
         {
             "ok": True,
             "video_id": video_id,
+            "active_state": "queued",
             "message": "Przetwarzanie streamu dodane do kolejki (napisy → parse → segmenty).",
         },
         status_code=202,
@@ -2012,10 +2072,17 @@ def api_workflow_jobs(limit: int = 30) -> JSONResponse:
                 "created_at": r["created_at"],
             }
         )
+    active_map = _active_process_snapshot()
+    active_video_ids = [
+        {"video_id": vid, "state": state}
+        for vid, state in sorted(active_map.items())
+        if state in ("queued", "running")
+    ]
     return JSONResponse(
         {
             "running": int(running or 0),
             "queue_size": _workflow_queue.qsize(),
+            "active_video_ids": active_video_ids,
             "items": items,
         }
     )
@@ -2390,9 +2457,11 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   const MAX_CLIP = 300;
   const state = { q: '', channel: '', jaga: true, sort: 'newest', offset: 0, limit: 40, total: 0, items: [], selected: null, loading: false, source_kind: 'streams', video_id: '', tab: 'streams' };
   const streams = { q: '', channel: '', status: '', freshness: 'all', jagaOnly: false, offset: 0, limit: 40, total: 0, items: [], loading: false, selected: new Set() };
-  const processingIds = new Set();
+  /** @type {Map<string, 'queued'|'running'>} server-sourced active process_stream ids */
+  const activeVideoStates = new Map();
   const MONTHS_PL = ['stycznia','lutego','marca','kwietnia','maja','czerwca','lipca','sierpnia','września','października','listopada','grudnia'];
   let jobsPollTimer = null;
+  let streamsReloadTimer = null;
   let clipsPollTimer = null;
   const clipPreviewOpen = new Set();
   let clipsShowExpired = false;
@@ -2722,25 +2791,38 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     const t = String(ts || '');
     if (!t) return false;
     if (t.includes('deferred')) return true;
-    return t === 'waiting_for_post_live_captions' || t === 'post_live_captions_not_visible_to_ytdlp' || t === 'only_live_chat_or_subtitles_not_ready' || t === 'no_transcript';
+    return t === 'waiting_for_post_live_captions' || t === 'post_live_captions_not_visible_to_ytdlp' || t === 'only_live_chat_or_subtitles_not_ready';
+  }
+  function streamActiveState(s) {
+    if (!s) return null;
+    const fromPoll = activeVideoStates.get(s.video_id);
+    if (fromPoll === 'queued' || fromPoll === 'running') return fromPoll;
+    if (s.active_state === 'queued' || s.active_state === 'running') return s.active_state;
+    return null;
   }
   function isStreamProcessing(s) {
-    return !!(s && (s.has_active_job || processingIds.has(s.video_id)));
+    return streamActiveState(s) != null;
   }
   function isStreamProcessed(s) {
     const n = Number(s.total_segments) || 0;
     if (n > 0) return true;
-    return s.pipeline_status === 'segmented' || s.pipeline_status === 'no_subtitles';
+    return s.pipeline_status === 'segmented';
   }
   function isStreamUnprocessed(s) {
     if (isStreamProcessing(s)) return false;
     if (s.pipeline_status === 'failed') return false;
     if (isDeferredTranscript(s.transcript_status)) return false;
+    if (s.transcript_status === 'no_transcript' || s.pipeline_status === 'no_subtitles') return false;
     return !isStreamProcessed(s);
   }
   function mapStreamUiStatus(s) {
     const diag = s.skip_reason || s.subtitle_diagnostic || '';
-    if (isStreamProcessing(s)) {
+    const active = streamActiveState(s);
+    if (active === 'queued') {
+      return { kind: 'queued', label: 'W kolejce', title: diag || 'Oczekuje w kolejce workflow', html:
+        '<span class="rounded-md border border-zinc-600 bg-zinc-900 text-zinc-300 px-1.5 py-0.5 text-xs font-medium">W kolejce</span>' };
+    }
+    if (active === 'running') {
       return { kind: 'processing', label: 'Przetwarzanie…', title: diag || 'Job workflow w toku', html:
         '<span class="inline-flex items-center gap-1.5 rounded-md border border-jaga-yellow/40 bg-jaga-yellow/10 text-yellow-100 px-1.5 py-0.5 text-xs font-medium">' +
         '<svg class="w-3 h-3 spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v4M12 18v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M2 12h4M18 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8"/></svg>Przetwarzanie…</span>' };
@@ -2748,6 +2830,10 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     if (s.pipeline_status === 'failed') {
       return { kind: 'error', label: 'Błąd', title: diag || 'Błąd przetwarzania', html:
         '<span class="rounded-md border border-red-700/70 bg-red-950/40 text-red-300 px-1.5 py-0.5 text-xs font-medium" title="' + esc(diag || 'Błąd') + '">Błąd</span>' };
+    }
+    if (s.transcript_status === 'no_transcript' || s.pipeline_status === 'no_subtitles') {
+      return { kind: 'no_subs', label: 'Brak napisów', title: diag || 'Brak napisów', html:
+        '<span class="rounded-md border border-zinc-700 bg-zinc-900/80 text-zinc-400 px-1.5 py-0.5 text-xs font-medium" title="' + esc(diag || 'Brak napisów') + '">Brak napisów</span>' };
     }
     if (isDeferredTranscript(s.transcript_status)) {
       return { kind: 'deferred', label: 'Czeka na napisy', title: diag || String(s.transcript_status || ''), html:
@@ -2839,18 +2925,31 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     bar.classList.toggle('show', n > 0);
     el('bulkCount').textContent = 'Zaznaczono ' + n;
   }
-  async function loadStreams(append = false) {
+  function applyActiveStatesToItems() {
+    for (const s of streams.items) {
+      const st = activeVideoStates.get(s.video_id) || null;
+      s.active_state = st;
+      s.has_active_job = st != null;
+    }
+  }
+  async function loadStreams(append = false, opts = {}) {
     if (streams.loading) return;
+    const preserve = !!opts.preserve;
+    const prevSelected = preserve ? new Set(streams.selected) : null;
+    const scrollY = preserve ? window.scrollY : null;
     streams.loading = true;
     if (!append) {
       streams.offset = 0;
-      streams.selected.clear();
-      el('streamList').innerHTML = '<div class="space-y-2">' + [1,2,3,4,5].map(() => '<div class="h-[76px] rounded-xl border border-zinc-800 bg-ink-900 animate-pulse"></div>').join('') + '</div>';
+      if (!preserve) streams.selected.clear();
+      if (!preserve) {
+        el('streamList').innerHTML = '<div class="space-y-2">' + [1,2,3,4,5].map(() => '<div class="h-[76px] rounded-xl border border-zinc-800 bg-ink-900 animate-pulse"></div>').join('') + '</div>';
+      }
     }
+    const fetchLimit = append ? streams.limit : Math.max(streams.limit, streams.items.length || streams.limit);
     const p = new URLSearchParams({
       q: streams.q, channel: streams.channel, status: streams.status,
       freshness: streams.freshness || 'all', jaga_only: streams.jagaOnly ? 'true' : 'false',
-      limit: streams.limit, offset: streams.offset
+      limit: fetchLimit, offset: append ? streams.offset : 0
     });
     try {
       const r = await api('/api/streams?' + p);
@@ -2860,14 +2959,33 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       streams.items = append ? streams.items.concat(d.items) : d.items;
       streams.offset = streams.items.length;
       for (const s of streams.items) {
-        if (s.has_active_job) processingIds.add(s.video_id);
+        if (s.active_state === 'queued' || s.active_state === 'running') {
+          activeVideoStates.set(s.video_id, s.active_state);
+        } else if (!activeVideoStates.has(s.video_id)) {
+          s.active_state = null;
+          s.has_active_job = false;
+        }
+      }
+      applyActiveStatesToItems();
+      if (preserve && prevSelected) {
+        streams.selected = new Set([...prevSelected].filter((id) => streams.items.some((s) => s.video_id === id)));
       }
       renderStreamList();
       el('streamResultInfo').textContent = 'Pokazano ' + streams.items.length + ' z ' + d.total + ' streamów';
       el('streamMore').classList.toggle('hidden', !d.has_more);
+      if (preserve && scrollY != null) window.scrollTo(0, scrollY);
     } catch (e) {
-      el('streamList').innerHTML = '<div class="rounded-2xl border border-red-900/60 bg-red-950/30 p-6 text-sm text-red-200">Błąd: ' + esc(e.message) + '</div>';
+      if (!preserve) {
+        el('streamList').innerHTML = '<div class="rounded-2xl border border-red-900/60 bg-red-950/30 p-6 text-sm text-red-200">Błąd: ' + esc(e.message) + '</div>';
+      }
     } finally { streams.loading = false; }
+  }
+  function scheduleStreamsReload() {
+    if (streamsReloadTimer) clearTimeout(streamsReloadTimer);
+    streamsReloadTimer = setTimeout(() => {
+      streamsReloadTimer = null;
+      if (state.tab === 'streams') loadStreams(false, { preserve: true });
+    }, 350);
   }
   async function loadJobs(silent) {
     try {
@@ -2875,30 +2993,28 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Błąd');
       el('workflowBadge').textContent = 'Kolejka: ' + (d.queue_size || 0) + ' · running: ' + (d.running || 0);
-      const running = new Set();
-      for (const j of (d.items || [])) {
-        if (j.status === 'running' && j.video_id && j.video_id !== '__global__') running.add(j.video_id);
+      const prev = new Map(activeVideoStates);
+      const next = new Map();
+      for (const entry of (d.active_video_ids || [])) {
+        const vid = entry && entry.video_id;
+        const st = entry && entry.state;
+        if (vid && (st === 'queued' || st === 'running')) next.set(vid, st);
       }
-      let changed = false;
-      for (const id of running) {
-        if (!processingIds.has(id)) { processingIds.add(id); changed = true; }
-      }
-      for (const id of Array.from(processingIds)) {
-        if (running.has(id)) continue;
-        const stillQueuedLocally = false;
-        const item = streams.items.find((x) => x.video_id === id);
-        const finishedRecently = (d.items || []).some((j) => j.video_id === id && j.status !== 'running');
-        if (finishedRecently || (item && !item.has_active_job && !stillQueuedLocally)) {
-          // Drop only when we see a terminal job or no longer active on the stream payload.
-          const hasTerminal = (d.items || []).some((j) => j.video_id === id && (j.status === 'success' || j.status === 'error'));
-          const hasRunningAnywhere = running.has(id);
-          if (hasTerminal && !hasRunningAnywhere) {
-            processingIds.delete(id);
-            changed = true;
-          }
+      let changed = prev.size !== next.size;
+      if (!changed) {
+        for (const [k, v] of next) {
+          if (prev.get(k) !== v) { changed = true; break; }
         }
       }
-      if (changed && state.tab === 'streams' && streams.items.length) renderStreamList();
+      const finished = [];
+      for (const id of prev.keys()) {
+        if (!next.has(id)) finished.push(id);
+      }
+      activeVideoStates.clear();
+      for (const [k, v] of next) activeVideoStates.set(k, v);
+      applyActiveStatesToItems();
+      if (finished.length && state.tab === 'streams') scheduleStreamsReload();
+      else if (changed && state.tab === 'streams' && streams.items.length) renderStreamList();
       if (!d.items.length) {
         el('jobsList').innerHTML = '<div class="p-6 text-xs text-zinc-400 text-center">Brak zadań — uruchom skan lub przetwarzanie.</div>';
         return;
@@ -3418,10 +3534,14 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       err.code = 429;
       throw err;
     }
+    if (r.status === 409) {
+      const err = new Error(j.error || 'Już w kolejce');
+      err.code = 409;
+      throw err;
+    }
     if (!r.ok) throw new Error(j.error || ('Błąd ' + r.status));
-    processingIds.add(videoId);
-    const item = streams.items.find((x) => x.video_id === videoId);
-    if (item) item.has_active_job = true;
+    activeVideoStates.set(videoId, 'queued');
+    applyActiveStatesToItems();
     if (!quiet) toast(j.message || 'Dodano do kolejki.');
     return j;
   }
@@ -3449,13 +3569,16 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     const proc = e.target.closest('[data-process]');
     if (proc) {
       const vid = proc.dataset.process;
-      if (processingIds.has(vid)) { toast('Ten stream jest już w toku.', 'err'); return; }
+      if (activeVideoStates.has(vid)) { toast('Ten stream jest już w kolejce lub w toku.', 'err'); return; }
       try {
         await enqueueProcessStream(vid);
         renderStreamList();
         loadJobs();
         startJobsPoll();
-      } catch (err) { toast(err.message, 'err'); }
+      } catch (err) {
+        if (err.code === 409) toast(err.message || 'Już w kolejce', 'err');
+        else toast(err.message, 'err');
+      }
       return;
     }
     const show = e.target.closest('[data-show-seg]');
@@ -3479,9 +3602,10 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   });
   el('bulkProcess').addEventListener('click', async () => {
     const ids = Array.from(streams.selected);
-    const toSend = ids.filter((id) => !processingIds.has(id));
+    const toSend = ids.filter((id) => !activeVideoStates.has(id));
     if (!toSend.length) { toast('Brak streamów do przetworzenia (pominięto już w toku).'); return; }
     let added = 0;
+    let skipped = 0;
     for (let i = 0; i < toSend.length; i++) {
       const vid = toSend[i];
       try {
@@ -3489,6 +3613,11 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
         added += 1;
         streams.selected.delete(vid);
       } catch (err) {
+        if (err.code === 409) {
+          skipped += 1;
+          streams.selected.delete(vid);
+          continue;
+        }
         if (err.code === 429) {
           toast('Dodano ' + added + ' z ' + toSend.length + ', kolejka pełna – spróbuj za chwilę', 'err', 5000);
           renderStreamList();
@@ -3500,7 +3629,8 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
         break;
       }
     }
-    if (added) toast('Dodano do kolejki: ' + added);
+    if (added) toast('Dodano do kolejki: ' + added + (skipped ? (' · pominięto ' + skipped) : ''));
+    else if (skipped) toast('Pominięto ' + skipped + ' (już w kolejce lub w toku).');
     renderStreamList();
     loadJobs();
     startJobsPoll();
