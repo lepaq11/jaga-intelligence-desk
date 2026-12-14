@@ -190,23 +190,195 @@ def _like(term: str) -> str:
     return "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
-def parse_terms(raw: Any) -> list[str]:
+_POLISH_FOLD = str.maketrans(
+    {
+        "ą": "a",
+        "ć": "c",
+        "ę": "e",
+        "ł": "l",
+        "ń": "n",
+        "ó": "o",
+        "ś": "s",
+        "ź": "z",
+        "ż": "z",
+    }
+)
+
+
+def fold_polish(text: str) -> str:
+    """Lowercase + fold Polish diacritics (same as term_disambiguation)."""
+    return (text or "").lower().translate(_POLISH_FOLD)
+
+
+def _clean_term_list(values: Any) -> list[str]:
+    if not isinstance(values, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for x in values:
+        t = str(x).strip()
+        if not t:
+            continue
+        key = fold_polish(t)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(t)
+    return out
+
+
+def parse_matched_terms(raw: Any) -> dict[str, Any]:
+    """Parse transcript_segments.matched_terms into strong/weak/reason.
+
+    Supports:
+    - dict / JSON object: {"strong": [...], "weak": [...], "reason": "..."}
+    - list / JSON array (legacy)
+    - comma-separated string (legacy)
+    """
+    strong: list[str] = []
+    weak: list[str] = []
+    reason = ""
+
+    def from_legacy_list(values: Any) -> None:
+        nonlocal strong
+        strong = _clean_term_list(values)
+
     if raw is None:
-        return []
-    if isinstance(raw, (list, tuple)):
-        return [str(x) for x in raw if str(x).strip()]
-    s = str(raw).strip()
-    if not s:
-        return []
-    try:
-        val = json.loads(s)
-        if isinstance(val, list):
-            return [str(x) for x in val if str(x).strip()]
-        if isinstance(val, str):
-            return [val]
-    except (ValueError, TypeError):
         pass
-    return [p.strip() for p in s.split(",") if p.strip()]
+    elif isinstance(raw, dict):
+        strong = _clean_term_list(raw.get("strong"))
+        weak = _clean_term_list(raw.get("weak"))
+        reason = str(raw.get("reason") or "").strip()
+    elif isinstance(raw, (list, tuple)):
+        from_legacy_list(raw)
+    else:
+        s = str(raw).strip()
+        if s:
+            try:
+                val = json.loads(s)
+            except (ValueError, TypeError):
+                val = None
+            if isinstance(val, dict):
+                strong = _clean_term_list(val.get("strong"))
+                weak = _clean_term_list(val.get("weak"))
+                reason = str(val.get("reason") or "").strip()
+            elif isinstance(val, list):
+                from_legacy_list(val)
+            elif isinstance(val, str) and val.strip():
+                from_legacy_list([val])
+            else:
+                from_legacy_list([p.strip() for p in s.split(",") if p.strip()])
+
+    matched = list(strong)
+    for t in weak:
+        if fold_polish(t) not in {fold_polish(x) for x in matched}:
+            matched.append(t)
+    return {
+        "strong_terms": strong,
+        "weak_terms": weak,
+        "match_reason": reason,
+        "matched_terms": matched,
+    }
+
+
+def parse_terms(raw: Any) -> list[str]:
+    """Legacy flat list of matched terms (strong then weak)."""
+    return list(parse_matched_terms(raw)["matched_terms"])
+
+
+def _term_search_needles(term: str) -> list[str]:
+    """Folded needles for a term, including short stems for Polish inflection."""
+    needle = fold_polish(term)
+    if len(needle) < 2:
+        return []
+    out = [needle]
+    # Jagiellonia ↔ Jagiellonii, Masłowski ↔ Maslowskim: share a stem prefix.
+    if len(needle) >= 6:
+        out.append(needle[:-1])
+        out.append(needle[:-2])
+    elif len(needle) >= 5:
+        out.append(needle[:-1])
+    # Prefer longer needles first; callers still pick earliest span.
+    dedup: list[str] = []
+    seen: set[str] = set()
+    for n in out:
+        if len(n) < 4 and n != needle:
+            continue
+        if n not in seen:
+            seen.add(n)
+            dedup.append(n)
+    return dedup
+
+
+def find_first_term_span(text: str, terms: list[str]) -> tuple[int, int] | None:
+    """Return (start, end) of first fold-aware term hit in *text*, or None."""
+    if not text or not terms:
+        return None
+    folded = fold_polish(text)
+    best: tuple[int, int] | None = None
+    for term in terms:
+        for needle in _term_search_needles(term):
+            idx = folded.find(needle)
+            if idx < 0:
+                continue
+            end = idx + len(needle)
+            # Extend over trailing letters of the same word (declension suffix).
+            while end < len(folded) and folded[end].isalpha():
+                end += 1
+            if best is None or idx < best[0] or (idx == best[0] and end > best[1]):
+                best = (idx, end)
+            break
+    return best
+
+
+def estimate_hit_seconds(
+    text: str,
+    start_seconds: float,
+    end_seconds: float,
+    terms: list[str],
+) -> float:
+    """Estimate hit time from char offset; fall back to segment midpoint."""
+    start = float(start_seconds or 0)
+    end = float(end_seconds or start)
+    if end < start:
+        end = start
+    span = find_first_term_span(text or "", terms)
+    if span is None or not (text or "").strip():
+        return start + (end - start) / 2.0
+    # Map folded index back approximately via same offset (1:1 for Polish folds).
+    frac = span[0] / max(len(fold_polish(text)), 1)
+    return start + frac * (end - start)
+
+
+def fmt_clock(seconds: float, *, force_hours: bool = False) -> str:
+    """Clock without milliseconds; hours only when ≥ 1 h (unless forced)."""
+    sec = max(0, int(round(float(seconds or 0))))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if force_hours or h > 0:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def fmt_duration_compact(seconds: float) -> str:
+    """Compact duration for range labels: ``1:32`` or ``1:02:03``."""
+    sec = max(0, int(round(float(seconds or 0))))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+def fmt_range_label(start_seconds: float, end_seconds: float) -> str:
+    """Human range like ``01:35–03:07 (1:32)``."""
+    start = max(0, float(start_seconds or 0))
+    end = max(start, float(end_seconds or start))
+    dur = end - start
+    use_h = end >= 3600 or start >= 3600
+    left = fmt_clock(start, force_hours=use_h)
+    right = fmt_clock(end, force_hours=use_h)
+    return f"{left}–{right} ({fmt_duration_compact(dur)})"
 
 
 def fmt_date(d: Any) -> str | None:
@@ -491,6 +663,10 @@ def api_segments(
         start = float(r["start_seconds"] or 0)
         end = float(r["end_seconds"] or 0)
         date_meta = transmission_date_meta(r["upload_date"])
+        terms = parse_matched_terms(r["matched_terms"])
+        text = r["text"] or ""
+        hit_terms = terms["strong_terms"] or terms["weak_terms"]
+        hit_seconds = estimate_hit_seconds(text, start, end, hit_terms)
         items.append(
             {
                 "segment_id": r["segment_id"],
@@ -506,13 +682,18 @@ def api_segments(
                 "source_kind": r["source_kind"],
                 "start_time": r["start_time"] or fmt_time(start),
                 "end_time": r["end_time"] or fmt_time(end),
+                "time_range_label": fmt_range_label(start, end),
                 "start_seconds": start,
                 "end_seconds": end,
-                "text": r["text"] or "",
+                "hit_seconds": hit_seconds,
+                "text": text,
                 "word_count": r["word_count"],
                 "is_jaga_related": bool(r["is_jaga_related"]),
                 "relevance_score": r["relevance_score"] or 0,
-                "matched_terms": parse_terms(r["matched_terms"]),
+                "strong_terms": terms["strong_terms"],
+                "weak_terms": terms["weak_terms"],
+                "match_reason": terms["match_reason"],
+                "matched_terms": terms["matched_terms"],
                 "segment_source": r["segment_source"],
                 "manual_note": r["manual_note"],
                 "youtube_url": f"https://www.youtube.com/watch?v={r['video_id']}&t={int(start)}s",
@@ -1779,12 +1960,17 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   .chip{transition:all .15s}
   .chip.on{background:rgba(250,204,21,.12);border-color:rgba(250,204,21,.5);color:#fde68a}
   mark{background:rgba(250,204,21,.28);color:#fef9c3;border-radius:3px;padding:0 2px}
+  mark.hit{background:rgba(250,204,21,.20);color:#fde68a;border-radius:4px;padding:0 3px}
   .stripe{background:linear-gradient(90deg,#facc15 0 50%,#dc2626 50% 100%)}
   @keyframes spin{to{transform:rotate(360deg)}}
   .spin{animation:spin .8s linear infinite}
   @keyframes toastin{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
   .toast{animation:toastin .18s ease-out}
   .clamp4{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+  .chips-fade{position:relative}
+  .chips-fade::after{content:'';position:absolute;top:0;right:0;bottom:0;width:40px;pointer-events:none;background:linear-gradient(90deg,transparent,#111114)}
+  .clips-drawer{transform:translateX(100%);transition:transform .22s ease}
+  .clips-drawer.open{transform:translateX(0)}
 </style>
 </head>
 <body class="font-sans antialiased min-h-screen">
@@ -1806,6 +1992,11 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       <button data-tab="segments" class="tab-btn px-3 py-1.5 rounded-lg text-zinc-400 hover:text-zinc-200">Segmenty</button>
     </div>
     <div class="ml-auto hidden md:flex items-center gap-2 text-xs" id="stats"></div>
+    <button id="btnClips" type="button" class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 px-3 py-2 text-xs sm:text-sm font-medium text-zinc-200 whitespace-nowrap" title="Kolejka i gotowe klipy MP4">
+      <svg class="w-4 h-4 text-jaga-yellow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/></svg>
+      Klipy
+      <span id="clipsCount" class="hidden rounded-md bg-zinc-800 text-zinc-300 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums">0</span>
+    </button>
     <button id="btnCustom" class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 px-3 py-2 text-xs sm:text-sm font-medium text-zinc-200 whitespace-nowrap">
       <svg class="w-4 h-4 text-jaga-yellow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
       Własny link YT
@@ -1813,21 +2004,6 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   </div>
   <div class="md:hidden max-w-[1600px] mx-auto px-4 pb-3 flex items-center gap-2 text-xs overflow-x-auto" id="statsMobile"></div>
 </header>
-
-<section class="max-w-[1600px] mx-auto px-4 sm:px-6 pt-4">
-  <div class="rounded-2xl border border-zinc-800 bg-ink-900 overflow-hidden">
-    <div class="px-4 py-3 border-b border-zinc-800 flex items-center justify-between gap-2">
-      <div>
-        <div class="font-semibold text-sm">Kolejka i gotowe klipy MP4</div>
-        <div class="text-[11px] text-zinc-500">Ostatnie 20 jobów · odświeżanie przy aktywnym wycinaniu</div>
-      </div>
-      <button id="clipsRefresh" type="button" class="text-xs rounded-lg border border-zinc-700 px-2.5 py-1.5 hover:bg-zinc-800">Odśwież</button>
-    </div>
-    <div id="clipsList" class="divide-y divide-zinc-800/80 max-h-[360px] overflow-y-auto text-sm">
-      <div class="px-4 py-6 text-center text-zinc-500 text-xs">Ładowanie kolejki klipów…</div>
-    </div>
-  </div>
-</section>
 
 <!-- ========== TAB: Streamy ========== -->
 <div id="tabStreams" class="max-w-[1600px] mx-auto px-4 sm:px-6 py-5 space-y-4">
@@ -1899,11 +2075,13 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
           </div>
           <select id="sort" class="rounded-xl bg-ink-950 border border-zinc-800 px-3 py-2 text-xs font-medium outline-none focus:border-jaga-yellow/60">
             <option value="newest">Najnowsze</option>
-            <option value="relevance">Trafność</option>
+            <option value="relevance">Najwyższa ocena</option>
           </select>
         </div>
       </div>
-      <div id="channels" class="mt-3 flex gap-2 overflow-x-auto pb-1"></div>
+      <div class="chips-fade mt-3">
+        <div id="channels" class="flex gap-2 overflow-x-auto pb-1 pr-8"></div>
+      </div>
     </div>
 
     <div class="flex items-center justify-between px-1 mb-2 text-xs text-zinc-500">
@@ -1954,7 +2132,13 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
           </button>
         </div>
         <p id="iText" class="text-sm leading-relaxed text-zinc-200 whitespace-pre-wrap max-h-64 overflow-y-auto"></p>
-        <div id="iTerms" class="mt-2 flex flex-wrap gap-1.5"></div>
+        <details id="iTechDetails" class="mt-3 group">
+          <summary class="cursor-pointer text-xs text-zinc-400 hover:text-zinc-200 select-none">Szczegóły techniczne</summary>
+          <div class="mt-2 space-y-2">
+            <div id="iTerms" class="flex flex-wrap gap-1.5"></div>
+            <p id="iReason" class="hidden text-xs text-zinc-400 whitespace-pre-wrap"></p>
+          </div>
+        </details>
       </div>
 
       <div class="rounded-xl border border-zinc-800 bg-gradient-to-b from-ink-850 to-ink-950 p-3">
@@ -1981,7 +2165,8 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
             </div>
           </div>
         </div>
-        <div class="mt-2 flex items-center gap-2 text-[11px] text-zinc-500">
+        <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-500">
+          <button id="btnHitWindow" type="button" class="hover:text-zinc-200 underline decoration-dotted">±30 s wokół trafienia</button>
           <button id="btnResetCut" class="hover:text-zinc-200 underline decoration-dotted">Przywróć czasy segmentu</button>
           <button id="btnPreview" class="ml-auto hover:text-zinc-200 underline decoration-dotted">▶ Odtwórz od „Od”</button>
         </div>
@@ -2042,6 +2227,28 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   </div>
 </div>
 
+<div id="clipsOverlay" class="fixed inset-0 z-50 hidden">
+  <div id="clipsBg" class="absolute inset-0 bg-black/60"></div>
+  <aside id="clipsDrawer" class="clips-drawer absolute inset-y-0 right-0 w-full max-w-md bg-ink-950 border-l border-zinc-800 shadow-2xl flex flex-col">
+    <div class="px-4 py-3 border-b border-zinc-800 flex items-center justify-between gap-2">
+      <div>
+        <div class="font-semibold text-sm">Kolejka i gotowe klipy MP4</div>
+        <div class="text-[11px] text-zinc-500">Ostatnie 20 jobów · polling przy aktywnym wycinaniu</div>
+      </div>
+      <div class="flex items-center gap-2">
+        <button id="clipsRefresh" type="button" class="text-xs rounded-lg border border-zinc-700 px-2.5 py-1.5 hover:bg-zinc-800">Odśwież</button>
+        <button id="clipsClose" type="button" class="text-xs rounded-lg border border-zinc-700 px-2.5 py-1.5 hover:bg-zinc-800">Zamknij</button>
+      </div>
+    </div>
+    <div id="clipsList" class="divide-y divide-zinc-800/80 flex-1 overflow-y-auto text-sm">
+      <div class="px-4 py-6 text-center text-zinc-500 text-xs">Ładowanie kolejki klipów…</div>
+    </div>
+    <div class="px-4 py-2 border-t border-zinc-800 text-[11px] text-zinc-500">
+      <button id="clipsToggleExpired" type="button" class="hover:text-zinc-200 underline decoration-dotted">pokaż wygasłe</button>
+    </div>
+  </aside>
+</div>
+
 <div id="toasts" class="fixed bottom-4 left-1/2 -translate-x-1/2 z-[60] flex flex-col gap-2 items-center pointer-events-none"></div>
 
 <script>
@@ -2053,10 +2260,129 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   let jobsPollTimer = null;
   let clipsPollTimer = null;
   const clipPreviewOpen = new Set();
+  let clipsShowExpired = false;
+  let clipsDrawerOpen = false;
+  let lastClipStatuses = {};
 
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const pad = (n) => String(n).padStart(2, '0');
   const fmt = (sec) => { sec = Math.max(0, Math.floor(sec || 0)); return pad(Math.floor(sec / 3600)) + ':' + pad(Math.floor((sec % 3600) / 60)) + ':' + pad(sec % 60); };
+  const POLISH_FOLD = {'ą':'a','ć':'c','ę':'e','ł':'l','ń':'n','ó':'o','ś':'s','ź':'z','ż':'z'};
+  function foldPl(s) {
+    return String(s || '').toLowerCase().replace(/[ąćęłńóśźż]/g, (c) => POLISH_FOLD[c] || c);
+  }
+  function fmtClock(sec, forceHours) {
+    sec = Math.max(0, Math.round(Number(sec) || 0));
+    const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    if (forceHours || h > 0) return pad(h) + ':' + pad(m) + ':' + pad(s);
+    return pad(m) + ':' + pad(s);
+  }
+  function fmtDuration(sec) {
+    sec = Math.max(0, Math.round(Number(sec) || 0));
+    const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    if (h > 0) return h + ':' + pad(m) + ':' + pad(s);
+    return m + ':' + pad(s);
+  }
+  function fmtRangeLabel(a, b) {
+    a = Math.max(0, Number(a) || 0); b = Math.max(a, Number(b) || a);
+    const useH = a >= 3600 || b >= 3600;
+    return fmtClock(a, useH) + '–' + fmtClock(b, useH) + ' (' + fmtDuration(b - a) + ')';
+  }
+  function termNeedles(term) {
+    const needle = foldPl(term);
+    if (needle.length < 2) return [];
+    const out = [needle];
+    if (needle.length >= 6) { out.push(needle.slice(0, -1)); out.push(needle.slice(0, -2)); }
+    else if (needle.length >= 5) out.push(needle.slice(0, -1));
+    return out.filter((n, i, arr) => (n.length >= 4 || n === needle) && arr.indexOf(n) === i);
+  }
+  function scoreBadge(score) {
+    const n = Number(score) || 0;
+    if (!n) return '';
+    let cls = 'border-zinc-700/80 bg-zinc-900/60 text-zinc-500';
+    if (n >= 8) cls = 'border-jaga-yellow/40 bg-jaga-yellow/10 text-yellow-200';
+    else if (n >= 5) cls = 'border-zinc-600 bg-zinc-800/80 text-zinc-300';
+    return '<span class="rounded-md border px-1.5 py-0.5 text-[11px] font-medium ' + cls + '" title="Trafność ' + esc(n) + '/10">★ ' + esc(n) + '</span>';
+  }
+  function matchChip(s) {
+    const strong = s.strong_terms || [];
+    const weak = s.weak_terms || [];
+    if (strong.length) {
+      const rest = strong.length - 1;
+      const label = esc(strong[0]) + (rest > 0 ? (' · mocne +' + rest) : ' · mocne');
+      return '<span class="rounded-md border border-jaga-yellow/35 bg-jaga-yellow/10 text-yellow-100 px-1.5 py-0.5 text-[11px] font-medium">' + label + '</span>';
+    }
+    if (weak.length) {
+      return '<span class="rounded-md border border-zinc-700 bg-zinc-800/70 text-zinc-400 px-1.5 py-0.5 text-[11px]">słabe trafienie: ' + esc(weak[0]) + '</span>';
+    }
+    return '';
+  }
+  function highlightTerms(text, terms) {
+    const raw = String(text || '');
+    const termList = (terms || []).map((t) => String(t || '').trim()).filter((t) => foldPl(t).length >= 2);
+    if (!raw || !termList.length) return esc(raw);
+    const folded = foldPl(raw);
+    const ranges = [];
+    for (const term of termList) {
+      for (const needle of termNeedles(term)) {
+        let from = 0;
+        while (from <= folded.length - needle.length) {
+          const idx = folded.indexOf(needle, from);
+          if (idx < 0) break;
+          let end = idx + needle.length;
+          while (end < folded.length && /[a-z]/.test(folded[end])) end++;
+          ranges.push([idx, end]);
+          from = idx + Math.max(1, needle.length);
+        }
+      }
+    }
+    if (!ranges.length) return esc(raw);
+    ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+    const merged = [];
+    for (const r of ranges) {
+      const last = merged[merged.length - 1];
+      if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]);
+      else merged.push(r.slice());
+    }
+    let out = '', cursor = 0;
+    for (const [a, b] of merged) {
+      out += esc(raw.slice(cursor, a));
+      out += '<mark class="hit">' + esc(raw.slice(a, b)) + '</mark>';
+      cursor = b;
+    }
+    out += esc(raw.slice(cursor));
+    return out;
+  }
+  function snippetAroundHit(text, terms, radius) {
+    const raw = String(text || '');
+    const termList = (terms || []).map((t) => String(t || '').trim()).filter((t) => foldPl(t).length >= 2);
+    if (!raw) return '';
+    if (!termList.length) return highlight(raw, state.q);
+    const folded = foldPl(raw);
+    let best = -1, bestEnd = -1;
+    for (const term of termList) {
+      for (const needle of termNeedles(term)) {
+        const idx = folded.indexOf(needle);
+        if (idx < 0) continue;
+        let end = idx + needle.length;
+        while (end < folded.length && /[a-z]/.test(folded[end])) end++;
+        if (best < 0 || idx < best) { best = idx; bestEnd = end; }
+        break;
+      }
+    }
+    if (best < 0) {
+      const head = raw.slice(0, Math.min(raw.length, (radius || 200) * 2));
+      return highlight(head, state.q);
+    }
+    const r = radius || 200;
+    let a = Math.max(0, best - r);
+    let b = Math.min(raw.length, bestEnd + r);
+    while (a > 0 && raw[a] && !/\s/.test(raw[a])) a--;
+    while (b < raw.length && raw[b] && !/\s/.test(raw[b])) b++;
+    const prefix = a > 0 ? '…' : '';
+    const suffix = b < raw.length ? '…' : '';
+    return prefix + highlightTerms(raw.slice(a, b), termList) + suffix;
+  }
   function parseTime(str) {
     str = String(str || '').trim().replace(',', '.');
     if (!str) return NaN;
@@ -2262,21 +2588,23 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     });
   }
   function cardHtml(s) {
-    const terms = (s.matched_terms || []).slice(0, 5).map((t) => '<span class="rounded-md bg-zinc-800/70 text-zinc-400 px-1.5 py-0.5 text-[11px]">' + esc(t) + '</span>').join('');
-    const rel = s.relevance_score ? '<span class="rounded-md border border-jaga-yellow/30 bg-jaga-yellow/10 text-yellow-200 px-1.5 py-0.5 text-[11px] font-medium">★ ' + esc(s.relevance_score) + '</span>' : '';
+    const hitTerms = (s.strong_terms && s.strong_terms.length) ? s.strong_terms : (s.weak_terms || s.matched_terms || []);
+    const chip = matchChip(s);
+    const rel = scoreBadge(s.relevance_score);
     const jaga = s.is_jaga_related ? '' : '<span class="rounded-md border border-zinc-700 text-zinc-500 px-1.5 py-0.5 text-[11px]">spoza Jagi</span>';
     const active = state.selected && state.selected.segment_id === s.segment_id ? 'active' : '';
     const dim = s.is_archive ? 'opacity-70' : '';
+    const range = s.time_range_label || fmtRangeLabel(s.start_seconds, s.end_seconds);
+    const body = snippetAroundHit(s.text, hitTerms, 200);
     return '<article class="card cursor-pointer rounded-2xl border border-zinc-800 bg-ink-900 p-3.5 sm:p-4 ' + active + ' ' + dim + '" data-id="' + s.segment_id + '">' +
       '<div class="flex items-center gap-2 text-xs flex-wrap">' +
         '<span class="rounded-md bg-jaga-red/15 text-red-300 border border-jaga-red/30 px-2 py-0.5 font-medium">' + esc(s.channel_name) + '</span>' +
         '<span class="text-zinc-400">' + esc(dateLabel(s)) + '</span>' +
-        '<span class="font-mono rounded-md bg-zinc-800/80 text-zinc-200 px-2 py-0.5">' + esc(s.start_time) + ' – ' + esc(s.end_time) + '</span>' +
-        rel + jaga +
+        '<span class="font-mono rounded-md bg-zinc-800/80 text-zinc-200 px-2 py-0.5">' + esc(range) + '</span>' +
+        rel + jaga + chip +
       '</div>' +
       '<div class="mt-1.5 text-[13px] text-zinc-400 truncate flex items-center gap-2">' + archiveBadge(s.is_archive) + '<span class="truncate">' + esc(s.title) + '</span></div>' +
-      '<p class="mt-2 text-sm leading-relaxed text-zinc-200 clamp4">' + highlight(s.text, state.q) + '</p>' +
-      (terms ? '<div class="mt-2 flex flex-wrap gap-1.5">' + terms + '</div>' : '') +
+      '<p class="mt-2 text-sm leading-relaxed text-zinc-200 clamp4">' + body + '</p>' +
     '</article>';
   }
   async function loadSegments(append = false) {
@@ -2326,9 +2654,22 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     el('iDate').textContent = (s.is_archive ? '[ARCHIWUM] ' : '') + dateLabel(s);
     el('iTitle').textContent = s.title;
     el('iLink').href = s.youtube_url;
-    el('iTime').textContent = s.start_time + ' – ' + s.end_time;
-    el('iText').textContent = s.text;
-    el('iTerms').innerHTML = (s.matched_terms || []).map((t) => '<span class="rounded-md bg-zinc-800/70 text-zinc-400 px-1.5 py-0.5 text-[11px]">' + esc(t) + '</span>').join('');
+    el('iTime').textContent = s.time_range_label || fmtRangeLabel(s.start_seconds, s.end_seconds);
+    const hitTerms = (s.strong_terms && s.strong_terms.length) ? s.strong_terms : (s.weak_terms || s.matched_terms || []);
+    el('iText').innerHTML = highlightTerms(s.text || '', hitTerms);
+    const strong = s.strong_terms || [];
+    const weak = s.weak_terms || [];
+    const termChips = [];
+    strong.forEach((t) => termChips.push('<span class="rounded-md border border-jaga-yellow/30 bg-jaga-yellow/10 text-yellow-100 px-1.5 py-0.5 text-[11px]">mocne: ' + esc(t) + '</span>'));
+    weak.forEach((t) => termChips.push('<span class="rounded-md bg-zinc-800/70 text-zinc-400 px-1.5 py-0.5 text-[11px]">słabe: ' + esc(t) + '</span>'));
+    if (!termChips.length && (s.matched_terms || []).length) {
+      (s.matched_terms || []).forEach((t) => termChips.push('<span class="rounded-md bg-zinc-800/70 text-zinc-400 px-1.5 py-0.5 text-[11px]">' + esc(t) + '</span>'));
+    }
+    el('iTerms').innerHTML = termChips.join('') || '<span class="text-[11px] text-zinc-500">Brak zapisanych termów</span>';
+    const reason = (s.match_reason || '').trim();
+    const reasonEl = el('iReason');
+    if (reason) { reasonEl.textContent = 'Powód: ' + reason; reasonEl.classList.remove('hidden'); }
+    else { reasonEl.textContent = ''; reasonEl.classList.add('hidden'); }
     loadPlayer(s.video_id, Math.floor(s.start_seconds));
     const st = Math.max(0, Math.floor(s.start_seconds));
     let en = Math.ceil(s.end_seconds);
@@ -2367,6 +2708,20 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   ['cutStart', 'cutEnd'].forEach((id) => el(id).addEventListener('input', updateDur));
   document.querySelectorAll('.timein').forEach((inp) => inp.addEventListener('blur', () => { const v = parseTime(inp.value); if (!isNaN(v)) inp.value = fmt(v); }));
   el('btnResetCut').addEventListener('click', () => { if (state.selected) selectSegment(state.selected); });
+  el('btnHitWindow').addEventListener('click', () => {
+    if (!state.selected) return;
+    const s = state.selected;
+    let hit = Number(s.hit_seconds);
+    if (!Number.isFinite(hit)) {
+      hit = (Number(s.start_seconds) + Number(s.end_seconds)) / 2;
+    }
+    let a = Math.max(0, Math.floor(hit - 30));
+    let b = Math.ceil(hit + 30);
+    if (b - a > MAX_CLIP) b = a + MAX_CLIP;
+    el('cutStart').value = fmt(a);
+    el('cutEnd').value = fmt(b);
+    updateDur();
+  });
   el('btnPreview').addEventListener('click', () => {
     const [a] = cutValues();
     if (state.selected && !isNaN(a)) el('player').src = 'https://www.youtube.com/embed/' + state.selected.video_id + '?start=' + Math.floor(a) + '&autoplay=1&rel=0';
@@ -2394,14 +2749,56 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     if (st === 'error') return 'bg-red-950 text-red-300 border-red-900/60';
     return 'bg-zinc-900 text-zinc-500 border-zinc-800';
   }
+  function updateClipsCount(items) {
+    const active = (items || []).filter((j) => j.status === 'queued' || j.status === 'running').length;
+    const ready = (items || []).filter((j) => j.status === 'ready').length;
+    const badge = el('clipsCount');
+    if (!badge) return;
+    const n = active + ready;
+    if (!n) { badge.classList.add('hidden'); badge.textContent = '0'; return; }
+    badge.classList.remove('hidden');
+    badge.textContent = String(active) + '/' + String(ready);
+    badge.title = 'Aktywne: ' + active + ' · gotowe: ' + ready;
+  }
+  function maybeAutoOpenClips(items) {
+    let open = false;
+    for (const job of (items || [])) {
+      const prev = lastClipStatuses[job.job_id];
+      if (prev !== undefined && prev !== job.status && (job.status === 'running' || job.status === 'ready')) {
+        open = true;
+      }
+    }
+    const next = {};
+    (items || []).forEach((j) => { next[j.job_id] = j.status; });
+    lastClipStatuses = next;
+    if (open) openClipsDrawer();
+  }
+  function openClipsDrawer() {
+    clipsDrawerOpen = true;
+    el('clipsOverlay').classList.remove('hidden');
+    requestAnimationFrame(() => el('clipsDrawer').classList.add('open'));
+  }
+  function closeClipsDrawer() {
+    clipsDrawerOpen = false;
+    el('clipsDrawer').classList.remove('open');
+    setTimeout(() => { if (!clipsDrawerOpen) el('clipsOverlay').classList.add('hidden'); }, 220);
+  }
   function renderClips(items) {
     const box = el('clipsList');
     if (!box) return;
-    if (!items || !items.length) {
+    updateClipsCount(items);
+    const visible = (items || []).filter((j) => clipsShowExpired || j.status !== 'expired');
+    const expiredN = (items || []).filter((j) => j.status === 'expired').length;
+    const toggle = el('clipsToggleExpired');
+    if (toggle) {
+      toggle.textContent = clipsShowExpired ? 'ukryj wygasłe' : ('pokaż wygasłe' + (expiredN ? ' (' + expiredN + ')' : ''));
+      toggle.classList.toggle('hidden', !expiredN && !clipsShowExpired);
+    }
+    if (!visible.length) {
       box.innerHTML = '<div class="px-4 py-6 text-center text-zinc-500 text-xs">Brak jobów klipów — wytnij fragment z segmentu lub własnego linku.</div>';
       return;
     }
-    box.innerHTML = items.map((job) => {
+    box.innerHTML = visible.map((job) => {
       const jid = job.job_id;
       const mb = (job.file_size != null) ? (Number(job.file_size) / 1048576).toFixed(1) : '?';
       const mins = (job.expires_in_seconds != null) ? Math.max(0, Math.round(Number(job.expires_in_seconds) / 60)) : null;
@@ -2450,6 +2847,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || ('Błąd ' + r.status));
       const items = d.items || [];
+      maybeAutoOpenClips(items);
       renderClips(items);
       scheduleClipsPoll(items);
     } catch (e) {
@@ -2469,6 +2867,13 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     loadClips(true);
   });
   el('clipsRefresh').addEventListener('click', () => loadClips(false));
+  el('btnClips').addEventListener('click', () => openClipsDrawer());
+  el('clipsClose').addEventListener('click', () => closeClipsDrawer());
+  el('clipsBg').addEventListener('click', () => closeClipsDrawer());
+  el('clipsToggleExpired').addEventListener('click', () => {
+    clipsShowExpired = !clipsShowExpired;
+    loadClips(true);
+  });
   function showClipDownloadLink(job, container) {
     if (!container || !job) return;
     const href = job.download_url || ('/api/clip/' + encodeURIComponent(job.job_id) + '/download');
@@ -2530,13 +2935,15 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       if (!jobId) throw new Error('Brak job_id w odpowiedzi.');
       label.textContent = 'W kolejce…';
       setCutProgress('Klip w kolejce — Mikrus wycina max. 1 fragment naraz.');
+      openClipsDrawer();
       loadClips(true);
       const job = await pollClipJob(jobId, (j) => {
         if (j.status === 'queued') { label.textContent = 'W kolejce…'; setCutProgress('Czeka w kolejce na Mikrusie…'); }
-        else if (j.status === 'running') { label.textContent = 'Wycina…'; setCutProgress('Mikrus pobiera i wycina fragment (zwykle 10–60 s). Nie zamykaj karty.'); }
+        else if (j.status === 'running') { label.textContent = 'Wycina…'; setCutProgress('Mikrus pobiera i wycina fragment (zwykle 10–60 s). Nie zamykaj karty.'); openClipsDrawer(); }
       });
       setCutProgress('Klip gotowy — kliknij „Pobierz MP4”.');
       showClipDownloadLink(job, dlBox);
+      openClipsDrawer();
       loadClips(true);
       const mb = (job.file_size != null) ? (Number(job.file_size) / 1048576).toFixed(1) : '?';
       toast('Klip gotowy (' + mb + ' MB) — użyj „Pobierz MP4” w kolejce lub poniżej.');
@@ -2559,7 +2966,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   // ---------- copy ----------
   el('btnCopy').addEventListener('click', async () => {
     const s = state.selected; if (!s) return;
-    const text = '„' + s.text.trim() + '”\n— ' + s.channel_name + ', ' + s.title + ' [' + s.start_time + ']\n' + s.youtube_url;
+    const text = '„' + s.text.trim() + '”\n— ' + s.channel_name + ', ' + s.title + ' [' + (s.time_range_label || s.start_time) + ']\n' + s.youtube_url;
     try { await navigator.clipboard.writeText(text); toast('Skopiowano cytat + link.'); }
     catch (e) {
       const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select();
@@ -2592,7 +2999,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   el('cPreview').addEventListener('click', () => {
     const c = customCheck(); if (!c) return;
     closeModal();
-    selectSegment({ segment_id: -1, video_id: c.id, channel_name: 'Własny link', title: 'YouTube: ' + c.id, upload_date_fmt: '', start_time: fmt(c.a), end_time: fmt(c.b), start_seconds: c.a, end_seconds: c.b, text: '(fragment z własnego linku — ustaw Od/Do w wycinarce)', matched_terms: [], youtube_url: 'https://www.youtube.com/watch?v=' + c.id + '&t=' + Math.floor(c.a) + 's' });
+    selectSegment({ segment_id: -1, video_id: c.id, channel_name: 'Własny link', title: 'YouTube: ' + c.id, upload_date_fmt: '', start_time: fmt(c.a), end_time: fmt(c.b), time_range_label: fmtRangeLabel(c.a, c.b), start_seconds: c.a, end_seconds: c.b, hit_seconds: (c.a + c.b) / 2, text: '(fragment z własnego linku — ustaw Od/Do w wycinarce)', strong_terms: [], weak_terms: [], match_reason: '', matched_terms: [], youtube_url: 'https://www.youtube.com/watch?v=' + c.id + '&t=' + Math.floor(c.a) + 's' });
   });
   el('cCut').addEventListener('click', () => { const c = customCheck(); if (c) downloadClip(c.id, c.a, c.b, 'klip', el('cCut'), null); });
 
