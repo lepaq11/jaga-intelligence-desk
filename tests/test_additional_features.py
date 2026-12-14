@@ -5,8 +5,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-SCRIPTS_DIR = Path(__file__).resolve().parent
-ROOT_DIR = SCRIPTS_DIR.parent
+ROOT_DIR = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = ROOT_DIR / "scripts"
 
 sys.path.insert(0, str(SCRIPTS_DIR))
 sys.path.insert(0, str(ROOT_DIR / "apps"))
@@ -227,32 +227,31 @@ def test_dash_prefixed_video_id_command() -> None:
         assert video_id not in args, f"Found separate {video_id} argument in {args} for step {step}"
 
 
-def test_upcoming_video_filtering() -> None:
+def test_upcoming_video_filtering(tmp_db: Path) -> None:
     from video_workflow import is_upcoming_or_live
     from jaga_desk import fetch_videos
-    from common import create_test_database
     import sqlite3
     from datetime import datetime, timezone, timedelta
-    
+
     # 1. Test is_upcoming_or_live classification
     normal_vid = {"video_id": "normal", "live_status": "none", "transcript_status": "not_started"}
     assert not is_upcoming_or_live(normal_vid)
-    
+
     upcoming_vid = {"video_id": "upcoming", "live_status": "upcoming", "transcript_status": "not_started"}
     assert is_upcoming_or_live(upcoming_vid)
-    
+
     future_time = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
     future_vid = {"video_id": "future", "scheduled_start": future_time, "transcript_status": "not_started"}
     assert is_upcoming_or_live(future_vid)
-    
+
     live_vid = {"video_id": "live", "live_status": "live", "transcript_status": "not_started"}
     assert is_upcoming_or_live(live_vid)
-    
+
     processed_live_vid = {"video_id": "live_proc", "live_status": "live", "transcript_status": "segmented"}
     assert not is_upcoming_or_live(processed_live_vid)
-    
-    # 2. Test database filtering inside fetch_videos
-    test_db = create_test_database()
+
+    # 2. Test database filtering inside fetch_videos (uses JAGA_DB_PATH / tmp_db)
+    test_db = tmp_db
     conn = sqlite3.connect(test_db)
     
     now = datetime.now(timezone.utc).isoformat()
@@ -277,43 +276,31 @@ def test_upcoming_video_filtering() -> None:
     conn.commit()
     conn.close()
     
-    import jaga_desk
-    import common
-    orig_resolve = common.resolve_db_path
-    common.resolve_db_path = lambda: test_db
-    
-    try:
-        res_default = fetch_videos(
-            channel="all", source_kind="all", transcript_status="all",
-            video_status="all", workflow_state="all", search="",
-            only_jaga=False, only_claims=False, published_after="",
-            published_before="", added_today=False, show_upcoming_live=False
-        )
-        assert len(res_default) == 1, f"Expected 1 video, got {len(res_default)}: {[x['video_id'] for x in res_default]}"
-        assert res_default[0]["video_id"] == "v_normal"
-        
-        res_all = fetch_videos(
-            channel="all", source_kind="all", transcript_status="all",
-            video_status="all", workflow_state="all", search="",
-            only_jaga=False, only_claims=False, published_after="",
-            published_before="", added_today=False, show_upcoming_live=True
-        )
-        assert len(res_all) == 4, f"Expected 4 videos, got {len(res_all)}"
-        
-        res_search = fetch_videos(
-            channel="all", source_kind="all", transcript_status="all",
-            video_status="all", workflow_state="all", search="Upcoming",
-            only_jaga=False, only_claims=False, published_after="",
-            published_before="", added_today=False, show_upcoming_live=False
-        )
-        assert len(res_search) == 1
-        assert res_search[0]["video_id"] == "v_upcoming"
-    finally:
-        common.resolve_db_path = orig_resolve
-        try:
-            test_db.unlink()
-        except OSError:
-            pass
+    res_default = fetch_videos(
+        channel="all", source_kind="all", transcript_status="all",
+        video_status="all", workflow_state="all", search="",
+        only_jaga=False, only_claims=False, published_after="",
+        published_before="", added_today=False, show_upcoming_live=False
+    )
+    assert len(res_default) == 1, f"Expected 1 video, got {len(res_default)}: {[x['video_id'] for x in res_default]}"
+    assert res_default[0]["video_id"] == "v_normal"
+
+    res_all = fetch_videos(
+        channel="all", source_kind="all", transcript_status="all",
+        video_status="all", workflow_state="all", search="",
+        only_jaga=False, only_claims=False, published_after="",
+        published_before="", added_today=False, show_upcoming_live=True
+    )
+    assert len(res_all) == 4, f"Expected 4 videos, got {len(res_all)}"
+
+    res_search = fetch_videos(
+        channel="all", source_kind="all", transcript_status="all",
+        video_status="all", workflow_state="all", search="Upcoming",
+        only_jaga=False, only_claims=False, published_after="",
+        published_before="", added_today=False, show_upcoming_live=False
+    )
+    assert len(res_search) == 1
+    assert res_search[0]["video_id"] == "v_upcoming"
 
 
 def test_retry_and_resume_features() -> None:
@@ -365,13 +352,23 @@ def test_retry_and_resume_features() -> None:
 
 
 def main() -> int:
+    from common import DB_PATH_ENV, create_test_database
+
     test_warsaw_time_formatting()
     test_generic_terms_downranking()
     test_max_claims_limit_and_deduplication()
     test_video_state_classification()
     test_stale_job_detection()
     test_dash_prefixed_video_id_command()
-    test_upcoming_video_filtering()
+    _db = create_test_database()
+    import os
+
+    os.environ[DB_PATH_ENV] = str(_db)
+    try:
+        test_upcoming_video_filtering(_db)
+    finally:
+        if _db.exists():
+            _db.unlink()
     test_retry_and_resume_features()
     print("ALL usability tests passed successfully!")
     return 0
