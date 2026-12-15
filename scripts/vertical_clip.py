@@ -93,16 +93,37 @@ def _max_chars_for_font(cfg: dict[str, Any], font_size: int) -> int:
     return max(12, int(usable / max(8.0, float(font_size) * 0.55)))
 
 
+def _with_ellipsis(line: str, *, max_chars: int) -> str:
+    """Append … keeping a word-boundary line within max_chars."""
+    text = (line or "").rstrip()
+    if text.endswith("…"):
+        return text
+    if len(text) + 1 <= max_chars:
+        return text + "…"
+    parts = text.split()
+    while parts and len(" ".join(parts)) + 1 > max_chars:
+        parts.pop()
+    return (" ".join(parts) + "…") if parts else "…"
+
+
 def wrap_title_lines(
     title: str,
     *,
     max_chars: int,
     max_lines: int = 3,
 ) -> list[str]:
-    """Word-wrap title; at most ``max_lines`` (last line may end with …)."""
+    """Word-wrap from the start; at most ``max_lines`` (last line may end with …).
+
+    Lines fill in order. When the title does not fit, keep the beginning and
+    truncate the *last* line at a word boundary with ``…`` — never replace a
+    full middle line with leftover words from the end.
+    """
     words = (title or "").split()
     if not words:
         return []
+    max_chars = max(1, int(max_chars))
+    max_lines = max(1, int(max_lines))
+
     lines: list[str] = []
     cur: list[str] = []
     length = 0
@@ -111,29 +132,29 @@ def wrap_title_lines(
         w = words[i]
         add = len(w) + (1 if cur else 0)
         if cur and length + add > max_chars:
+            # Current line is full — flush it.
+            if len(lines) + 1 >= max_lines:
+                # This is the final allowed line; drop the rest with ….
+                lines.append(_with_ellipsis(" ".join(cur), max_chars=max_chars))
+                return lines[:max_lines]
             lines.append(" ".join(cur))
             cur = []
             length = 0
-            if len(lines) >= max_lines:
-                rest = " ".join(words[i:])
-                budget = max(1, max_chars - 1)
-                if len(rest) > budget:
-                    rest = rest[:budget].rstrip(" .,;:") + "…"
-                lines[-1] = rest
+            continue
+        if not cur and len(w) > max_chars:
+            # Single overlong token on an empty line.
+            if len(lines) + 1 >= max_lines:
+                lines.append(w[: max(1, max_chars - 1)] + "…")
                 return lines[:max_lines]
+            lines.append(w[:max_chars])
+            i += 1
             continue
         cur.append(w)
         length += add
         i += 1
+
     if cur:
-        if len(lines) >= max_lines:
-            rest = " ".join(cur)
-            budget = max(1, max_chars - 1)
-            if len(rest) > budget:
-                rest = rest[:budget].rstrip(" .,;:") + "…"
-            lines[-1] = rest
-        else:
-            lines.append(" ".join(cur))
+        lines.append(" ".join(cur))
     return lines[:max_lines]
 
 

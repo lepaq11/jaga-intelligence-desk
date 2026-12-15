@@ -94,6 +94,36 @@ def test_long_title_at_most_three_lines():
     assert len(wrapped) <= 3
 
 
+def test_title_truncates_end_keeps_beginning():
+    """Overflow must not overwrite the last full line with leftover end words."""
+    title = (
+        "Fajnie, że Jagiellonia się odbiła i Siemieniec mówi o formie drużyny "
+        "przed meczem z Pogonią w Szczecinie w niedzielę"
+    )
+    lines = wrap_title_lines(title, max_chars=28, max_lines=3)
+    assert len(lines) == 3
+    assert lines[0].startswith("Fajnie")
+    # Ordered prefix of the title — middle must remain, not jump to the ending.
+    joined = " ".join(lines).rstrip("…")
+    assert "odbiła" in joined or "Siemieniec" in joined
+    assert lines[-1].endswith("…")
+    # Must not replace line 3 with only the sentence ending.
+    assert lines[-1] != "Szczecinie w niedzielę"
+    assert not lines[-1].startswith("Szczecinie")
+    assert "niedzielę" not in lines[-1]
+    # Smaller font first: at generous width this title fits without ellipsis.
+    cfg = load_clips_config()
+    body, size = fit_title_for_ass(title, cfg)
+    fitted = body.split("\\N")
+    assert len(fitted) <= 3
+    if "…" in body:
+        assert body.split("\\N")[-1].endswith("…")
+        assert not body.split("\\N")[-1].startswith("Szczecinie")
+    else:
+        assert size <= int(cfg["title_font_size"])
+        assert "niedzielę" in body
+
+
 @pytest.mark.integration
 def test_ffmpeg_vertical_renders_special_title_720x1280():
     ffmpeg = "ffmpeg"
