@@ -69,7 +69,11 @@ def load_prompt_template() -> str:
 
 
 def qualification_terms() -> list[str]:
-    """Unique terms for mention counting (watch_terms + people.yaml labels)."""
+    """Unique terms for mention counting (watch_terms + current people only).
+
+    Former people (e.g. Masłowski) do not count toward the qualification threshold.
+    Spelling hints for former names still go into the prompt via people_list_for_prompt.
+    """
     seen: set[str] = set()
     out: list[str] = []
     watch, _stems = load_watch_terms()
@@ -82,7 +86,7 @@ def qualification_terms() -> list[str]:
             continue
         seen.add(key)
         out.append(t)
-    for person in load_people():
+    for person in current_people():
         for label in person.all_labels:
             t = str(label or "").strip()
             if len(t) < 2:
@@ -96,21 +100,89 @@ def qualification_terms() -> list[str]:
 
 
 def count_keyword_mentions(text: str, terms: list[str] | None = None) -> int:
-    """Count word-boundary occurrences of qualification terms (fold + odmiany via list)."""
+    """Count non-overlapping keyword hits (longest match wins).
+
+    Collects all word-boundary matches, sorts by length descending then start,
+    and skips spans that overlap an already-accepted range.
+    Example: \"Radosław Kucharski\" counts as 1 (not also \"Kucharski\").
+    """
     terms = terms if terms is not None else qualification_terms()
     norm_text = fold_polish(text or "")
-    total = 0
+    spans: list[tuple[int, int, int]] = []  # (length, start, end)
     for term in terms:
         norm_term = fold_polish(term.strip())
         if len(norm_term) < 2:
             continue
         pattern = r"(?<!\w)" + re.escape(norm_term) + r"(?!\w)"
-        total += len(re.findall(pattern, norm_text))
+        for m in re.finditer(pattern, norm_text):
+            spans.append((m.end() - m.start(), m.start(), m.end()))
+    if not spans:
+        return 0
+    # Longest first; for equal length prefer earlier start (stable coverage).
+    spans.sort(key=lambda s: (-s[0], s[1]))
+    taken: list[tuple[int, int]] = []
+    total = 0
+    for _length, start, end in spans:
+        if any(not (end <= a or start >= b) for a, b in taken):
+            continue
+        taken.append((start, end))
+        total += 1
     return total
 
 
 def segment_qualifies(text: str, min_mentions: int = 2, terms: list[str] | None = None) -> bool:
     return count_keyword_mentions(text, terms=terms) >= int(min_mentions)
+
+
+def select_cleanup_candidates(
+    rows: list[Any],
+    *,
+    min_mentions: int,
+    max_segments: int,
+    terms: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Pick jaga-related segments to clean.
+
+    Only ``is_jaga_related = 1`` rows are considered. When more qualify than
+    ``max_segments``, keep those with the most keyword mentions (tie-break:
+    higher relevance_score, then earlier start_seconds). Return order is
+    chronological by start_seconds.
+    """
+    terms = terms if terms is not None else qualification_terms()
+    qualified: list[dict[str, Any]] = []
+    for row in rows:
+        if hasattr(row, "keys"):
+            sid = int(row["segment_id"])
+            text = row["text"] or ""
+            is_jaga = int(row["is_jaga_related"] or 0)
+            relevance = int(row["relevance_score"] or 0)
+            start_seconds = float(row["start_seconds"] or 0)
+        else:
+            sid = int(row[0])
+            text = row[1] or ""
+            is_jaga = int(row[2] or 0)
+            relevance = int(row[3] or 0)
+            start_seconds = float(row[4] or 0)
+        if is_jaga != 1:
+            continue
+        mentions = count_keyword_mentions(text, terms=terms)
+        if mentions < int(min_mentions):
+            continue
+        qualified.append(
+            {
+                "segment_id": sid,
+                "text": text,
+                "mentions": mentions,
+                "relevance_score": relevance,
+                "start_seconds": start_seconds,
+            }
+        )
+    qualified.sort(
+        key=lambda c: (-c["mentions"], -c["relevance_score"], c["start_seconds"])
+    )
+    capped = qualified[: max(0, int(max_segments))]
+    capped.sort(key=lambda c: c["start_seconds"])
+    return capped
 
 
 def input_hash_for_text(text: str) -> str:
@@ -575,7 +647,8 @@ def clean_segments_for_video(
 
     rows = conn.execute(
         """
-        SELECT segment_id, text FROM transcript_segments
+        SELECT segment_id, text, is_jaga_related, relevance_score, start_seconds
+        FROM transcript_segments
         WHERE video_id = ?
         ORDER BY start_seconds ASC
         """,
@@ -595,18 +668,33 @@ def clean_segments_for_video(
         "not_qualified": 0,
     }
 
-    qualified_ids: list[tuple[int, str]] = []
-    for row in rows:
-        sid = int(row["segment_id"] if hasattr(row, "keys") else row[0])
+    jaga_rows = [
+        r
+        for r in rows
+        if int((r["is_jaga_related"] if hasattr(r, "keys") else r[2]) or 0) == 1
+    ]
+    # not_qualified = jaga segments that fail the mention threshold (non-jaga ignored)
+    for row in jaga_rows:
         text = (row["text"] if hasattr(row, "keys") else row[1]) or ""
-        if segment_qualifies(text, min_mentions=min_mentions, terms=terms):
-            qualified_ids.append((sid, text))
-        else:
+        if not segment_qualifies(text, min_mentions=min_mentions, terms=terms):
             stats["not_qualified"] += 1
 
-    stats["qualified"] = len(qualified_ids)
     cap = limit if limit is not None else max_per
-    to_process = qualified_ids[: max(0, cap)]
+    selected = select_cleanup_candidates(
+        rows,
+        min_mentions=min_mentions,
+        max_segments=cap,
+        terms=terms,
+    )
+    # "qualified" = all jaga segments meeting the mention threshold (before cap)
+    all_qualified = select_cleanup_candidates(
+        rows,
+        min_mentions=min_mentions,
+        max_segments=10**9,
+        terms=terms,
+    )
+    stats["qualified"] = len(all_qualified)
+    to_process = [(c["segment_id"], c["text"]) for c in selected]
 
     for segment_id, text in to_process:
         ih = input_hash_for_text(text)

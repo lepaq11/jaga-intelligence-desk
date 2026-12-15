@@ -18,11 +18,13 @@ sys.path.insert(0, str(ROOT))
 from common import DB_PATH_ENV, create_test_database  # noqa: E402
 from clean_segments import (  # noqa: E402
     clean_segments_for_video,
+    count_keyword_mentions,
     ensure_segment_cleanups_table,
     filter_key_sentences,
     input_hash_for_text,
     process_segment_cleanup,
     segment_qualifies,
+    select_cleanup_candidates,
     upsert_cleanup,
     validate_cleanup_result,
 )
@@ -38,25 +40,37 @@ class FakeProvider:
         return json.dumps(self.payload, ensure_ascii=False)
 
 
-def _seed_video_with_segments(conn: sqlite3.Connection, texts: list[str]) -> str:
+def _seed_video_with_segments(
+    conn: sqlite3.Connection,
+    texts: list[str],
+    *,
+    video_id: str = "cleanupvid1",
+    is_jaga_related: int | list[int] = 1,
+    relevance_scores: list[int] | None = None,
+) -> str:
     now = datetime.now(timezone.utc).isoformat()
-    vid = "cleanupvid1"
     conn.execute(
         "INSERT INTO videos(video_id, channel_name, title, url, transcript_status, source_kind) "
-        "VALUES (?, 'Kanał Test', 'Tytuł test', 'https://youtube.com/watch?v=cleanupvid1', 'segmented', 'streams')",
-        (vid,),
+        "VALUES (?, 'Kanał Test', 'Tytuł test', 'https://youtube.com/watch?v=' || ?, 'segmented', 'streams')",
+        (video_id, video_id),
     )
     for i, text in enumerate(texts):
+        jaga = (
+            is_jaga_related[i]
+            if isinstance(is_jaga_related, list)
+            else int(is_jaga_related)
+        )
+        rel = (relevance_scores[i] if relevance_scores else 8)
         conn.execute(
             """
             INSERT INTO transcript_segments(
                 video_id, start_time, end_time, start_seconds, end_seconds, text,
                 word_count, char_count, is_jaga_related, relevance_score,
                 matched_terms, claims_status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 8, ?, 'pending', ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
             """,
             (
-                vid,
+                video_id,
                 f"00:0{i}:00.000",
                 f"00:0{i}:30.000",
                 i * 60,
@@ -64,12 +78,14 @@ def _seed_video_with_segments(conn: sqlite3.Connection, texts: list[str]) -> str
                 text,
                 len(text.split()),
                 len(text),
+                jaga,
+                rel,
                 json.dumps({"strong": ["Jagiellonia"], "weak": []}),
                 now,
             ),
         )
     conn.commit()
-    return vid
+    return video_id
 
 
 def test_qualification_one_mention_no_two_yes():
@@ -77,6 +93,100 @@ def test_qualification_one_mention_no_two_yes():
     two = "Jagiellonia w Białymstoku gra jutro z Legią."
     assert segment_qualifies(one, min_mentions=2) is False
     assert segment_qualifies(two, min_mentions=2) is True
+
+
+def test_count_mentions_full_name_not_double():
+    assert count_keyword_mentions("Radosław Kucharski szuka napastnika.") == 1
+
+
+def test_count_mentions_jagiellonia_and_jaga():
+    assert count_keyword_mentions("Jagiellonia i Jaga") == 2
+
+
+def test_count_mentions_former_person_zero():
+    # Masłowski is status: former — excluded from qualification_terms.
+    assert count_keyword_mentions("Masłowski i Masłowski buduje Widzew.") == 0
+
+
+def test_select_skips_non_jaga_even_with_mentions():
+    rows = [
+        {
+            "segment_id": 1,
+            "text": "Jagiellonia Jaga Białystok transfer okienko",
+            "is_jaga_related": 0,
+            "relevance_score": 9,
+            "start_seconds": 10.0,
+        }
+    ]
+    selected = select_cleanup_candidates(rows, min_mentions=2, max_segments=10)
+    assert selected == []
+
+
+def test_select_picks_top_by_mentions_then_time_order():
+    rows = [
+        {
+            "segment_id": 10,
+            "text": "Jagiellonia i Jaga",  # 2
+            "is_jaga_related": 1,
+            "relevance_score": 5,
+            "start_seconds": 100.0,
+        },
+        {
+            "segment_id": 11,
+            "text": "Jagiellonia Jaga Białystok",  # 3
+            "is_jaga_related": 1,
+            "relevance_score": 5,
+            "start_seconds": 200.0,
+        },
+        {
+            "segment_id": 12,
+            "text": "Jagiellonia Jaga Białystok transfer",  # 4
+            "is_jaga_related": 1,
+            "relevance_score": 5,
+            "start_seconds": 50.0,
+        },
+    ]
+    selected = select_cleanup_candidates(rows, min_mentions=2, max_segments=2)
+    assert [c["segment_id"] for c in selected] == [12, 11]
+    assert selected[0]["start_seconds"] < selected[1]["start_seconds"]
+
+
+def test_clean_skips_non_jaga_related(monkeypatch):
+    db = create_test_database()
+    monkeypatch.setenv(DB_PATH_ENV, str(db))
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    ensure_segment_cleanups_table(conn)
+    text = "Jagiellonia Jaga Białystok"  # 3 mentions
+    vid = _seed_video_with_segments(
+        conn, [text], video_id="nojagavid1", is_jaga_related=0
+    )
+    provider = FakeProvider(
+        {
+            "cleaned_text": text + ".",
+            "corrections": [],
+            "key_sentences": [text],
+        }
+    )
+    stats = clean_segments_for_video(
+        conn,
+        vid,
+        provider=provider,
+        config={
+            "enabled": True,
+            "min_mentions": 2,
+            "model": "fake",
+            "prompt_version": "1",
+            "max_segments_per_stream": 10,
+            "temperature": 0.2,
+        },
+    )
+    assert stats["qualified"] == 0
+    assert stats["processed"] == 0
+    assert provider.calls == 0
+    n = conn.execute("SELECT COUNT(*) FROM segment_cleanups").fetchone()[0]
+    assert n == 0
+    conn.close()
 
 
 def test_validation_rejects_too_short():
