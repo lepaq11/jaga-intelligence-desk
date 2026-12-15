@@ -57,6 +57,7 @@ def load_digest_config(path: Path | None = None) -> dict[str, Any]:
         "max_topics": int(raw.get("max_topics", 6) or 6),
         "max_title_words": int(raw.get("max_title_words", 6) or 6),
         "snippet_radius": int(raw.get("snippet_radius", 200) or 200),
+        "max_stream_retries": int(raw.get("max_stream_retries", 3) or 3),
     }
 
 

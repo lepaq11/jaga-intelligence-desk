@@ -56,12 +56,17 @@ VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 PLACEHOLDERS = {"TUTAJ_USTAW_HASLO", "changeme", "password", "haslo"}
 
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import pipeline as stream_pipeline  # noqa: E402
+
 PYTHON = sys.executable
-GLOBAL_VIDEO_ID = "__global__"
+GLOBAL_VIDEO_ID = stream_pipeline.GLOBAL_VIDEO_ID
 DIGEST_JOB_ID = "__digest__"
-DISCOVER_STEP = "discover"
-MAX_WORKFLOW_OUTPUT_CHARS = 48_000
-WORKFLOW_TIMEOUT_SECONDS = 7200
+DISCOVER_STEP = stream_pipeline.DISCOVER_STEP
+MAX_WORKFLOW_OUTPUT_CHARS = stream_pipeline.MAX_WORKFLOW_OUTPUT_CHARS
+WORKFLOW_TIMEOUT_SECONDS = stream_pipeline.DEFAULT_WORKFLOW_TIMEOUT
 MAX_PROCESS_NEW_STREAMS = 8
 WARSAW_TZ = ZoneInfo("Europe/Warsaw")
 ARCHIVE_AFTER_DAYS = 3
@@ -72,6 +77,8 @@ STREAM_DATE_ORDER_SQL = (
 
 # One heavy yt-dlp/ffmpeg/pipeline process at a time on Mikrus (clips + workflow).
 _heavy_lock = threading.Lock()
+# Cross-process flock handles held while a video is queued/running in this process.
+_held_video_locks: dict[str, stream_pipeline.VideoProcessLock] = {}
 
 PIPELINE_STATUS_MAP = {
     "discovered": ("not_started",),
@@ -1527,12 +1534,24 @@ _active_process_lock = threading.Lock()
 
 def _active_process_snapshot() -> dict[str, str]:
     with _active_process_lock:
-        return dict(_active_process_streams)
+        snap = dict(_active_process_streams)
+    # Streams locked by another process (e.g. systemd timer) → show as running.
+    for vid in stream_pipeline.locked_video_ids_from_dir():
+        if vid not in snap:
+            snap[vid] = "running"
+    return snap
 
 
 def _active_process_get(video_id: str) -> str | None:
     with _active_process_lock:
-        return _active_process_streams.get(video_id)
+        state = _active_process_streams.get(video_id)
+    if state:
+        return state
+    if stream_pipeline.needs_video_file_lock(video_id) and stream_pipeline.is_video_lock_held(
+        video_id
+    ):
+        return "running"
+    return None
 
 
 def _active_process_mark(video_id: str, state: str) -> None:
@@ -1541,15 +1560,31 @@ def _active_process_mark(video_id: str, state: str) -> None:
 
 
 def _active_process_clear(video_id: str) -> None:
+    lock: stream_pipeline.VideoProcessLock | None = None
     with _active_process_lock:
         _active_process_streams.pop(video_id, None)
+        lock = _held_video_locks.pop(video_id, None)
+    if lock is not None:
+        lock.release()
 
 
 def _active_process_try_queue(video_id: str) -> bool:
-    """Mark video as queued if not already active. Returns False if already active."""
+    """Mark video as queued if free in-memory and (when needed) take cross-process lock."""
     with _active_process_lock:
         if video_id in _active_process_streams:
             return False
+    held: stream_pipeline.VideoProcessLock | None = None
+    if stream_pipeline.needs_video_file_lock(video_id):
+        held = stream_pipeline.try_acquire_video_lock(video_id)
+        if held is None:
+            return False
+    with _active_process_lock:
+        if video_id in _active_process_streams:
+            if held is not None:
+                held.release()
+            return False
+        if held is not None:
+            _held_video_locks[video_id] = held
         _active_process_streams[video_id] = "queued"
         return True
 
@@ -1576,58 +1611,17 @@ def fmt_duration(seconds: Any) -> str | None:
 
 
 def ensure_workflow_jobs_table() -> None:
-    conn = db_rw()
-    try:
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS workflow_jobs (
-                job_id      INTEGER PRIMARY KEY AUTOINCREMENT,
-                video_id    TEXT NOT NULL,
-                step        TEXT NOT NULL,
-                command     TEXT,
-                status      TEXT NOT NULL,
-                return_code INTEGER,
-                stdout      TEXT,
-                stderr      TEXT,
-                started_at  TEXT NOT NULL,
-                finished_at TEXT,
-                created_at  TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_workflow_jobs_video_id
-            ON workflow_jobs(video_id);
-            CREATE INDEX IF NOT EXISTS idx_workflow_jobs_status
-            ON workflow_jobs(status);
-            """
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    os.environ.setdefault("JAGA_DB_PATH", str(DB_PATH))
+    stream_pipeline.ensure_workflow_jobs_table()
 
 
 def _truncate_job_output(text: str | None) -> str | None:
-    if text is None:
-        return None
-    if len(text) <= MAX_WORKFLOW_OUTPUT_CHARS:
-        return text
-    return text[: MAX_WORKFLOW_OUTPUT_CHARS - 40] + "\n… [truncated]"
+    return stream_pipeline.truncate_job_output(text)
 
 
 def _create_workflow_job(video_id: str, step: str, command: str) -> int:
-    now = datetime.now(timezone.utc).isoformat()
-    conn = db_rw()
-    try:
-        cur = conn.execute(
-            """
-            INSERT INTO workflow_jobs (
-                video_id, step, command, status, started_at, created_at
-            ) VALUES (?, ?, ?, 'running', ?, ?)
-            """,
-            (video_id, step, command, now, now),
-        )
-        conn.commit()
-        return int(cur.lastrowid)
-    finally:
-        conn.close()
+    os.environ.setdefault("JAGA_DB_PATH", str(DB_PATH))
+    return stream_pipeline.create_workflow_job(video_id, step, command)
 
 
 def _finish_workflow_job(
@@ -1638,27 +1632,16 @@ def _finish_workflow_job(
     stdout: str | None,
     stderr: str | None,
 ) -> None:
-    finished = datetime.now(timezone.utc).isoformat()
-    conn = db_rw()
-    try:
-        conn.execute(
-            """
-            UPDATE workflow_jobs
-            SET status = ?, return_code = ?, stdout = ?, stderr = ?, finished_at = ?
-            WHERE job_id = ?
-            """,
-            (
-                status,
-                return_code,
-                _truncate_job_output(stdout),
-                _truncate_job_output(_sanitize_detail(stderr or "") if stderr else stderr),
-                finished,
-                job_id,
-            ),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    os.environ.setdefault("JAGA_DB_PATH", str(DB_PATH))
+    # Extra sanitize for panel display; pipeline already sanitizes stderr URLs.
+    clean_err = _sanitize_detail(stderr) if stderr else stderr
+    stream_pipeline.finish_workflow_job(
+        job_id,
+        status=status,
+        return_code=return_code,
+        stdout=stdout,
+        stderr=clean_err,
+    )
 
 
 def _count_running_workflow_jobs() -> int:
@@ -1673,95 +1656,31 @@ def _count_running_workflow_jobs() -> int:
 
 
 def _script_cmd(script_name: str, *args: str) -> list[str]:
-    return [PYTHON, str(SCRIPTS_DIR / script_name), *args]
+    return stream_pipeline.script_cmd(script_name, *args)
 
 
 def _run_one_workflow_step(video_id: str, step: str, cmd: list[str]) -> tuple[int, str]:
     """Create job, run subprocess, finish job. Returns (job_id, status)."""
-    command_str = " ".join(cmd)
-    job_id = _create_workflow_job(video_id, step, command_str)
-    with _heavy_lock:
-        try:
-            result = subprocess.run(
-                cmd,
-                cwd=str(PROJECT_ROOT),
-                env=_workflow_subprocess_env(),
-                capture_output=True,
-                text=True,
-                timeout=WORKFLOW_TIMEOUT_SECONDS,
-                check=False,
-                errors="replace",
-            )
-            status = "success" if result.returncode == 0 else "error"
-            out = result.stdout or ""
-            err = result.stderr or ""
-            if result.returncode == 0 and (
-                '"skip_reason"' in out
-                or "download_deferred" in out
-                or "no_transcript" in out
-            ):
-                status = "success"
-            # Soft-skip cleanup when Gemini key missing — stream is not an error.
-            if step == "cleanup" and result.returncode == 0:
-                if (
-                    '"skipped": true' in out.replace(" ", "")
-                    or '"skipped":true' in out.replace(" ", "")
-                    or "GEMINI_API_KEY is not set" in out
-                    or "GEMINI_API_KEY is not set" in err
-                    or "cleanup disabled" in err.lower()
-                    or "cleanup_disabled" in out
-                ):
-                    status = "skipped"
-                    if "GEMINI_API_KEY" in err or "GEMINI_API_KEY" in out:
-                        # Replace any accidental key echo; keep a clear message only.
-                        err = "SKIP: GEMINI_API_KEY is not set — cleanup pominięty."
-            _finish_workflow_job(
-                job_id,
-                status=status,
-                return_code=result.returncode,
-                stdout=result.stdout,
-                stderr=err,
-            )
-            return job_id, status if result.returncode == 0 or status == "skipped" else "error"
-        except Exception as exc:  # noqa: BLE001
-            _finish_workflow_job(
-                job_id,
-                status="error",
-                return_code=-1,
-                stdout="",
-                stderr=str(exc),
-            )
-            return job_id, "error"
+    os.environ.setdefault("JAGA_DB_PATH", str(DB_PATH))
+    return stream_pipeline.run_one_workflow_step(
+        video_id,
+        step,
+        cmd,
+        env=_workflow_subprocess_env(),
+        timeout=WORKFLOW_TIMEOUT_SECONDS,
+        heavy_lock=_heavy_lock,
+    )
 
 
 def _process_pipeline_steps_for_video(video_id: str) -> list[int]:
     """Queue is already sequential; run download → parse → segment → cleanup."""
-    job_ids: list[int] = []
-    steps = [
-        ("subtitles", _script_cmd("download_subtitles.py", f"--video-id={video_id}")),
-        ("parsed", _script_cmd("parse_vtt.py", f"--video-id={video_id}")),
-        (
-            "segmented",
-            _script_cmd(
-                "segment_transcript.py",
-                f"--video-id={video_id}",
-                "--only-matching-cues",
-                "--match-window-seconds",
-                "60",
-                "--fast-cleanup",
-                "--preview",
-                "5",
-            ),
-        ),
-        ("cleanup", _script_cmd("clean_segments.py", f"--video-id={video_id}")),
-    ]
-    for step, cmd in steps:
-        job_id, status = _run_one_workflow_step(video_id, step, cmd)
-        job_ids.append(job_id)
-        # Cleanup soft-skip must not fail the stream; hard errors stop the chain.
-        if status == "error":
-            break
-    return job_ids
+    os.environ.setdefault("JAGA_DB_PATH", str(DB_PATH))
+    return stream_pipeline.process_pipeline_steps_for_video(
+        video_id,
+        env=_workflow_subprocess_env(),
+        timeout=WORKFLOW_TIMEOUT_SECONDS,
+        heavy_lock=_heavy_lock,
+    )
 
 
 def _run_cleanup_stream_pipeline(video_id: str) -> None:
@@ -1771,7 +1690,7 @@ def _run_cleanup_stream_pipeline(video_id: str) -> None:
         _run_one_workflow_step(
             video_id,
             "cleanup",
-            _script_cmd("clean_segments.py", f"--video-id={video_id}"),
+            stream_pipeline.cleanup_only_command(video_id),
         )
     finally:
         _active_process_clear(video_id)
@@ -1781,72 +1700,29 @@ def _run_build_digest_job(digest_date: str | None, *, force: bool = False) -> No
     """Run scripts/build_digest.py for one calendar day."""
     _active_process_mark(DIGEST_JOB_ID, "running")
     try:
-        args: list[str] = []
-        if digest_date:
-            args.append(f"--date={digest_date}")
-        if force:
-            args.append("--force")
         _run_one_workflow_step(
             DIGEST_JOB_ID,
             "digest",
-            _script_cmd("build_digest.py", *args),
+            stream_pipeline.digest_command(digest_date=digest_date, force=force),
         )
     finally:
         _active_process_clear(DIGEST_JOB_ID)
 
 
 def _run_discover_job() -> int:
-    cmd = _script_cmd("discover_youtube.py")
-    job_id = _create_workflow_job(GLOBAL_VIDEO_ID, DISCOVER_STEP, " ".join(cmd))
-    with _heavy_lock:
-        try:
-            result = subprocess.run(
-                cmd,
-                cwd=str(PROJECT_ROOT),
-                env=_workflow_subprocess_env(),
-                capture_output=True,
-                text=True,
-                timeout=WORKFLOW_TIMEOUT_SECONDS,
-                check=False,
-                errors="replace",
-            )
-            _finish_workflow_job(
-                job_id,
-                status="success" if result.returncode == 0 else "error",
-                return_code=result.returncode,
-                stdout=result.stdout,
-                stderr=result.stderr,
-            )
-        except Exception as exc:  # noqa: BLE001
-            _finish_workflow_job(
-                job_id,
-                status="error",
-                return_code=-1,
-                stdout="",
-                stderr=str(exc),
-            )
+    os.environ.setdefault("JAGA_DB_PATH", str(DB_PATH))
+    job_id, _status = stream_pipeline.run_discover(
+        env=_workflow_subprocess_env(),
+        timeout=WORKFLOW_TIMEOUT_SECONDS,
+        heavy_lock=_heavy_lock,
+    )
     return job_id
 
 
 def _unprocessed_stream_ids(limit: int = MAX_PROCESS_NEW_STREAMS) -> list[str]:
     conn = db()
     try:
-        rows = conn.execute(
-            """
-            SELECT video_id FROM videos
-            WHERE source_kind = 'streams'
-              AND COALESCE(transcript_status, 'not_started') IN (
-                  'not_started', 'download_error', 'error', 'download_deferred',
-                  'waiting_for_post_live_captions', 'post_live_captions_not_visible_to_ytdlp',
-                  'only_live_chat_or_subtitles_not_ready'
-              )
-            ORDER BY COALESCE(NULLIF(TRIM(upload_date), ''), '00000000') DESC,
-                     COALESCE(discovered_at, '') DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
-        return [str(r["video_id"]) for r in rows]
+        return stream_pipeline.select_unprocessed_stream_ids(conn, limit=limit)
     finally:
         conn.close()
 

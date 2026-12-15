@@ -10,3 +10,5 @@ timezone: Europe/Warsaw
 max_topics: 6
 max_title_words: 6
 snippet_radius: 200
+# Failed download_error/error streams: max processing attempts before giving up.
+max_stream_retries: 3

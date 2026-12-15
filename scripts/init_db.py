@@ -58,6 +58,11 @@ def migrate_videos_columns(conn: sqlite3.Connection) -> None:
     if "skip_reason" not in columns:
         conn.execute("ALTER TABLE videos ADD COLUMN skip_reason TEXT")
         logger.info("Migration applied: added videos.skip_reason")
+    if "process_attempts" not in columns:
+        conn.execute(
+            "ALTER TABLE videos ADD COLUMN process_attempts INTEGER NOT NULL DEFAULT 0"
+        )
+        logger.info("Migration applied: added videos.process_attempts")
     conn.commit()
 
 

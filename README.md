@@ -63,6 +63,7 @@ jaga-intelligence-desk/
     segment_transcript.py # segmentacja cue + watch_terms scoring
     clean_segments.py     # Gemini: oczyszczanie tekstu + skrót „Najważniejsze”
     build_digest.py       # dzienny skrót „Co mówiono o Jadze”
+    pipeline.py           # wspólne kroki pipeline + workflow_jobs + flock
     scan_and_process_new.py  # skan + przetwórz (systemd timer)
     extract_claims.py     # ekstrakcja claims (mock + Gemini provider)
     show_claims.py        # podgląd claims w terminalu
@@ -455,6 +456,12 @@ systemctl list-timers 'jaga-*'
 
 - `jaga-scan.timer` — dwie linie `OnCalendar` (skan + przetworzenie nowych streamów
   przez `scripts/scan_and_process_new.py`; flock blokuje równoległy drugi skan).
+  Kroki download→parse→segment→cleanup i zapis `workflow_jobs` pochodzą z
+  `scripts/pipeline.py` (to samo źródło co panel). Blokada per `video_id` w
+  `data/locks/` zapobiega równoległemu przetwarzaniu z panelem; zajęty stream
+  jest pomijany w timerze / zwraca 409 w panelu i widać go jako „Przetwarzanie…”.
+  Ponawianie `download_error`/`error`: `max_stream_retries` w `config/digest.yaml`
+  (licznik `videos.process_attempts`).
 - `jaga-digest.timer` — `OnCalendar=*-*-* 23:00:00 Europe/Warsaw`, `Persistent=true`
   (po starcie serwera dogoni pominięty przebieg).
 

@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS videos (
     scheduled_start   TEXT,
     subtitle_diagnostic TEXT,
     skip_reason       TEXT,
+    process_attempts  INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (channel_id) REFERENCES channels(id)
 );
 

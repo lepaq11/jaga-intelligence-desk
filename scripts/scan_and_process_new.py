@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """Discover new streams and process unprocessed ones (systemd scan timer).
 
-Same work as panel actions „Skanuj nowe streamy” + „Przetwórz nowe”, including
-AI cleanup via the existing pipeline. Refuses to run if a previous scan lock
-is still held (overlapping timers).
+Uses the shared ``pipeline`` module (same steps + workflow_jobs as the panel).
+Refuses to run if a previous scan lock is still held (overlapping timers).
+Per-video flock skips streams already processing in the panel.
 """
 
 from __future__ import annotations
 
 import fcntl
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -21,88 +20,21 @@ for p in (str(ROOT), str(SCRIPTS)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from common import DATA_DIR, setup_logging  # noqa: E402
+from common import DATA_DIR, connect_db, setup_logging  # noqa: E402
 from dotenv import load_dotenv  # noqa: E402
+from pipeline import (  # noqa: E402
+    default_subprocess_env,
+    ensure_workflow_jobs_table,
+    process_one_stream,
+    run_discover,
+    select_unprocessed_stream_ids,
+)
 
 load_dotenv(ROOT / ".env")
 
 logger = setup_logging("scan_and_process_new")
 LOCK_PATH = DATA_DIR / "scan_and_process.lock"
-PYTHON = sys.executable
-
-
-def _run(script: str, *args: str, timeout: int = 7200) -> int:
-    cmd = [PYTHON, str(SCRIPTS / script), *args]
-    logger.info("Running: %s", " ".join(cmd))
-    env = dict(os.environ)
-    env.setdefault("JAGA_DB_PATH", str(DATA_DIR / "jaga.sqlite"))
-    result = subprocess.run(
-        cmd,
-        cwd=str(ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-        errors="replace",
-    )
-    if result.stdout:
-        print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
-    if result.stderr:
-        print(result.stderr, end="" if result.stderr.endswith("\n") else "\n", file=sys.stderr)
-    return int(result.returncode)
-
-
-def _unprocessed_ids(limit: int = 25) -> list[str]:
-    from common import connect_db
-
-    conn = connect_db()
-    try:
-        rows = conn.execute(
-            """
-            SELECT video_id FROM videos
-            WHERE source_kind = 'streams'
-              AND COALESCE(transcript_status, 'not_started') IN (
-                  'not_started', 'download_error', 'error', 'download_deferred',
-                  'waiting_for_post_live_captions', 'post_live_captions_not_visible_to_ytdlp',
-                  'only_live_chat_or_subtitles_not_ready'
-              )
-            ORDER BY COALESCE(NULLIF(TRIM(upload_date), ''), '00000000') DESC,
-                     COALESCE(discovered_at, '') DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
-        return [str(r["video_id"] if hasattr(r, "keys") else r[0]) for r in rows]
-    finally:
-        conn.close()
-
-
-def _process_one(video_id: str) -> int:
-    """download → parse → segment → cleanup (mirrors panel pipeline)."""
-    steps = [
-        ("download_subtitles.py", [f"--video-id={video_id}"]),
-        ("parse_vtt.py", [f"--video-id={video_id}"]),
-        (
-            "segment_transcript.py",
-            [
-                f"--video-id={video_id}",
-                "--only-matching-cues",
-                "--match-window-seconds",
-                "60",
-                "--fast-cleanup",
-                "--preview",
-                "5",
-            ],
-        ),
-        ("clean_segments.py", [f"--video-id={video_id}"]),
-    ]
-    for script, args in steps:
-        rc = _run(script, *args)
-        if rc != 0:
-            logger.error("Step %s failed for %s (rc=%s)", script, video_id, rc)
-            return rc
-    return 0
+DEFAULT_LIMIT = 25
 
 
 def main() -> int:
@@ -123,19 +55,37 @@ def main() -> int:
         lock_fh.write(f"pid={os.getpid()} started={time.time()}\n")
         lock_fh.flush()
 
-        rc = _run("discover_youtube.py")
-        if rc != 0:
-            logger.warning("discover_youtube exited %s — continuing to process", rc)
+        env = default_subprocess_env()
+        ensure_workflow_jobs_table()
 
-        ids = _unprocessed_ids()
+        _job_id, discover_status = run_discover(env=env)
+        discover_rc = 0 if discover_status in ("success", "skipped") else 1
+        if discover_rc != 0:
+            logger.warning("discover_youtube status=%s — continuing to process", discover_status)
+
+        conn = connect_db()
+        try:
+            ids = select_unprocessed_stream_ids(conn, limit=DEFAULT_LIMIT)
+        finally:
+            conn.close()
+
         logger.info("Unprocessed streams: %s", len(ids))
         failures = 0
+        skipped_locked = 0
+        processed = 0
         for vid in ids:
-            if _process_one(vid) != 0:
+            outcome, _jobs = process_one_stream(vid, env=env, acquire_lock=True)
+            if outcome == "skipped_locked":
+                skipped_locked += 1
+                continue
+            processed += 1
+            if outcome == "error":
                 failures += 1
+
         print(
-            f'{{"ok": true, "discovered_rc": {rc}, "processed": {len(ids)}, '
-            f'"failures": {failures}}}'
+            f'{{"ok": true, "discovered_rc": {discover_rc}, '
+            f'"processed": {processed}, "failures": {failures}, '
+            f'"skipped_locked": {skipped_locked}, "selected": {len(ids)}}}'
         )
         return 0 if failures == 0 else 1
     finally:

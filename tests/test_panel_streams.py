@@ -27,6 +27,12 @@ def panel_mod(tmp_db: Path, monkeypatch: pytest.MonkeyPatch):
     importlib.reload(pw)
     with pw._active_process_lock:
         pw._active_process_streams.clear()
+        for _lock in list(getattr(pw, "_held_video_locks", {}).values()):
+            try:
+                _lock.release()
+            except Exception:
+                pass
+        getattr(pw, "_held_video_locks", {}).clear()
     pw.ensure_workflow_jobs_table()
     now = datetime.now(timezone.utc).isoformat()
     conn = sqlite3.connect(tmp_db)
@@ -67,6 +73,12 @@ def panel_mod(tmp_db: Path, monkeypatch: pytest.MonkeyPatch):
         yield pw, client, auth
     with pw._active_process_lock:
         pw._active_process_streams.clear()
+        for _lock in list(getattr(pw, "_held_video_locks", {}).values()):
+            try:
+                _lock.release()
+            except Exception:
+                pass
+        getattr(pw, "_held_video_locks", {}).clear()
 
 
 def test_streams_jaga_only_filter(panel_mod) -> None:
