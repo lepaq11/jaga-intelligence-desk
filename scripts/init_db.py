@@ -136,6 +136,41 @@ def migrate_claims_columns(conn: sqlite3.Connection) -> None:
     logger.info("Migration checked: transcript_claims.updated_at")
 
 
+def migrate_segment_cleanups_table(conn: sqlite3.Connection) -> None:
+    """Ensure segment_cleanups exists with key_sentences columns (idempotent)."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS segment_cleanups (
+            segment_id         INTEGER PRIMARY KEY,
+            cleaned_text       TEXT,
+            corrections_json   TEXT,
+            key_sentences_json TEXT,
+            model              TEXT,
+            prompt_version     TEXT,
+            input_hash         TEXT,
+            status             TEXT NOT NULL DEFAULT 'ok',
+            summary_status     TEXT,
+            created_at         TEXT NOT NULL,
+            FOREIGN KEY (segment_id) REFERENCES transcript_segments(segment_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_segment_cleanups_status
+        ON segment_cleanups(status);
+        CREATE INDEX IF NOT EXISTS idx_segment_cleanups_hash
+        ON segment_cleanups(input_hash, prompt_version);
+        """
+    )
+    columns = _table_columns(conn, "segment_cleanups")
+    if columns and "key_sentences_json" not in columns:
+        conn.execute("ALTER TABLE segment_cleanups ADD COLUMN key_sentences_json TEXT")
+        logger.info("Migration applied: added segment_cleanups.key_sentences_json")
+    columns = _table_columns(conn, "segment_cleanups")
+    if columns and "summary_status" not in columns:
+        conn.execute("ALTER TABLE segment_cleanups ADD COLUMN summary_status TEXT")
+        logger.info("Migration applied: added segment_cleanups.summary_status")
+    conn.commit()
+    logger.info("Migration checked: segment_cleanups")
+
+
 def migrate_article_tables(conn: sqlite3.Connection) -> None:
     """Ensure article workspace tables exist (idempotent)."""
     conn.executescript(
@@ -245,6 +280,7 @@ def main() -> int:
             migrate_claims_columns(conn)
             migrate_workflow_jobs_table(conn)
             migrate_article_tables(conn)
+            migrate_segment_cleanups_table(conn)
             load_channels(conn)
         finally:
             conn.close()

@@ -211,3 +211,24 @@ ON claim_assets(claim_id);
 
 CREATE INDEX IF NOT EXISTS idx_claim_assets_status
 ON claim_assets(status);
+
+-- AI cleanup of transcript segments (Gemini); original text stays on transcript_segments
+CREATE TABLE IF NOT EXISTS segment_cleanups (
+    segment_id         INTEGER PRIMARY KEY,
+    cleaned_text       TEXT,
+    corrections_json   TEXT,
+    key_sentences_json TEXT,
+    model              TEXT,
+    prompt_version     TEXT,
+    input_hash         TEXT,
+    status             TEXT NOT NULL DEFAULT 'ok',
+    summary_status     TEXT,
+    created_at         TEXT NOT NULL,
+    FOREIGN KEY (segment_id) REFERENCES transcript_segments(segment_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_segment_cleanups_status
+ON segment_cleanups(status);
+
+CREATE INDEX IF NOT EXISTS idx_segment_cleanups_hash
+ON segment_cleanups(input_hash, prompt_version);

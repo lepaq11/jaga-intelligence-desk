@@ -56,6 +56,7 @@ jaga-intelligence-desk/
     download_subtitles.py # pobieranie napisów/transkrypcji VTT
     parse_vtt.py          # parsowanie VTT do tabeli transcript_cues
     segment_transcript.py # segmentacja cue + watch_terms scoring
+    clean_segments.py     # Gemini: oczyszczanie tekstu + skrót „Najważniejsze”
     extract_claims.py     # ekstrakcja claims (mock + Gemini provider)
     show_claims.py        # podgląd claims w terminalu
     export_claims.py      # eksport claims do CSV / Markdown
@@ -389,6 +390,28 @@ Czwarty krok pipeline'u. Skrypt pobiera filmy z `transcript_status = 'parsed'`,
 łączy cue w segmenty ok. 60–120 sekund, usuwa powtórzenia rolling captions,
 opcjonalnie skraca bloki sponsorowe na początku segmentu, ocenia segmenty
 wobec `config/watch_terms.yaml` i zapisuje wynik do `transcript_segments`.
+
+### 7b. Oczyszczanie tekstu segmentów (Gemini)
+
+Po segmentacji panel może wywołać `scripts/clean_segments.py`, które redaguje
+transkrypcję (interpunkcja, oczywiste błędy ASR, skrót „Najważniejsze”) **bez
+zmiany oryginału** w `transcript_segments`.
+
+- Kwalifikacja: segment musi mieć ≥ `min_mentions` (domyślnie **2**) wystąpień
+  terminów z `config/watch_terms.yaml` + etykiet z `config/people.yaml`
+  (fold + granica słowa — ta sama logika co podświetlanie w panelu).
+- Konfiguracja: [`config/cleanup.yaml`](config/cleanup.yaml) (`enabled`, `model`,
+  `max_segments_per_stream`, `prompt_version`). Prompt: `config/prompts/clean_segment.md`.
+- Wynik w tabeli `segment_cleanups` (`cleaned_text`, `corrections_json`,
+  `key_sentences_json`, `status` / `summary_status`). Walidacja w kodzie odrzuca
+  zbyt krótki/długi tekst, zgubione mocne terminy Jagi, wymyślone nazwiska i
+  skróty nieobecne w `cleaned_text`.
+- **Koszt:** liczba wywołań Gemini ≈ liczba kwalifikujących się segmentów
+  (cap: `max_segments_per_stream`). Brak `GEMINI_API_KEY` → krok `skipped`, stream
+  nie jest błędem.
+- CLI: `python scripts/clean_segments.py --video-id=ID [--limit N] [--dry-run] [--force]`
+- Panel: akcja **Oczyść tekst AI** (menu ⋯ / zbiorczo) oraz domyślny podgląd
+  oczyszczonego tekstu / skrótu w kartach segmentów.
 
 **Disambiguation nazwisk:** pojedyncze nazwiska w `watch_terms.yaml` (np. *Szymański*,
 *Kucharski*, nazwiska zawodników) mogą dawać false positives — inny piłkarz / reprezentacja

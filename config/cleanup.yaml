@@ -1,0 +1,9 @@
+# AI cleanup of transcript segments (Gemini).
+# Only segments with enough keyword mentions are sent to the model.
+
+enabled: true
+min_mentions: 2
+model: gemini-2.5-flash
+temperature: 0.2
+max_segments_per_stream: 40
+prompt_version: "1"

@@ -133,7 +133,7 @@ def load_config() -> dict[str, str]:
             merged.setdefault(k, v)
     for k in (
         "PANEL_USER", "PANEL_PASS", "JAGA_DB_PATH", "PANEL_PORT", "PANEL_HOST",
-        "PANEL_CLIP_TIMEOUT", "YTDLP_PATH",
+        "PANEL_CLIP_TIMEOUT", "YTDLP_PATH", "GEMINI_API_KEY",
     ):
         if k in os.environ:
             merged[k] = os.environ[k]
@@ -141,6 +141,10 @@ def load_config() -> dict[str, str]:
 
 
 CFG = load_config()
+# Pass Gemini key from .env into process env for pipeline subprocesses (never log the value).
+_gemini_from_env = (CFG.get("GEMINI_API_KEY") or "").strip()
+if _gemini_from_env and not (os.environ.get("GEMINI_API_KEY") or "").strip():
+    os.environ["GEMINI_API_KEY"] = _gemini_from_env
 PANEL_USER = (CFG.get("PANEL_USER") or "jaga").strip() or "jaga"
 PANEL_PASS = CFG.get("PANEL_PASS", "").strip()
 DB_PATH = Path(CFG.get("JAGA_DB_PATH") or str(PROJECT_ROOT / "data" / "jaga.sqlite"))
@@ -733,9 +737,15 @@ def api_segments(
                    s.start_seconds, s.end_seconds, s.text, s.word_count, s.char_count,
                    s.is_jaga_related, s.relevance_score, s.matched_terms,
                    s.segment_source, s.manual_note,
-                   v.channel_name, v.title, v.url, v.upload_date, v.duration, v.source_kind
+                   v.channel_name, v.title, v.url, v.upload_date, v.duration, v.source_kind,
+                   sc.cleaned_text AS cleaned_text,
+                   sc.status AS cleanup_status,
+                   sc.summary_status AS summary_status,
+                   sc.corrections_json AS corrections_json,
+                   sc.key_sentences_json AS key_sentences_json
             FROM transcript_segments s
             JOIN videos v ON v.video_id = s.video_id
+            LEFT JOIN segment_cleanups sc ON sc.segment_id = s.segment_id
             {where_sql}
             {order_sql}
             LIMIT ? OFFSET ?
@@ -743,7 +753,30 @@ def api_segments(
             [*params, limit, offset],
         ).fetchall()
     except sqlite3.Error as exc:
-        return JSONResponse({"error": f"Błąd bazy: {exc}"}, status_code=500)
+        # Older DBs without segment_cleanups: fall back without cleanup columns.
+        if "segment_cleanups" in str(exc):
+            try:
+                rows = conn.execute(
+                    f"""
+                    SELECT s.segment_id, s.video_id, s.start_time, s.end_time,
+                           s.start_seconds, s.end_seconds, s.text, s.word_count, s.char_count,
+                           s.is_jaga_related, s.relevance_score, s.matched_terms,
+                           s.segment_source, s.manual_note,
+                           v.channel_name, v.title, v.url, v.upload_date, v.duration, v.source_kind
+                    FROM transcript_segments s
+                    JOIN videos v ON v.video_id = s.video_id
+                    {where_sql}
+                    {order_sql}
+                    LIMIT ? OFFSET ?
+                    """,
+                    [*params, limit, offset],
+                ).fetchall()
+            except sqlite3.Error as exc2:
+                return JSONResponse({"error": f"Błąd bazy: {exc2}"}, status_code=500)
+            finally:
+                pass
+        else:
+            return JSONResponse({"error": f"Błąd bazy: {exc}"}, status_code=500)
     finally:
         conn.close()
 
@@ -755,7 +788,42 @@ def api_segments(
         terms = parse_matched_terms(r["matched_terms"])
         text = r["text"] or ""
         hit_terms = terms["strong_terms"] or terms["weak_terms"]
+        # Hit time / clips always from original transcript text.
         hit_seconds = estimate_hit_seconds(text, start, end, hit_terms)
+        cleaned_text = None
+        cleanup_status = None
+        summary_status = None
+        corrections: list[Any] = []
+        key_sentences: list[str] = []
+        try:
+            cleaned_text = r["cleaned_text"]
+            cleanup_status = r["cleanup_status"]
+            summary_status = r["summary_status"]
+            raw_corr = r["corrections_json"]
+            raw_keys = r["key_sentences_json"]
+            if raw_corr:
+                try:
+                    parsed = json.loads(raw_corr)
+                    if isinstance(parsed, list):
+                        corrections = parsed
+                except (TypeError, ValueError):
+                    corrections = []
+            if raw_keys:
+                try:
+                    parsed_k = json.loads(raw_keys)
+                    if isinstance(parsed_k, list):
+                        key_sentences = [str(x) for x in parsed_k if str(x).strip()]
+                except (TypeError, ValueError):
+                    key_sentences = []
+        except (IndexError, KeyError):
+            pass
+        if cleanup_status != "ok":
+            cleaned_text = None
+            key_sentences = []
+            # Keep corrections only for ok cleanups in the UI.
+            corrections = []
+        if summary_status != "ok":
+            key_sentences = []
         items.append(
             {
                 "segment_id": r["segment_id"],
@@ -776,6 +844,11 @@ def api_segments(
                 "end_seconds": end,
                 "hit_seconds": hit_seconds,
                 "text": text,
+                "cleaned_text": cleaned_text,
+                "cleanup_status": cleanup_status,
+                "summary_status": summary_status,
+                "corrections": corrections,
+                "key_sentences": key_sentences,
                 "word_count": r["word_count"],
                 "is_jaga_related": bool(r["is_jaga_related"]),
                 "relevance_score": r["relevance_score"] or 0,
@@ -825,6 +898,16 @@ def _tool_env() -> dict[str, str]:
         env.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
     ]
     env["PATH"] = ":".join(p for p in parts if p)
+    return env
+
+
+def _workflow_subprocess_env() -> dict[str, str]:
+    """Env for pipeline scripts; inject GEMINI_API_KEY from panel .env if present."""
+    env = dict(os.environ)
+    key = (CFG.get("GEMINI_API_KEY") or env.get("GEMINI_API_KEY") or "").strip()
+    if key:
+        env["GEMINI_API_KEY"] = key
+    env.setdefault("JAGA_DB_PATH", str(DB_PATH))
     return env
 
 
@@ -1580,8 +1663,66 @@ def _script_cmd(script_name: str, *args: str) -> list[str]:
     return [PYTHON, str(SCRIPTS_DIR / script_name), *args]
 
 
+def _run_one_workflow_step(video_id: str, step: str, cmd: list[str]) -> tuple[int, str]:
+    """Create job, run subprocess, finish job. Returns (job_id, status)."""
+    command_str = " ".join(cmd)
+    job_id = _create_workflow_job(video_id, step, command_str)
+    with _heavy_lock:
+        try:
+            result = subprocess.run(
+                cmd,
+                cwd=str(PROJECT_ROOT),
+                env=_workflow_subprocess_env(),
+                capture_output=True,
+                text=True,
+                timeout=WORKFLOW_TIMEOUT_SECONDS,
+                check=False,
+                errors="replace",
+            )
+            status = "success" if result.returncode == 0 else "error"
+            out = result.stdout or ""
+            err = result.stderr or ""
+            if result.returncode == 0 and (
+                '"skip_reason"' in out
+                or "download_deferred" in out
+                or "no_transcript" in out
+            ):
+                status = "success"
+            # Soft-skip cleanup when Gemini key missing — stream is not an error.
+            if step == "cleanup" and result.returncode == 0:
+                if (
+                    '"skipped": true' in out.replace(" ", "")
+                    or '"skipped":true' in out.replace(" ", "")
+                    or "GEMINI_API_KEY is not set" in out
+                    or "GEMINI_API_KEY is not set" in err
+                    or "cleanup disabled" in err.lower()
+                    or "cleanup_disabled" in out
+                ):
+                    status = "skipped"
+                    if "GEMINI_API_KEY" in err or "GEMINI_API_KEY" in out:
+                        # Replace any accidental key echo; keep a clear message only.
+                        err = "SKIP: GEMINI_API_KEY is not set — cleanup pominięty."
+            _finish_workflow_job(
+                job_id,
+                status=status,
+                return_code=result.returncode,
+                stdout=result.stdout,
+                stderr=err,
+            )
+            return job_id, status if result.returncode == 0 or status == "skipped" else "error"
+        except Exception as exc:  # noqa: BLE001
+            _finish_workflow_job(
+                job_id,
+                status="error",
+                return_code=-1,
+                stdout="",
+                stderr=str(exc),
+            )
+            return job_id, "error"
+
+
 def _process_pipeline_steps_for_video(video_id: str) -> list[int]:
-    """Queue is already sequential; run download → parse → segment for one video."""
+    """Queue is already sequential; run download → parse → segment → cleanup."""
     job_ids: list[int] = []
     steps = [
         ("subtitles", _script_cmd("download_subtitles.py", f"--video-id={video_id}")),
@@ -1599,52 +1740,28 @@ def _process_pipeline_steps_for_video(video_id: str) -> list[int]:
                 "5",
             ),
         ),
+        ("cleanup", _script_cmd("clean_segments.py", f"--video-id={video_id}")),
     ]
     for step, cmd in steps:
-        command_str = " ".join(cmd)
-        job_id = _create_workflow_job(video_id, step, command_str)
+        job_id, status = _run_one_workflow_step(video_id, step, cmd)
         job_ids.append(job_id)
-        with _heavy_lock:
-            try:
-                result = subprocess.run(
-                    cmd,
-                    cwd=str(PROJECT_ROOT),
-                    env=dict(os.environ),
-                    capture_output=True,
-                    text=True,
-                    timeout=WORKFLOW_TIMEOUT_SECONDS,
-                    check=False,
-                    errors="replace",
-                )
-                status = "success" if result.returncode == 0 else "error"
-                # Soft-skip: script exited 0 but reported no work / deferred
-                out = result.stdout or ""
-                if result.returncode == 0 and (
-                    '"skip_reason"' in out
-                    or "download_deferred" in out
-                    or "no_transcript" in out
-                ):
-                    # Keep success for chain continuity; UI still shows stdout.
-                    status = "success"
-                _finish_workflow_job(
-                    job_id,
-                    status=status,
-                    return_code=result.returncode,
-                    stdout=result.stdout,
-                    stderr=result.stderr,
-                )
-                if result.returncode != 0:
-                    break
-            except Exception as exc:  # noqa: BLE001
-                _finish_workflow_job(
-                    job_id,
-                    status="error",
-                    return_code=-1,
-                    stdout="",
-                    stderr=str(exc),
-                )
-                break
+        # Cleanup soft-skip must not fail the stream; hard errors stop the chain.
+        if status == "error":
+            break
     return job_ids
+
+
+def _run_cleanup_stream_pipeline(video_id: str) -> None:
+    """Run AI cleanup only (no re-download) for an already-segmented stream."""
+    _active_process_mark(video_id, "running")
+    try:
+        _run_one_workflow_step(
+            video_id,
+            "cleanup",
+            _script_cmd("clean_segments.py", f"--video-id={video_id}"),
+        )
+    finally:
+        _active_process_clear(video_id)
 
 
 def _run_discover_job() -> int:
@@ -1655,7 +1772,7 @@ def _run_discover_job() -> int:
             result = subprocess.run(
                 cmd,
                 cwd=str(PROJECT_ROOT),
-                env=dict(os.environ),
+                env=_workflow_subprocess_env(),
                 capture_output=True,
                 text=True,
                 timeout=WORKFLOW_TIMEOUT_SECONDS,
@@ -1721,6 +1838,8 @@ def _workflow_worker_loop() -> None:
                 _run_discover_job()
             elif kind == "process_stream":
                 _run_process_stream_pipeline(task["video_id"])
+            elif kind == "cleanup_stream":
+                _run_cleanup_stream_pipeline(task["video_id"])
             elif kind == "process_new":
                 vids = [str(v) for v in (task.get("video_ids") or _unprocessed_stream_ids())]
                 try:
@@ -1733,8 +1852,11 @@ def _workflow_worker_loop() -> None:
                         _active_process_clear(vid)
         except Exception as exc:  # noqa: BLE001
             print(f"[jaga-panel] workflow worker error: {exc}", file=sys.stderr)
-            # Ensure process_stream task never leaves a stale active entry.
-            if isinstance(task, dict) and task.get("kind") == "process_stream":
+            # Ensure process_stream / cleanup_stream never leaves a stale active entry.
+            if isinstance(task, dict) and task.get("kind") in {
+                "process_stream",
+                "cleanup_stream",
+            }:
                 vid = task.get("video_id")
                 if vid:
                     _active_process_clear(str(vid))
@@ -2021,7 +2143,53 @@ def api_workflow_process_stream(req: ProcessStreamRequest) -> JSONResponse:
             "ok": True,
             "video_id": video_id,
             "active_state": "queued",
-            "message": "Przetwarzanie streamu dodane do kolejki (napisy → parse → segmenty).",
+            "message": "Przetwarzanie streamu dodane do kolejki (napisy → parse → segmenty → cleanup).",
+        },
+        status_code=202,
+    )
+
+
+@app.post("/api/workflow/cleanup-stream")
+def api_workflow_cleanup_stream(req: ProcessStreamRequest) -> JSONResponse:
+    """AI cleanup only — no subtitle re-download; for already-segmented streams."""
+    video_id = (req.video_id or "").strip()
+    if not VIDEO_ID_RE.match(video_id):
+        return _err("Nieprawidłowy video_id.", 400)
+    try:
+        conn = db()
+        row = conn.execute(
+            """
+            SELECT v.video_id, v.source_kind,
+                   (SELECT COUNT(*) FROM transcript_segments ts WHERE ts.video_id = v.video_id) AS seg_n
+            FROM videos v WHERE v.video_id = ?
+            """,
+            (video_id,),
+        ).fetchone()
+        conn.close()
+    except (FileNotFoundError, sqlite3.Error) as exc:
+        return _err(str(exc), 503)
+    if not row:
+        return _err("Nie znaleziono streamu w bazie.", 404)
+    if (row["source_kind"] or "") != "streams":
+        return _err("Ten film nie jest streamem (source_kind ≠ streams).", 400)
+    if int(row["seg_n"] or 0) <= 0:
+        return _err("Brak segmentów — najpierw przetwórz stream (napisy → segmenty).", 400)
+    try:
+        _ensure_workflow_worker()
+    except Exception as exc:  # noqa: BLE001
+        return _err(f"Nie można uruchomić workera: {exc}", 503)
+    if not _active_process_try_queue(video_id):
+        return _err("Ten stream jest już w kolejce lub w toku.", 409)
+    if _workflow_queue.qsize() >= 20:
+        _active_process_clear(video_id)
+        return _err("Kolejka workflow jest pełna. Spróbuj za chwilę.", 429)
+    _workflow_queue.put({"kind": "cleanup_stream", "video_id": video_id})
+    return JSONResponse(
+        {
+            "ok": True,
+            "video_id": video_id,
+            "active_state": "queued",
+            "message": "Oczyszczanie tekstu AI dodane do kolejki (bez ponownego pobierania napisów).",
         },
         status_code=202,
     )
@@ -2241,7 +2409,8 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     <div class="pointer-events-auto flex flex-wrap items-center gap-3 rounded-2xl border border-zinc-700 bg-ink-900/95 backdrop-blur px-4 py-2.5 shadow-2xl text-sm">
       <span id="bulkCount" class="text-zinc-300">Zaznaczono 0</span>
       <button id="bulkProcess" type="button" class="rounded-lg border border-zinc-600 hover:bg-zinc-800 px-3 py-1.5 text-xs font-medium">Przetwórz zaznaczone</button>
-      <button id="bulkClear" type="button" class="rounded-lg border border-zinc-700 hover:bg-zinc-800 px-3 py-1.5 text-xs text-zinc-400">Wyczyść</button>
+      <button id="bulkCleanup" type="button" class="rounded-lg border border-zinc-600 hover:bg-zinc-800 px-3 py-1.5 text-xs font-medium">Oczyść tekst AI</button>
+      <button id="bulkClear" type="button" class="rounded-lg border border-zinc-700 hover:bg-zinc-800 px-3 py-1.5 text-xs text-zinc-400">Wyczyść zaznaczenie</button>
     </div>
   </div>
 
@@ -2327,12 +2496,28 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
         <h2 id="iTitle" class="mt-2 font-semibold leading-snug text-[15px]"></h2>
       </div>
       <div class="rounded-xl bg-ink-950 border border-zinc-800 p-3">
-        <div class="flex items-center justify-between mb-2">
+        <div id="iKeyBox" class="hidden mb-3">
+          <div class="flex items-center justify-between mb-1.5">
+            <span class="text-xs font-semibold text-zinc-300">Najważniejsze</span>
+          </div>
+          <ul id="iKeySentences" class="space-y-1.5 text-sm leading-relaxed text-zinc-200"></ul>
+        </div>
+        <div class="flex items-center justify-between mb-2 gap-2 flex-wrap">
           <span id="iTime" class="font-mono text-xs rounded-md bg-zinc-800/80 text-zinc-200 px-2 py-0.5"></span>
-          <button id="btnCopy" class="text-xs inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 hover:bg-zinc-800 px-2.5 py-1.5">
-            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
-            Kopiuj cytat + link
-          </button>
+          <div class="flex items-center gap-1.5 flex-wrap">
+            <span id="iCleanBadge" class="hidden text-[11px] text-jaga-yellow/90">✦ oczyszczony AI</span>
+            <div id="iTextMode" class="hidden inline-flex rounded-lg border border-zinc-700 overflow-hidden text-[11px]">
+              <button type="button" data-text-mode="cleaned" class="px-2 py-1 bg-zinc-800 text-zinc-100">Oczyszczony</button>
+              <button type="button" data-text-mode="original" class="px-2 py-1 text-zinc-400 hover:text-zinc-200">Oryginał</button>
+            </div>
+            <button id="btnCopy" class="text-xs inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 hover:bg-zinc-800 px-2.5 py-1.5">
+              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
+              Kopiuj cytat + link
+            </button>
+            <button id="btnCopyOrig" class="hidden text-xs inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 hover:bg-zinc-800 px-2.5 py-1.5" title="Skopiuj oryginalną transkrypcję">
+              Oryginał
+            </button>
+          </div>
         </div>
         <p id="iText" class="text-sm leading-relaxed text-zinc-200 whitespace-pre-wrap max-h-64 overflow-y-auto"></p>
         <details id="iTechDetails" class="mt-3 group">
@@ -2340,6 +2525,10 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
           <div class="mt-2 space-y-2">
             <div id="iTerms" class="flex flex-wrap gap-1.5"></div>
             <p id="iReason" class="hidden text-xs text-zinc-400 whitespace-pre-wrap"></p>
+            <div id="iCorrectionsWrap" class="hidden">
+              <div class="text-[11px] uppercase tracking-wide text-zinc-500 mb-1">Poprawki nazw</div>
+              <ul id="iCorrections" class="text-xs text-zinc-300 space-y-0.5 font-mono"></ul>
+            </div>
           </div>
         </details>
       </div>
@@ -2871,6 +3060,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
          '<div class="stream-menu">' +
            '<button type="button" data-menu-toggle class="rounded-lg border border-zinc-700 hover:bg-zinc-800 w-8 h-8 text-xs" aria-label="Więcej">⋯</button>' +
            '<div class="stream-menu-panel">' +
+             '<button type="button" data-cleanup="' + esc(s.video_id) + '" class="w-full text-left rounded-lg px-3 py-2 text-xs hover:bg-zinc-800">Oczyść tekst AI</button>' +
              '<button type="button" data-process="' + esc(s.video_id) + '" class="w-full text-left rounded-lg px-3 py-2 text-xs hover:bg-zinc-800">Przetwórz ponownie</button>' +
              '<a href="' + esc(s.url) + '" target="_blank" rel="noopener" class="block rounded-lg px-3 py-2 text-xs hover:bg-zinc-800 text-jaga-yellow">YouTube ↗</a>' +
            '</div></div>')
@@ -3053,24 +3243,39 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       b.className = 'px-3 py-1.5 rounded-lg ' + (on ? 'bg-zinc-800 text-jaga-yellow' : 'text-zinc-400 hover:text-zinc-200');
     });
   }
-  function cardHtml(s) {
+  function displayTextForSegment(s, preferCleaned) {
+    if (preferCleaned && s.cleaned_text && s.cleanup_status === 'ok') return s.cleaned_text;
+    return s.text || '';
+  }
+  function cardBodyHtml(s) {
     const hitTerms = (s.strong_terms && s.strong_terms.length) ? s.strong_terms : (s.weak_terms || s.matched_terms || []);
+    const keys = (s.key_sentences || []).filter(Boolean);
+    if (keys.length && s.summary_status === 'ok') {
+      return keys.map((line) => '<div class="leading-snug">' + highlightTerms(line, hitTerms) + '</div>').join('');
+    }
+    const bodySrc = displayTextForSegment(s, true);
+    return snippetAroundHit(bodySrc, hitTerms, 200);
+  }
+  function cardHtml(s) {
     const chip = matchChip(s);
     const rel = scoreBadge(s.relevance_score);
     const jaga = s.is_jaga_related ? '' : '<span class="rounded-md border border-zinc-700 text-zinc-500 px-1.5 py-0.5 text-[11px]">spoza Jagi</span>';
+    const cleaned = (s.cleaned_text && s.cleanup_status === 'ok')
+      ? '<span class="rounded-md border border-jaga-yellow/30 bg-jaga-yellow/10 text-yellow-100 px-1.5 py-0.5 text-[11px]">✦ oczyszczony AI</span>'
+      : '';
     const active = state.selected && state.selected.segment_id === s.segment_id ? 'active' : '';
     const dim = s.is_archive ? 'opacity-70' : '';
     const range = s.time_range_label || fmtRangeLabel(s.start_seconds, s.end_seconds);
-    const body = snippetAroundHit(s.text, hitTerms, 200);
+    const body = cardBodyHtml(s);
     return '<article class="card cursor-pointer rounded-2xl border border-zinc-800 bg-ink-900 p-3.5 sm:p-4 ' + active + ' ' + dim + '" data-id="' + s.segment_id + '">' +
       '<div class="flex items-center gap-2 text-xs flex-wrap">' +
         channelBadge(s.channel_name) +
         '<span class="text-zinc-400">' + esc(dateLabel(s)) + '</span>' +
         '<span class="font-mono rounded-md bg-zinc-800/80 text-zinc-200 px-2 py-0.5">' + esc(range) + '</span>' +
-        rel + jaga + chip +
+        rel + jaga + cleaned + chip +
       '</div>' +
       '<div class="mt-1.5 text-[13px] text-zinc-400 truncate flex items-center gap-2">' + archiveBadge(s.is_archive) + '<span class="truncate">' + esc(s.title) + '</span></div>' +
-      '<p class="mt-2 text-sm leading-relaxed text-zinc-200 clamp4">' + body + '</p>' +
+      '<div class="mt-2 text-sm leading-relaxed text-zinc-200 clamp4 space-y-0.5">' + body + '</div>' +
     '</article>';
   }
   async function loadSegments(append = false) {
@@ -3111,8 +3316,55 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   mq.addEventListener('change', placeInspector);
 
   // ---------- selection ----------
+  state.textMode = 'cleaned';
+  function renderInspectorText() {
+    const s = state.selected; if (!s) return;
+    const hitTerms = (s.strong_terms && s.strong_terms.length) ? s.strong_terms : (s.weak_terms || s.matched_terms || []);
+    const hasClean = !!(s.cleaned_text && s.cleanup_status === 'ok');
+    const preferCleaned = hasClean && state.textMode !== 'original';
+    el('iText').innerHTML = highlightTerms(displayTextForSegment(s, preferCleaned), hitTerms);
+    el('iCleanBadge').classList.toggle('hidden', !hasClean);
+    el('iTextMode').classList.toggle('hidden', !hasClean);
+    el('btnCopyOrig').classList.toggle('hidden', !hasClean);
+    if (hasClean) {
+      el('iTextMode').querySelectorAll('[data-text-mode]').forEach((b) => {
+        const on = b.dataset.textMode === (preferCleaned ? 'cleaned' : 'original');
+        b.className = 'px-2 py-1 ' + (on ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200');
+      });
+    }
+    const keys = (s.key_sentences || []).filter(Boolean);
+    const keyBox = el('iKeyBox');
+    const keyList = el('iKeySentences');
+    if (keys.length && s.summary_status === 'ok') {
+      keyBox.classList.remove('hidden');
+      keyList.innerHTML = keys.map((line, idx) =>
+        '<li class="flex gap-2 items-start">' +
+          '<span class="flex-1">' + highlightTerms(line, hitTerms) + '</span>' +
+          '<button type="button" data-copy-key="' + idx + '" class="shrink-0 text-[11px] text-zinc-400 hover:text-zinc-200 underline decoration-dotted">kopiuj</button>' +
+        '</li>'
+      ).join('');
+    } else {
+      keyBox.classList.add('hidden');
+      keyList.innerHTML = '';
+    }
+    const corr = Array.isArray(s.corrections) ? s.corrections : [];
+    const corrWrap = el('iCorrectionsWrap');
+    const corrList = el('iCorrections');
+    if (corr.length && hasClean) {
+      corrWrap.classList.remove('hidden');
+      corrList.innerHTML = corr.map((c) => {
+        const frm = (c && c.from) ? String(c.from) : '';
+        const to = (c && c.to) ? String(c.to) : '';
+        return '<li>' + esc(frm) + ' → ' + esc(to) + '</li>';
+      }).join('');
+    } else {
+      corrWrap.classList.add('hidden');
+      corrList.innerHTML = '';
+    }
+  }
   function selectSegment(s) {
     state.selected = s;
+    state.textMode = (s.cleaned_text && s.cleanup_status === 'ok') ? 'cleaned' : 'original';
     document.querySelectorAll('.card').forEach((c) => c.classList.toggle('active', Number(c.dataset.id) === s.segment_id));
     el('inspEmpty').classList.add('hidden');
     el('inspBody').classList.remove('hidden');
@@ -3121,8 +3373,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     el('iTitle').textContent = s.title;
     el('iLink').href = s.youtube_url;
     el('iTime').textContent = s.time_range_label || fmtRangeLabel(s.start_seconds, s.end_seconds);
-    const hitTerms = (s.strong_terms && s.strong_terms.length) ? s.strong_terms : (s.weak_terms || s.matched_terms || []);
-    el('iText').innerHTML = highlightTerms(s.text || '', hitTerms);
+    renderInspectorText();
     const strong = s.strong_terms || [];
     const weak = s.weak_terms || [];
     const termChips = [];
@@ -3445,15 +3696,51 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   });
 
   // ---------- copy ----------
-  el('btnCopy').addEventListener('click', async () => {
-    const s = state.selected; if (!s) return;
-    const text = '„' + s.text.trim() + '”\n— ' + s.channel_name + ', ' + s.title + ' [' + (s.time_range_label || s.start_time) + ']\n' + s.youtube_url;
-    try { await navigator.clipboard.writeText(text); toast('Skopiowano cytat + link.'); }
+  async function copyText(text, okMsg) {
+    try { await navigator.clipboard.writeText(text); toast(okMsg || 'Skopiowano.'); }
     catch (e) {
       const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select();
-      try { document.execCommand('copy'); toast('Skopiowano cytat + link.'); } catch (e2) { toast('Nie udało się skopiować.', 'err'); }
+      try { document.execCommand('copy'); toast(okMsg || 'Skopiowano.'); } catch (e2) { toast('Nie udało się skopiować.', 'err'); }
       ta.remove();
     }
+  }
+  function buildQuotePayload(body, { edited } = {}) {
+    const s = state.selected; if (!s) return '';
+    const note = edited ? '\n(zredagowana transkrypcja AI)' : '';
+    return '„' + String(body || '').trim() + '”' + note + '\n— ' + s.channel_name + ', ' + s.title + ' [' + (s.time_range_label || s.start_time) + ']\n' + s.youtube_url;
+  }
+  el('btnCopy').addEventListener('click', async () => {
+    const s = state.selected; if (!s) return;
+    const keys = (s.key_sentences || []).filter(Boolean);
+    let body = '';
+    let edited = false;
+    if (keys.length && s.summary_status === 'ok') {
+      body = keys.join('\n');
+      edited = !!(s.cleaned_text && s.cleanup_status === 'ok');
+    } else if (s.cleaned_text && s.cleanup_status === 'ok' && state.textMode !== 'original') {
+      body = s.cleaned_text;
+      edited = true;
+    } else {
+      body = s.text || '';
+    }
+    await copyText(buildQuotePayload(body, { edited }), 'Skopiowano cytat + link.');
+  });
+  el('btnCopyOrig').addEventListener('click', async () => {
+    const s = state.selected; if (!s) return;
+    await copyText(buildQuotePayload(s.text || '', { edited: false }), 'Skopiowano oryginał + link.');
+  });
+  el('iTextMode').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-text-mode]');
+    if (!btn) return;
+    state.textMode = btn.dataset.textMode === 'original' ? 'original' : 'cleaned';
+    renderInspectorText();
+  });
+  el('iKeySentences').addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-copy-key]');
+    if (!btn || !state.selected) return;
+    const idx = Number(btn.dataset.copyKey);
+    const line = (state.selected.key_sentences || [])[idx];
+    if (line) await copyText(line, 'Skopiowano zdanie.');
   });
 
   // ---------- custom modal ----------
@@ -3545,6 +3832,28 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     if (!quiet) toast(j.message || 'Dodano do kolejki.');
     return j;
   }
+  async function enqueueCleanupStream(videoId, { quiet } = {}) {
+    const r = await api('/api/workflow/cleanup-stream', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ video_id: videoId })
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 429) {
+      const err = new Error(j.error || 'Kolejka pełna');
+      err.code = 429;
+      throw err;
+    }
+    if (r.status === 409) {
+      const err = new Error(j.error || 'Już w kolejce');
+      err.code = 409;
+      throw err;
+    }
+    if (!r.ok) throw new Error(j.error || ('Błąd ' + r.status));
+    activeVideoStates.set(videoId, 'queued');
+    applyActiveStatesToItems();
+    if (!quiet) toast(j.message || 'Oczyszczanie dodane do kolejki.');
+    return j;
+  }
   el('streamList').addEventListener('click', async (e) => {
     const menuBtn = e.target.closest('[data-menu-toggle]');
     if (menuBtn) {
@@ -3563,6 +3872,21 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
           if (isStreamUnprocessed(s)) streams.selected.add(s.video_id);
         }
         renderStreamList();
+      }
+      return;
+    }
+    const cleanupBtn = e.target.closest('[data-cleanup]');
+    if (cleanupBtn) {
+      const vid = cleanupBtn.dataset.cleanup;
+      if (activeVideoStates.has(vid)) { toast('Ten stream jest już w kolejce lub w toku.', 'err'); return; }
+      try {
+        await enqueueCleanupStream(vid);
+        renderStreamList();
+        loadJobs();
+        startJobsPoll();
+      } catch (err) {
+        if (err.code === 409) toast(err.message || 'Już w kolejce', 'err');
+        else toast(err.message, 'err');
       }
       return;
     }
@@ -3630,6 +3954,45 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       }
     }
     if (added) toast('Dodano do kolejki: ' + added + (skipped ? (' · pominięto ' + skipped) : ''));
+    else if (skipped) toast('Pominięto ' + skipped + ' (już w kolejce lub w toku).');
+    renderStreamList();
+    loadJobs();
+    startJobsPoll();
+  });
+  el('bulkCleanup').addEventListener('click', async () => {
+    const ids = Array.from(streams.selected);
+    const toSend = ids.filter((id) => {
+      if (activeVideoStates.has(id)) return false;
+      const s = streams.items.find((x) => x.video_id === id);
+      return s && isStreamProcessed(s);
+    });
+    if (!toSend.length) { toast('Zaznacz posegmentowane streamy (pomijam w toku / bez segmentów).'); return; }
+    let added = 0;
+    let skipped = 0;
+    for (let i = 0; i < toSend.length; i++) {
+      const vid = toSend[i];
+      try {
+        await enqueueCleanupStream(vid, { quiet: true });
+        added += 1;
+        streams.selected.delete(vid);
+      } catch (err) {
+        if (err.code === 409) {
+          skipped += 1;
+          streams.selected.delete(vid);
+          continue;
+        }
+        if (err.code === 429) {
+          toast('Oczyszczanie: dodano ' + added + ' z ' + toSend.length + ', kolejka pełna', 'err', 5000);
+          renderStreamList();
+          loadJobs();
+          startJobsPoll();
+          return;
+        }
+        toast(err.message, 'err');
+        break;
+      }
+    }
+    if (added) toast('Oczyszczanie AI w kolejce: ' + added + (skipped ? (' · pominięto ' + skipped) : ''));
     else if (skipped) toast('Pominięto ' + skipped + ' (już w kolejce lub w toku).');
     renderStreamList();
     loadJobs();
