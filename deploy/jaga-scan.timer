@@ -1,0 +1,12 @@
+[Unit]
+Description=Jaga scan+process timer (times from config/digest.yaml scan_times)
+
+[Timer]
+# Europe/Warsaw — keep in sync with config/digest.yaml → scan_times
+OnCalendar=*-*-* 20:00:00 Europe/Warsaw
+OnCalendar=*-*-* 22:00:00 Europe/Warsaw
+Persistent=true
+Unit=jaga-scan.service
+
+[Install]
+WantedBy=timers.target

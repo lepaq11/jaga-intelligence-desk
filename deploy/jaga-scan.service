@@ -1,0 +1,13 @@
+[Unit]
+Description=Jaga Intelligence Desk — scan + process new streams
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/jaga-intelligence-desk
+EnvironmentFile=-/root/jaga-intelligence-desk/.env
+Environment=JAGA_DB_PATH=/root/jaga-intelligence-desk/data/jaga.sqlite
+ExecStart=/root/jaga-intelligence-desk/.venv/bin/python scripts/scan_and_process_new.py
+Nice=10
+
+# Adjust WorkingDirectory / EnvironmentFile / ExecStart paths for your host — see README.

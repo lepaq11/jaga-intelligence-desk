@@ -58,6 +58,11 @@ def migrate_videos_columns(conn: sqlite3.Connection) -> None:
     if "skip_reason" not in columns:
         conn.execute("ALTER TABLE videos ADD COLUMN skip_reason TEXT")
         logger.info("Migration applied: added videos.skip_reason")
+    if "process_attempts" not in columns:
+        conn.execute(
+            "ALTER TABLE videos ADD COLUMN process_attempts INTEGER NOT NULL DEFAULT 0"
+        )
+        logger.info("Migration applied: added videos.process_attempts")
     conn.commit()
 
 
@@ -193,6 +198,25 @@ def migrate_segment_cleanups_table(conn: sqlite3.Connection) -> None:
     logger.info("Migration checked: segment_cleanups")
 
 
+def migrate_digests_table(conn: sqlite3.Connection) -> None:
+    """Ensure digests table exists (idempotent)."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS digests (
+            digest_date     TEXT PRIMARY KEY,
+            status          TEXT NOT NULL,
+            materials_count INTEGER NOT NULL DEFAULT 0,
+            content_json    TEXT,
+            model           TEXT,
+            created_at      TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_digests_created_at ON digests(created_at);
+        """
+    )
+    conn.commit()
+    logger.info("Migration checked: digests")
+
+
 def migrate_article_tables(conn: sqlite3.Connection) -> None:
     """Ensure article workspace tables exist (idempotent)."""
     conn.executescript(
@@ -303,6 +327,7 @@ def main() -> int:
             migrate_workflow_jobs_table(conn)
             migrate_article_tables(conn)
             migrate_segment_cleanups_table(conn)
+            migrate_digests_table(conn)
             load_channels(conn)
         finally:
             conn.close()

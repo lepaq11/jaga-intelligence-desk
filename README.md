@@ -39,6 +39,11 @@ jaga-intelligence-desk/
   config/
     channels.yaml        # konfiguracja kanałów YouTube
     watch_terms.yaml     # słowa kluczowe do przyszłej analizy transkrypcji
+    digest.yaml          # godziny skanu/skrótu, min. materiałów
+    prompts/             # szablony promptów Gemini
+  deploy/
+    jaga-scan.service/.timer    # 20:00 + 22:00 Europe/Warsaw
+    jaga-digest.service/.timer  # 23:00 Europe/Warsaw (Persistent)
   data/
     jaga.sqlite          # baza SQLite (tworzona przez init_db.py)
   transcripts/
@@ -57,6 +62,9 @@ jaga-intelligence-desk/
     parse_vtt.py          # parsowanie VTT do tabeli transcript_cues
     segment_transcript.py # segmentacja cue + watch_terms scoring
     clean_segments.py     # Gemini: oczyszczanie tekstu + skrót „Najważniejsze”
+    build_digest.py       # dzienny skrót „Co mówiono o Jadze”
+    pipeline.py           # wspólne kroki pipeline + workflow_jobs + flock
+    scan_and_process_new.py  # skan + przetwórz (systemd timer)
     extract_claims.py     # ekstrakcja claims (mock + Gemini provider)
     show_claims.py        # podgląd claims w terminalu
     export_claims.py      # eksport claims do CSV / Markdown
@@ -413,6 +421,49 @@ zmiany oryginału** w `transcript_segments`.
 - CLI: `python scripts/clean_segments.py --video-id=ID [--limit N] [--dry-run] [--force]`
 - Panel: akcja **Oczyść tekst AI** (menu ⋯ / zbiorczo) oraz domyślny podgląd
   oczyszczonego tekstu / skrótu w kartach segmentów.
+
+### 7c. Dzienny skrót „Co mówiono o Jadze”
+
+Automatyczny skrót z `key_sentences` (lub nieoczyszczonych fragmentów wokół trafień)
+dla streamów z dnia (Europe/Warsaw) mających ≥ 1 segment `is_jaga_related=1`.
+Budowany tylko gdy materiałów jest ≥ `min_materials` z [`config/digest.yaml`](config/digest.yaml);
+inaczej status `insufficient` (np. `2/3`) **bez** wywołania AI.
+
+- Konfiguracja godzin i progu: `config/digest.yaml` (`run_time`, `scan_times`, `min_materials`).
+  **Nie hardcoduj** tych godzin w kodzie / UI — panel czyta je z configu.
+- Grupowanie tematów: jedno wywołanie Gemini (model z `config/ai.yaml`), prompt
+  `config/prompts/digest_topics.md`. Model zwraca tylko tytuły + `sentence_ids`;
+  walidacja w kodzie (obce id / duplikaty → odrzucenie, sieroty → temat „Inne”).
+  Błąd / brak klucza → `ok_fallback` (grupowanie po streamie).
+- Późne streamy z wczoraj (przetworzone po wczorajszym skrócie) → sekcja
+  `Dopisane po {run_time} (wczoraj)` w dzisiejszym skrócie; **nie** liczą się do progu.
+- CLI: `python scripts/build_digest.py [--date YYYY-MM-DD] [--force] [--dry-run]`
+- Panel (zakładka **Skrót**): nawigacja dni, kopiowanie, „Wygeneruj teraz” (kolejka workflow).
+
+#### Systemd (Mikrus / VM) — skan wieczorem + skrót
+
+Godziny w unitach muszą odpowiadać `config/digest.yaml` (domyślnie skan `20:00` i `22:00`,
+skrót `23:00`, strefa `Europe/Warsaw`). `GEMINI_API_KEY` z `.env` przez `EnvironmentFile`.
+
+```bash
+sudo cp deploy/jaga-scan.service deploy/jaga-scan.timer /etc/systemd/system/
+sudo cp deploy/jaga-digest.service deploy/jaga-digest.timer /etc/systemd/system/
+# Dopasuj WorkingDirectory / EnvironmentFile / ExecStart do ścieżki instalacji
+sudo systemctl daemon-reload
+sudo systemctl enable --now jaga-scan.timer jaga-digest.timer
+systemctl list-timers 'jaga-*'
+```
+
+- `jaga-scan.timer` — dwie linie `OnCalendar` (skan + przetworzenie nowych streamów
+  przez `scripts/scan_and_process_new.py`; flock blokuje równoległy drugi skan).
+  Kroki download→parse→segment→cleanup i zapis `workflow_jobs` pochodzą z
+  `scripts/pipeline.py` (to samo źródło co panel). Blokada per `video_id` w
+  `data/locks/` zapobiega równoległemu przetwarzaniu z panelem; zajęty stream
+  jest pomijany w timerze / zwraca 409 w panelu i widać go jako „Przetwarzanie…”.
+  Ponawianie `download_error`/`error`: `max_stream_retries` w `config/digest.yaml`
+  (licznik `videos.process_attempts`).
+- `jaga-digest.timer` — `OnCalendar=*-*-* 23:00:00 Europe/Warsaw`, `Persistent=true`
+  (po starcie serwera dogoni pominięty przebieg).
 
 **Disambiguation nazwisk:** pojedyncze nazwiska w `watch_terms.yaml` (np. *Szymański*,
 *Kucharski*, nazwiska zawodników) mogą dawać false positives — inny piłkarz / reprezentacja

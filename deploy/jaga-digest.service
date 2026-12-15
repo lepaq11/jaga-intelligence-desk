@@ -1,0 +1,11 @@
+[Unit]
+Description=Jaga Intelligence Desk — daily digest „Co mówiono o Jadze”
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/jaga-intelligence-desk
+EnvironmentFile=-/root/jaga-intelligence-desk/.env
+Environment=JAGA_DB_PATH=/root/jaga-intelligence-desk/data/jaga.sqlite
+ExecStart=/root/jaga-intelligence-desk/.venv/bin/python scripts/build_digest.py
+Nice=10
