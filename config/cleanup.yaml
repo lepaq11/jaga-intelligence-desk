@@ -3,7 +3,7 @@
 
 enabled: true
 min_mentions: 2
-model: gemini-2.5-flash
+model: gemini-3.5-flash-lite
 temperature: 0.2
 max_segments_per_stream: 40
 prompt_version: "1"
