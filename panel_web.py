@@ -58,6 +58,7 @@ PLACEHOLDERS = {"TUTAJ_USTAW_HASLO", "changeme", "password", "haslo"}
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
 PYTHON = sys.executable
 GLOBAL_VIDEO_ID = "__global__"
+DIGEST_JOB_ID = "__digest__"
 DISCOVER_STEP = "discover"
 MAX_WORKFLOW_OUTPUT_CHARS = 48_000
 WORKFLOW_TIMEOUT_SECONDS = 7200
@@ -1776,6 +1777,24 @@ def _run_cleanup_stream_pipeline(video_id: str) -> None:
         _active_process_clear(video_id)
 
 
+def _run_build_digest_job(digest_date: str | None, *, force: bool = False) -> None:
+    """Run scripts/build_digest.py for one calendar day."""
+    _active_process_mark(DIGEST_JOB_ID, "running")
+    try:
+        args: list[str] = []
+        if digest_date:
+            args.append(f"--date={digest_date}")
+        if force:
+            args.append("--force")
+        _run_one_workflow_step(
+            DIGEST_JOB_ID,
+            "digest",
+            _script_cmd("build_digest.py", *args),
+        )
+    finally:
+        _active_process_clear(DIGEST_JOB_ID)
+
+
 def _run_discover_job() -> int:
     cmd = _script_cmd("discover_youtube.py")
     job_id = _create_workflow_job(GLOBAL_VIDEO_ID, DISCOVER_STEP, " ".join(cmd))
@@ -1852,6 +1871,11 @@ def _workflow_worker_loop() -> None:
                 _run_process_stream_pipeline(task["video_id"])
             elif kind == "cleanup_stream":
                 _run_cleanup_stream_pipeline(task["video_id"])
+            elif kind == "build_digest":
+                _run_build_digest_job(
+                    task.get("digest_date"),
+                    force=bool(task.get("force")),
+                )
             elif kind == "process_new":
                 vids = [str(v) for v in (task.get("video_ids") or _unprocessed_stream_ids())]
                 try:
@@ -1872,6 +1896,8 @@ def _workflow_worker_loop() -> None:
                 vid = task.get("video_id")
                 if vid:
                     _active_process_clear(str(vid))
+            if isinstance(task, dict) and task.get("kind") == "build_digest":
+                _active_process_clear(DIGEST_JOB_ID)
         finally:
             _workflow_queue.task_done()
 
@@ -2067,6 +2093,11 @@ class ProcessStreamRequest(BaseModel):
     video_id: str
 
 
+class BuildDigestRequest(BaseModel):
+    date: str | None = None
+    force: bool = True
+
+
 @app.post("/api/workflow/discover")
 def api_workflow_discover() -> JSONResponse:
     try:
@@ -2205,6 +2236,200 @@ def api_workflow_cleanup_stream(req: ProcessStreamRequest) -> JSONResponse:
         },
         status_code=202,
     )
+
+
+@app.post("/api/workflow/build-digest")
+def api_workflow_build_digest(req: BuildDigestRequest) -> JSONResponse:
+    """Queue daily digest build (panel „Wygeneruj teraz”)."""
+    try:
+        _ensure_workflow_worker()
+    except Exception as exc:  # noqa: BLE001
+        return _err(f"Nie można uruchomić workera: {exc}", 503)
+    if not _active_process_try_queue(DIGEST_JOB_ID):
+        return _err("Generowanie skrótu jest już w kolejce lub w toku.", 409)
+    if _workflow_queue.qsize() >= 20:
+        _active_process_clear(DIGEST_JOB_ID)
+        return _err("Kolejka workflow jest pełna. Spróbuj za chwilę.", 429)
+    digest_date = (req.date or "").strip() or None
+    _workflow_queue.put(
+        {
+            "kind": "build_digest",
+            "digest_date": digest_date,
+            "force": bool(req.force),
+        }
+    )
+    return JSONResponse(
+        {
+            "ok": True,
+            "active_state": "queued",
+            "digest_date": digest_date,
+            "message": "Generowanie skrótu dodane do kolejki.",
+        },
+        status_code=202,
+    )
+
+
+@app.get("/api/digest/config")
+def api_digest_config() -> JSONResponse:
+    try:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        from build_digest import load_digest_config, warsaw_today
+
+        cfg = load_digest_config()
+        today = warsaw_today(cfg)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": str(exc)}, status_code=500)
+    return JSONResponse(
+        {
+            "min_materials": cfg["min_materials"],
+            "run_time": cfg["run_time"],
+            "scan_times": cfg["scan_times"],
+            "timezone": cfg["timezone"],
+            "today": today.isoformat(),
+        }
+    )
+
+
+@app.get("/api/digest")
+def api_digest(date: str = "") -> JSONResponse:
+    """Latest digest, or digest for YYYY-MM-DD. Includes preview counts before run_time."""
+    try:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        from build_digest import (
+            collect_digest_sentences,
+            ensure_digests_table,
+            load_digest_config,
+            parse_digest_date,
+            warsaw_today,
+        )
+
+        cfg = load_digest_config()
+        today = warsaw_today(cfg)
+        want = parse_digest_date(date or None, cfg) if date.strip() else None
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": str(exc)}, status_code=500)
+
+    try:
+        conn = db_rw()
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": str(exc)}, status_code=503)
+    try:
+        ensure_digests_table(conn)
+        if want is None:
+            row = conn.execute(
+                """
+                SELECT digest_date, status, materials_count, content_json, model, created_at
+                FROM digests
+                ORDER BY digest_date DESC
+                LIMIT 1
+                """
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT digest_date, status, materials_count, content_json, model, created_at
+                FROM digests WHERE digest_date = ?
+                """,
+                (want.isoformat(),),
+            ).fetchone()
+
+        # Neighbour dates for ← → (anchor = requested date or loaded digest)
+        neighbours = {"prev": None, "next": None}
+        anchor = (
+            want.isoformat()
+            if want is not None
+            else (row["digest_date"] if row else None)
+        )
+        # Materials so far today (for pre-run_time banner)
+        today_mats, _, _, _ = collect_digest_sentences(conn, today, cfg)
+        materials_today = len(today_mats)
+
+        now_w = datetime.now(WARSAW_TZ)
+        run_h, run_m = [int(x) for x in str(cfg["run_time"]).split(":")[:2]]
+        run_dt = now_w.replace(hour=run_h, minute=run_m, second=0, microsecond=0)
+        before_run_today = now_w < run_dt
+
+        if anchor:
+            prev = conn.execute(
+                "SELECT digest_date FROM digests WHERE digest_date < ? ORDER BY digest_date DESC LIMIT 1",
+                (anchor,),
+            ).fetchone()
+            nxt = conn.execute(
+                "SELECT digest_date FROM digests WHERE digest_date > ? ORDER BY digest_date ASC LIMIT 1",
+                (anchor,),
+            ).fetchone()
+            neighbours["prev"] = prev["digest_date"] if prev else None
+            neighbours["next"] = nxt["digest_date"] if nxt else None
+            # Allow stepping to today even before a digest row exists.
+            today_iso = today.isoformat()
+            if neighbours["next"] is None and anchor < today_iso:
+                neighbours["next"] = today_iso
+            if neighbours["prev"] is None and anchor > today_iso and before_run_today:
+                # keep prev from digests only
+                pass
+            if anchor == today_iso and neighbours["prev"] is None:
+                y_iso = (today - timedelta(days=1)).isoformat()
+                y_row = conn.execute(
+                    "SELECT digest_date FROM digests WHERE digest_date = ?",
+                    (y_iso,),
+                ).fetchone()
+                if y_row:
+                    neighbours["prev"] = y_iso
+
+        digest_active = _active_process_get(DIGEST_JOB_ID)
+
+        if not row:
+            return JSONResponse(
+                {
+                    "digest": None,
+                    "config": {
+                        "min_materials": cfg["min_materials"],
+                        "run_time": cfg["run_time"],
+                        "scan_times": cfg["scan_times"],
+                        "timezone": cfg["timezone"],
+                        "today": today.isoformat(),
+                    },
+                    "neighbours": neighbours,
+                    "materials_today": materials_today,
+                    "before_run_today": before_run_today,
+                    "requested_date": want.isoformat() if want else None,
+                    "digest_active_state": digest_active,
+                }
+            )
+
+        content = {}
+        try:
+            content = json.loads(row["content_json"] or "{}")
+        except (TypeError, ValueError):
+            content = {}
+        return JSONResponse(
+            {
+                "digest": {
+                    "digest_date": row["digest_date"],
+                    "status": row["status"],
+                    "materials_count": row["materials_count"],
+                    "content": content,
+                    "model": row["model"],
+                    "created_at": row["created_at"],
+                },
+                "config": {
+                    "min_materials": cfg["min_materials"],
+                    "run_time": cfg["run_time"],
+                    "scan_times": cfg["scan_times"],
+                    "timezone": cfg["timezone"],
+                    "today": today.isoformat(),
+                },
+                "neighbours": neighbours,
+                "materials_today": materials_today,
+                "before_run_today": before_run_today,
+                "requested_date": want.isoformat() if want else row["digest_date"],
+                "digest_active_state": digest_active,
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": str(exc)}, status_code=500)
+    finally:
+        conn.close()
 
 
 @app.get("/api/workflow/jobs")
@@ -2363,6 +2588,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     <div class="inline-flex rounded-xl border border-zinc-800 bg-ink-950 p-1 text-xs font-medium" id="mainTabs">
       <button data-tab="streams" class="tab-btn px-3 py-1.5 rounded-lg bg-zinc-800 text-jaga-yellow">Streamy</button>
       <button data-tab="segments" class="tab-btn px-3 py-1.5 rounded-lg text-zinc-400 hover:text-zinc-200">Segmenty</button>
+      <button data-tab="digest" class="tab-btn px-3 py-1.5 rounded-lg text-zinc-400 hover:text-zinc-200">Skrót</button>
     </div>
     <div class="ml-auto hidden md:flex items-center gap-2 text-xs" id="stats"></div>
     <button id="btnClips" type="button" class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 px-3 py-2 text-xs sm:text-sm font-medium text-zinc-200 whitespace-nowrap" title="Kolejka i gotowe klipy MP4">
@@ -2485,6 +2711,23 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     <div id="inspectorDesktop" class="sticky top-[76px] max-h-[calc(100vh-92px)] overflow-y-auto rounded-2xl"></div>
   </aside>
 </main>
+
+<!-- ========== TAB: Skrót ========== -->
+<div id="tabDigest" class="hidden max-w-[900px] mx-auto px-4 sm:px-6 py-5 space-y-4 pb-24">
+  <div class="flex flex-wrap items-center gap-2">
+    <button id="digestPrev" type="button" class="rounded-lg border border-zinc-700 hover:bg-zinc-800 w-9 h-9 text-sm" aria-label="Poprzedni dzień">←</button>
+    <button id="digestNext" type="button" class="rounded-lg border border-zinc-700 hover:bg-zinc-800 w-9 h-9 text-sm" aria-label="Następny dzień">→</button>
+    <div class="min-w-0 flex-1">
+      <h2 id="digestTitle" class="text-lg font-semibold tracking-tight">Skrót</h2>
+      <p id="digestMeta" class="text-xs text-zinc-400"></p>
+    </div>
+    <button id="digestGenerate" type="button" class="rounded-xl border border-zinc-600 hover:bg-zinc-800 px-3 py-2 text-xs font-medium">Wygeneruj teraz</button>
+    <button id="digestCopy" type="button" class="rounded-xl border border-zinc-700 hover:bg-zinc-800 px-3 py-2 text-xs font-medium">Kopiuj skrót</button>
+  </div>
+  <div id="digestBanner" class="hidden rounded-xl border border-zinc-800 bg-ink-900 px-4 py-3 text-sm text-zinc-300"></div>
+  <div id="digestStatus" class="hidden text-xs text-zinc-500"></div>
+  <div id="digestBody" class="space-y-6"></div>
+</div>
 
 <div id="inspector" class="rounded-2xl border border-zinc-800 bg-ink-900 overflow-hidden">
   <div id="inspEmpty" class="p-10 text-center text-sm text-zinc-500">
@@ -2865,18 +3108,252 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     state.tab = tab;
     el('tabStreams').classList.toggle('hidden', tab !== 'streams');
     el('tabSegments').classList.toggle('hidden', tab !== 'segments');
+    el('tabDigest').classList.toggle('hidden', tab !== 'digest');
     document.querySelectorAll('#mainTabs .tab-btn').forEach((b) => {
       const on = b.dataset.tab === tab;
       b.className = 'tab-btn px-3 py-1.5 rounded-lg ' + (on ? 'bg-zinc-800 text-jaga-yellow' : 'text-zinc-400 hover:text-zinc-200');
     });
-    if (tab === 'streams') { loadStreams(); loadJobs(); startJobsPoll(); }
-    else { stopJobsPoll(); loadMeta(); loadSegments(); }
+    if (tab === 'streams') { stopDigestPoll(); loadStreams(); loadJobs(); startJobsPoll(); }
+    else if (tab === 'digest') { stopJobsPoll(); loadDigest(); }
+    else { stopDigestPoll(); stopJobsPoll(); loadMeta(); loadSegments(); }
   }
   function startJobsPoll() {
     stopJobsPoll();
     jobsPollTimer = setInterval(() => { if (state.tab === 'streams') loadJobs(true); }, 4000);
   }
   function stopJobsPoll() { if (jobsPollTimer) { clearInterval(jobsPollTimer); jobsPollTimer = null; } }
+
+  // ---------- digest (Skrót) ----------
+  const digestState = { date: null, payload: null, pollTimer: null, weekdayFmt: null };
+  const WEEKDAYS_PL = ['poniedziałek', 'wtorek', 'środa', 'czwartek', 'piątek', 'sobota', 'niedziela'];
+  function stopDigestPoll() {
+    if (digestState.pollTimer) { clearInterval(digestState.pollTimer); digestState.pollTimer = null; }
+  }
+  function startDigestPoll() {
+    stopDigestPoll();
+    digestState.pollTimer = setInterval(() => {
+      if (state.tab !== 'digest') return;
+      const st = digestState.payload && digestState.payload.digest_active_state;
+      if (st === 'queued' || st === 'running') loadDigest(digestState.date, { quiet: true });
+      else stopDigestPoll();
+    }, 2500);
+  }
+  function formatDigestDayTitle(iso) {
+    if (!iso) return 'Skrót';
+    const parts = iso.split('-').map(Number);
+    const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+    const wd = WEEKDAYS_PL[(d.getUTCDay() + 6) % 7];
+    const dd = String(parts[2]).padStart(2, '0');
+    const mm = String(parts[1]).padStart(2, '0');
+    return wd + ', ' + dd + '.' + mm + '.' + parts[0];
+  }
+  function digestSentenceHtml(s) {
+    const text = s.text || '';
+    const hitTerms = (s.matched_terms && s.matched_terms.length)
+      ? s.matched_terms
+      : (watchStems.length ? watchStems : ['Jagiellonia', 'Jaga']);
+    const uncleaned = s.uncleaned ? '<span class="ml-1 text-[10px] uppercase tracking-wide text-amber-400/90">nieoczyszczony</span>' : '';
+    const ch = '<span class="shrink-0 rounded-md bg-zinc-800/80 text-zinc-300 px-1.5 py-0.5 text-[11px]">' + esc(s.channel_name || '') + '</span>';
+    const yt = s.youtube_url
+      ? '<a class="shrink-0 text-[11px] text-jaga-yellow hover:underline" href="' + esc(s.youtube_url) + '" target="_blank" rel="noopener" data-digest-yt="1">YouTube</a>'
+      : '';
+    return '<button type="button" data-digest-seg="' + esc(String(s.segment_id)) + '" data-digest-vid="' + esc(s.video_id || '') + '" class="w-full text-left rounded-xl border border-zinc-800/80 hover:border-zinc-600 bg-ink-950/40 px-3 py-2.5 space-y-1.5">' +
+      '<div class="text-sm leading-relaxed text-zinc-100">' + highlightTerms(text, hitTerms) + uncleaned + '</div>' +
+      '<div class="flex flex-wrap items-center gap-2">' + ch + yt + '</div>' +
+    '</button>';
+  }
+  function renderDigestTopics(topics) {
+    if (!topics || !topics.length) return '';
+    return topics.map((t) => {
+      const sents = (t.sentences || []).map(digestSentenceHtml).join('');
+      return '<section class="space-y-2">' +
+        '<h3 class="text-base font-semibold text-zinc-100 tracking-tight">' + esc(t.title || 'Temat') + '</h3>' +
+        '<div class="space-y-2">' + sents + '</div>' +
+      '</section>';
+    }).join('');
+  }
+  function digestPlainText(payload) {
+    const d = payload && payload.digest;
+    if (!d) return '';
+    const c = d.content || {};
+    const lines = [];
+    lines.push('Co mówiono o Jadze — ' + formatDigestDayTitle(d.digest_date));
+    lines.push((d.materials_count || 0) + ' materiałów · ' + (c.sentence_count || 0) + ' zdań');
+    lines.push('');
+    (c.topics || []).forEach((t) => {
+      lines.push(t.title || 'Temat');
+      (t.sentences || []).forEach((s) => {
+        lines.push('- ' + (s.text || '') + (s.uncleaned ? ' [nieoczyszczony]' : ''));
+        if (s.channel_name) lines.push('  ' + s.channel_name);
+        if (s.youtube_url) lines.push('  ' + s.youtube_url);
+      });
+      lines.push('');
+    });
+    if ((c.late_topics || []).length) {
+      lines.push(c.late_section_title || 'Dopisane');
+      (c.late_topics || []).forEach((t) => {
+        lines.push(t.title || 'Temat');
+        (t.sentences || []).forEach((s) => {
+          lines.push('- ' + (s.text || ''));
+          if (s.youtube_url) lines.push('  ' + s.youtube_url);
+        });
+        lines.push('');
+      });
+    }
+    return lines.join('\\n').trim();
+  }
+  function renderDigest() {
+    const p = digestState.payload || {};
+    const cfg = p.config || {};
+    const dig = p.digest;
+    const runTime = cfg.run_time || '—';
+    const minM = cfg.min_materials != null ? cfg.min_materials : 3;
+    const today = cfg.today;
+    const req = p.requested_date || (dig && dig.digest_date) || digestState.date || today;
+    digestState.date = req || null;
+    const banner = el('digestBanner');
+    const statusEl = el('digestStatus');
+    const body = el('digestBody');
+    const genBtn = el('digestGenerate');
+    const copyBtn = el('digestCopy');
+    const prevBtn = el('digestPrev');
+    const nextBtn = el('digestNext');
+
+    el('digestTitle').textContent = formatDigestDayTitle(req);
+    const active = p.digest_active_state;
+    const busy = active === 'queued' || active === 'running';
+    genBtn.disabled = busy;
+    genBtn.textContent = busy
+      ? (active === 'queued' ? 'W kolejce…' : 'Przetwarzanie…')
+      : 'Wygeneruj teraz';
+    genBtn.classList.toggle('opacity-60', busy);
+    const isToday = req && today && req === today;
+    genBtn.classList.toggle('hidden', !isToday);
+    copyBtn.disabled = !(dig && (dig.status === 'ok' || dig.status === 'ok_fallback'));
+    prevBtn.disabled = !(p.neighbours && p.neighbours.prev);
+    nextBtn.disabled = !(p.neighbours && p.neighbours.next);
+    prevBtn.dataset.date = (p.neighbours && p.neighbours.prev) || '';
+    nextBtn.dataset.date = (p.neighbours && p.neighbours.next) || '';
+
+    banner.classList.add('hidden');
+    banner.innerHTML = '';
+    statusEl.classList.add('hidden');
+    statusEl.textContent = '';
+
+    if (isToday && p.before_run_today && !dig) {
+      const yLink = p.neighbours && p.neighbours.prev
+        ? ' <button type="button" data-digest-goto="' + esc(p.neighbours.prev) + '" class="underline decoration-dotted text-jaga-yellow">Zobacz wczorajszy</button>'
+        : '';
+      banner.classList.remove('hidden');
+      banner.innerHTML = 'Dzisiejszy skrót pojawi się o ' + esc(runTime) +
+        ' (materiały do tej pory: ' + esc(String(p.materials_today != null ? p.materials_today : 0)) + ').' + yLink;
+      el('digestMeta').textContent = '';
+      body.innerHTML = '<div class="rounded-2xl border border-dashed border-zinc-800 p-8 text-center text-sm text-zinc-500">Skrót jeszcze nie wygenerowany.</div>';
+      return;
+    }
+
+    if (!dig) {
+      el('digestMeta').textContent = '';
+      body.innerHTML = '<div class="rounded-2xl border border-dashed border-zinc-800 p-8 text-center text-sm text-zinc-500">Brak skrótu dla tego dnia.</div>';
+      return;
+    }
+
+    const c = dig.content || {};
+    const sentN = c.sentence_count != null ? c.sentence_count : 0;
+    el('digestMeta').textContent = (dig.materials_count || 0) + ' materiałów · ' + sentN + ' zdań';
+
+    if (dig.status === 'ok_fallback') {
+      statusEl.classList.remove('hidden');
+      statusEl.textContent = 'pogrupowano bez AI';
+    }
+
+    if (dig.status === 'insufficient') {
+      const msg = (c.message || ((dig.materials_count || 0) + '/' + minM));
+      let html = '<p class="text-sm text-zinc-300">Za mało materiałów (' + esc(String(msg)) + ').</p>';
+      const mats = c.materials || [];
+      if (mats.length) {
+        html += '<ul class="mt-3 space-y-1 text-sm text-zinc-400">' + mats.map((m) =>
+          '<li>' + esc(m.channel_name || '') + ' — ' + esc(m.title || m.video_id || '') + '</li>'
+        ).join('') + '</ul>';
+      }
+      if ((c.late_topics || []).length) {
+        html += '<section class="space-y-3 mt-6 pt-4 border-t border-zinc-800">' +
+          '<h3 class="text-sm font-medium text-zinc-300">' + esc(c.late_section_title || ('Dopisane po ' + runTime + ' (wczoraj)')) + '</h3>' +
+          renderDigestTopics(c.late_topics) +
+        '</section>';
+      }
+      body.innerHTML = html;
+      return;
+    }
+
+    if (dig.status === 'error') {
+      body.innerHTML = '<div class="text-sm text-red-300">Błąd generowania skrótu.</div>';
+      return;
+    }
+
+    let html = renderDigestTopics(c.topics || []);
+    if ((c.late_topics || []).length) {
+      html += '<section class="space-y-3 pt-2 border-t border-zinc-800">' +
+        '<h3 class="text-sm font-medium text-zinc-300">' + esc(c.late_section_title || ('Dopisane po ' + runTime + ' (wczoraj)')) + '</h3>' +
+        renderDigestTopics(c.late_topics) +
+      '</section>';
+    }
+    body.innerHTML = html || '<div class="text-sm text-zinc-500">Brak zdań w skrócie.</div>';
+  }
+  async function loadDigest(dateIso, opts) {
+    const quiet = opts && opts.quiet;
+    try {
+      const q = dateIso ? ('?date=' + encodeURIComponent(dateIso)) : '';
+      const r = await api('/api/digest' + q);
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Błąd');
+      digestState.payload = d;
+      if (!dateIso && d.digest) digestState.date = d.digest.digest_date;
+      else if (dateIso) digestState.date = dateIso;
+      else if (d.requested_date) digestState.date = d.requested_date;
+      else if (d.config && d.config.today) digestState.date = d.config.today;
+      renderDigest();
+      const st = d.digest_active_state;
+      if (st === 'queued' || st === 'running') startDigestPoll();
+      else stopDigestPoll();
+    } catch (e) {
+      if (!quiet) toast(e.message || 'Błąd skrótu', 'err');
+      el('digestBody').innerHTML = '<div class="text-sm text-red-300">Błąd: ' + esc(e.message || '') + '</div>';
+    }
+  }
+  async function openDigestSegment(segmentId, videoId) {
+    state.jaga = true;
+    state.video_id = videoId || '';
+    state.channel = '';
+    state.q = '';
+    if (videoId) {
+      el('segVideoFilter').classList.remove('hidden');
+      el('segVideoFilterLabel').textContent = videoId;
+    } else {
+      el('segVideoFilter').classList.add('hidden');
+    }
+    renderToggle();
+    state.tab = 'segments';
+    el('tabStreams').classList.add('hidden');
+    el('tabDigest').classList.add('hidden');
+    el('tabSegments').classList.remove('hidden');
+    document.querySelectorAll('#mainTabs .tab-btn').forEach((b) => {
+      const on = b.dataset.tab === 'segments';
+      b.className = 'tab-btn px-3 py-1.5 rounded-lg ' + (on ? 'bg-zinc-800 text-jaga-yellow' : 'text-zinc-400 hover:text-zinc-200');
+    });
+    stopDigestPoll();
+    stopJobsPoll();
+    loadMeta();
+    await loadSegments(false);
+    const sid = Number(segmentId);
+    let found = state.items.find((x) => x.segment_id === sid);
+    while (!found && el('more') && !el('more').classList.contains('hidden')) {
+      await loadSegments(true);
+      found = state.items.find((x) => x.segment_id === sid);
+    }
+    if (found) selectSegment(found);
+    else toast('Nie znaleziono segmentu #' + segmentId, 'err');
+  }
 
   async function loadMeta() {
     try {
@@ -4051,6 +4528,61 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
   });
   el('drawerClose').addEventListener('click', closeDrawer);
   el('drawerBg').addEventListener('click', closeDrawer);
+  el('digestPrev').addEventListener('click', () => {
+    const d = el('digestPrev').dataset.date;
+    if (d) loadDigest(d);
+  });
+  el('digestNext').addEventListener('click', () => {
+    const d = el('digestNext').dataset.date;
+    if (d) loadDigest(d);
+  });
+  el('digestCopy').addEventListener('click', async () => {
+    const text = digestPlainText(digestState.payload);
+    if (!text) { toast('Brak skrótu do skopiowania', 'err'); return; }
+    try {
+      await navigator.clipboard.writeText(text);
+      toast('Skrót skopiowany');
+    } catch (_) {
+      toast('Nie udało się skopiować', 'err');
+    }
+  });
+  el('digestGenerate').addEventListener('click', async () => {
+    const dateIso = digestState.date || (digestState.payload && digestState.payload.config && digestState.payload.config.today);
+    if (!dateIso) return;
+    el('digestGenerate').disabled = true;
+    el('digestGenerate').textContent = 'W kolejce…';
+    try {
+      const r = await api('/api/workflow/build-digest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ date: dateIso, force: true }),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Błąd kolejki');
+      toast(d.message || 'Skrót w kolejce');
+      startDigestPoll();
+      await loadDigest(dateIso);
+    } catch (e) {
+      toast(e.message || 'Błąd', 'err');
+      el('digestGenerate').disabled = false;
+      el('digestGenerate').textContent = 'Wygeneruj teraz';
+    }
+  });
+  el('digestBody').addEventListener('click', (e) => {
+    if (e.target.closest('[data-digest-yt]')) return;
+    const goto = e.target.closest('[data-digest-goto]');
+    if (goto && goto.dataset.digestGoto) {
+      loadDigest(goto.dataset.digestGoto);
+      return;
+    }
+    const btn = e.target.closest('[data-digest-seg]');
+    if (!btn) return;
+    openDigestSegment(btn.dataset.digestSeg, btn.dataset.digestVid || '');
+  });
+  el('digestBanner').addEventListener('click', (e) => {
+    const goto = e.target.closest('[data-digest-goto]');
+    if (goto && goto.dataset.digestGoto) loadDigest(goto.dataset.digestGoto);
+  });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { closeModal(); closeDrawer(); }
     if (e.key === '/' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) {

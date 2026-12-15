@@ -1,0 +1,11 @@
+[Unit]
+Description=Jaga daily digest timer (time from config/digest.yaml run_time)
+
+[Timer]
+# Europe/Warsaw — keep in sync with config/digest.yaml → run_time
+OnCalendar=*-*-* 23:00:00 Europe/Warsaw
+Persistent=true
+Unit=jaga-digest.service
+
+[Install]
+WantedBy=timers.target

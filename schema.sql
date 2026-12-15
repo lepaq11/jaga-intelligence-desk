@@ -235,3 +235,15 @@ ON segment_cleanups(status);
 
 CREATE INDEX IF NOT EXISTS idx_segment_cleanups_hash
 ON segment_cleanups(input_hash, prompt_version);
+
+-- Daily digest „Co mówiono o Jadze”
+CREATE TABLE IF NOT EXISTS digests (
+    digest_date     TEXT PRIMARY KEY,
+    status          TEXT NOT NULL,
+    materials_count INTEGER NOT NULL DEFAULT 0,
+    content_json    TEXT,
+    model           TEXT,
+    created_at      TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_digests_created_at ON digests(created_at);

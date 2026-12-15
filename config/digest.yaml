@@ -1,0 +1,12 @@
+# Daily digest „Co mówiono o Jadze” (Europe/Warsaw).
+# Hours here drive systemd timers and panel copy — do not hardcode elsewhere.
+
+min_materials: 3
+run_time: "23:00"
+scan_times:
+  - "20:00"
+  - "22:00"
+timezone: Europe/Warsaw
+max_topics: 6
+max_title_words: 6
+snippet_radius: 200
