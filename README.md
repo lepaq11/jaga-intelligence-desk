@@ -471,8 +471,9 @@ systemctl list-timers 'jaga-*'
 ### 7d. Klip pionowy 9:16 z napisami (panel Mikrus)
 
 Obok „Wytnij i pobierz MP4” jest **Pionowy z napisami**: ta sama kolejka ciężkich zadań
-(yt-dlp `--download-sections` + ffmpeg), wyjście **720×1280** z rozmytym tłem, paskiem
-(kanał · data + tytuł) i stopką, oraz wypalonymi napisami ASS.
+(yt-dlp `--download-sections` + ffmpeg), wyjście **720×1280** z rozmytym tłem.
+Plakietka (kanał · data), tytuł i stopka oraz timed napisy są w **jednym pliku ASS**
+(libass; bez `drawtext` — unikamy problemów z `: " %` i łamaniem linii).
 
 - Konfiguracja: [`config/clips.yaml`](config/clips.yaml) (rozdzielczość, CRF, preset, font,
   limity napisów, `max_vertical_seconds: 90`).

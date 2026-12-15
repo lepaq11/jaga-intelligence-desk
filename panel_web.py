@@ -1608,9 +1608,9 @@ def _render_vertical_from_cut(
     """Take landscape cut MP4 → 9:16 with overlays+ASS. Returns (out_path, filename) or error."""
     if str(SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPTS_DIR))
-    from caption_align import render_ass
     from vertical_clip import (
         build_ffmpeg_vertical_cmd,
+        build_vertical_ass,
         dicts_to_captions,
         load_clips_config,
         resolve_font_file,
@@ -1640,19 +1640,19 @@ def _render_vertical_from_cut(
     badge = " · ".join(p for p in (channel, date_label) if p) or "JagaUpdates"
     title = (job.get("banner_title") or job.get("title_hint") or "Jagiellonia").strip()
     footer = f"źródło: {channel or 'YouTube'} · YouTube"
+    duration = max(
+        0.05,
+        float(job["end_seconds"]) - float(job["start_seconds"]),
+    )
 
     ass_path = os.path.join(tmpdir, "captions.ass")
-    ass_body = render_ass(
+    ass_body = build_vertical_ass(
         captions,
-        width=int(cfg["width"]),
-        height=int(cfg["height"]),
-        font_name=str(cfg.get("font_name") or "DejaVu Sans"),
-        font_size=int(cfg.get("caption_font_size") or 48),
-        margin_v=int(cfg.get("caption_margin_v") or 220),
-        outline=int(cfg.get("caption_outline") or 4),
-        primary_color=str(cfg.get("caption_primary_color") or "&H00FFFFFF"),
-        outline_color=str(cfg.get("caption_outline_color") or "&H00000000"),
-        highlight_color=str(cfg.get("caption_highlight_color") or "&H0000FFFF"),
+        cfg=cfg,
+        duration=duration,
+        badge=badge,
+        title=title,
+        footer=footer,
         highlight_terms=_load_highlight_terms(),
         find_spans=find_term_spans,
     )
@@ -1664,9 +1664,6 @@ def _render_vertical_from_cut(
         input_path=cut_path,
         output_path=out_path,
         cfg=cfg,
-        badge=badge,
-        title=title,
-        footer=footer,
         ass_path=ass_path,
     )
     try:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build 9:16 vertical clips with overlays + burned-in ASS captions."""
+"""Build 9:16 vertical clips with ASS overlays + burned-in captions."""
 
 from __future__ import annotations
 
@@ -10,7 +10,12 @@ from typing import Any
 
 import yaml
 
-from caption_align import CaptionLine
+from caption_align import (  # noqa: F401
+    CaptionLine,
+    _ass_escape,
+    _ass_time,
+    highlight_ass_text,
+)
 from common import CONFIG_DIR, PROJECT_ROOT
 
 CLIPS_CONFIG_PATH = CONFIG_DIR / "clips.yaml"
@@ -30,16 +35,23 @@ _DEFAULTS: dict[str, Any] = {
     "caption_min_seconds": 1.0,
     "caption_max_seconds": 4.0,
     "caption_font_size": 48,
-    "caption_margin_v": 220,
+    "caption_margin_v": 200,
     "caption_outline": 4,
     "caption_primary_color": "&H00FFFFFF",
     "caption_outline_color": "&H00000000",
     "caption_highlight_color": "&H0000FFFF",
     "caption_match_threshold": 0.70,
-    "banner_font_size": 28,
+    "badge_font_size": 28,
+    "badge_margin_v": 40,
     "title_font_size": 36,
+    "title_min_font_size": 24,
+    "title_margin_v": 78,
+    "title_max_lines": 3,
+    "title_outline": 3,
     "footer_font_size": 24,
-    "overlay_margin": 36,
+    "footer_margin_v": 36,
+    "overlay_margin_l": 40,
+    "overlay_margin_r": 40,
     "blur_sigma": 25,
 }
 
@@ -60,7 +72,6 @@ def resolve_font_file(cfg: dict[str, Any], *, bold: bool = False) -> str:
     candidate = Path(str(cfg.get(key) or ""))
     if candidate.is_file():
         return str(candidate)
-    # Fallbacks
     for p in (
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else None,
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -72,94 +83,190 @@ def resolve_font_file(cfg: dict[str, Any], *, bold: bool = False) -> str:
     return str(candidate) if candidate else "DejaVu Sans"
 
 
-def wrap_title(title: str, *, max_chars: int = 34, max_lines: int = 2) -> str:
+def _max_chars_for_font(cfg: dict[str, Any], font_size: int) -> int:
+    """Rough chars-per-line for PlayRes width minus side margins."""
+    width = int(cfg.get("width") or 720)
+    ml = int(cfg.get("overlay_margin_l") or 40)
+    mr = int(cfg.get("overlay_margin_r") or 40)
+    usable = max(80, width - ml - mr)
+    # ~0.55em average glyph width for bold sans
+    return max(12, int(usable / max(8.0, float(font_size) * 0.55)))
+
+
+def wrap_title_lines(
+    title: str,
+    *,
+    max_chars: int,
+    max_lines: int = 3,
+) -> list[str]:
+    """Word-wrap title; at most ``max_lines`` (last line may end with …)."""
     words = (title or "").split()
     if not words:
-        return ""
+        return []
     lines: list[str] = []
     cur: list[str] = []
     length = 0
-    for w in words:
+    i = 0
+    while i < len(words):
+        w = words[i]
         add = len(w) + (1 if cur else 0)
-        if cur and length + add > max_chars and len(lines) + 1 < max_lines:
+        if cur and length + add > max_chars:
             lines.append(" ".join(cur))
-            cur = [w]
-            length = len(w)
-        elif cur and length + add > max_chars and len(lines) + 1 >= max_lines:
-            cur.append(w)
-            length += add
-        else:
-            cur.append(w)
-            length += add
+            cur = []
+            length = 0
+            if len(lines) >= max_lines:
+                rest = " ".join(words[i:])
+                budget = max(1, max_chars - 1)
+                if len(rest) > budget:
+                    rest = rest[:budget].rstrip(" .,;:") + "…"
+                lines[-1] = rest
+                return lines[:max_lines]
+            continue
+        cur.append(w)
+        length += add
+        i += 1
     if cur:
-        lines.append(" ".join(cur))
-    return "\n".join(lines[:max_lines])
+        if len(lines) >= max_lines:
+            rest = " ".join(cur)
+            budget = max(1, max_chars - 1)
+            if len(rest) > budget:
+                rest = rest[:budget].rstrip(" .,;:") + "…"
+            lines[-1] = rest
+        else:
+            lines.append(" ".join(cur))
+    return lines[:max_lines]
 
 
-def _escape_drawtext(text: str) -> str:
-    # ffmpeg drawtext: escape \, :, ', %
-    t = (text or "").replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
-    t = t.replace("%", "%%").replace("\n", "\\n")
-    return t
+def fit_title_for_ass(title: str, cfg: dict[str, Any]) -> tuple[str, int]:
+    """Return (ASS text with \\N, font_size). Shrink font or truncate to ≤ max_lines."""
+    max_lines = int(cfg.get("title_max_lines") or 3)
+    base = int(cfg.get("title_font_size") or 36)
+    min_size = int(cfg.get("title_min_font_size") or 24)
+    if min_size > base:
+        min_size = base
+
+    raw = (title or "").strip()
+    if not raw:
+        return "", base
+
+    chosen_lines: list[str] = []
+    chosen_size = min_size
+    for size in range(base, min_size - 1, -2):
+        max_chars = _max_chars_for_font(cfg, size)
+        lines = wrap_title_lines(raw, max_chars=max_chars, max_lines=max_lines)
+        chosen_lines, chosen_size = lines, size
+        if "…" not in "".join(lines) and len(lines) <= max_lines:
+            return "\\N".join(lines), size
+    return "\\N".join(chosen_lines), chosen_size
+
+
+def build_vertical_ass(
+    captions: list[CaptionLine],
+    *,
+    cfg: dict[str, Any],
+    duration: float,
+    badge: str,
+    title: str,
+    footer: str,
+    highlight_terms: list[str] | None = None,
+    find_spans=None,
+) -> str:
+    """Full ASS: Badge + Title + Footer (0..duration) + timed captions."""
+    width = int(cfg.get("width") or 720)
+    height = int(cfg.get("height") or 1280)
+    font_name = str(cfg.get("font_name") or "DejaVu Sans")
+    primary = str(cfg.get("caption_primary_color") or "&H00FFFFFF")
+    outline_c = str(cfg.get("caption_outline_color") or "&H00000000")
+    highlight = str(cfg.get("caption_highlight_color") or "&H0000FFFF")
+    ml = int(cfg.get("overlay_margin_l") or 40)
+    mr = int(cfg.get("overlay_margin_r") or 40)
+    dur = max(0.05, float(duration))
+
+    title_body, title_size = fit_title_for_ass(title, cfg)
+    badge_size = int(cfg.get("badge_font_size") or 28)
+    footer_size = int(cfg.get("footer_font_size") or 24)
+    cap_size = int(cfg.get("caption_font_size") or 48)
+    badge_mv = int(cfg.get("badge_margin_v") or 40)
+    title_mv = int(cfg.get("title_margin_v") or 78)
+    footer_mv = int(cfg.get("footer_margin_v") or 36)
+    cap_mv = int(cfg.get("caption_margin_v") or 200)
+    title_outline = int(cfg.get("title_outline") or 3)
+    cap_outline = int(cfg.get("caption_outline") or 4)
+
+    # WrapStyle 0 = smart wrapping (libass); we still pre-wrap title to ≤3 lines.
+    header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {width}
+PlayResY: {height}
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Badge,{font_name},{badge_size},{primary}&,{primary}&,{outline_c}&,{outline_c}&,-1,0,0,0,100,100,0,0,1,2,0,8,{ml},{mr},{badge_mv},1
+Style: Title,{font_name},{title_size},{primary}&,{primary}&,{outline_c}&,{outline_c}&,-1,0,0,0,100,100,0,0,1,{title_outline},0,8,{ml},{mr},{title_mv},1
+Style: Footer,{font_name},{footer_size},{primary}&,{primary}&,{outline_c}&,{outline_c}&,0,0,0,0,100,100,0,0,1,2,0,2,{ml},{mr},{footer_mv},1
+Style: Caption,{font_name},{cap_size},{primary}&,{primary}&,{outline_c}&,{outline_c}&,-1,0,0,0,100,100,0,0,1,{cap_outline},0,2,{ml},{mr},{cap_mv},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    end_t = _ass_time(dur)
+    events: list[str] = []
+    if badge and str(badge).strip():
+        events.append(
+            f"Dialogue: 0,0:00:00.00,{end_t},Badge,,0,0,0,,{_ass_escape(str(badge).strip())}"
+        )
+    if title_body:
+        # title_body already uses \N; escape braces/backslashes per line
+        parts = title_body.split("\\N")
+        escaped = "\\N".join(_ass_escape(p) for p in parts)
+        events.append(f"Dialogue: 0,0:00:00.00,{end_t},Title,,0,0,0,,{escaped}")
+    if footer and str(footer).strip():
+        events.append(
+            f"Dialogue: 0,0:00:00.00,{end_t},Footer,,0,0,0,,{_ass_escape(str(footer).strip())}"
+        )
+
+    terms = highlight_terms or []
+    for cap in captions:
+        body = highlight_ass_text(
+            cap.text,
+            terms,
+            highlight_color=highlight,
+            primary_color=primary,
+            find_spans=find_spans,
+        )
+        events.append(
+            f"Dialogue: 0,{_ass_time(cap.start)},{_ass_time(cap.end)},Caption,,0,0,0,,{body}"
+        )
+
+    return header + "\n".join(events) + "\n"
 
 
 def build_vertical_filter_complex(
     cfg: dict[str, Any],
     *,
-    badge: str,
-    title: str,
-    footer: str,
-    ass_path: str | None,
+    ass_path: str,
 ) -> str:
-    """One-pass filter: blurred 9:16 bg + centered 16:9 + overlays (+ optional ass)."""
+    """Blurred 9:16 background + centered 16:9 + single ass filter (no drawtext)."""
     w = int(cfg["width"])
     h = int(cfg["height"])
     sigma = float(cfg.get("blur_sigma") or 25)
-    margin = int(cfg.get("overlay_margin") or 36)
     font = resolve_font_file(cfg, bold=True)
-    font_reg = resolve_font_file(cfg, bold=False)
-    badge_size = int(cfg.get("banner_font_size") or 28)
-    title_size = int(cfg.get("title_font_size") or 36)
-    footer_size = int(cfg.get("footer_font_size") or 24)
-
-    title_wrapped = wrap_title(title)
-    # Position: badge near top, title below, footer near bottom
-    badge_y = margin
-    title_y = margin + badge_size + 12
-    footer_y = h - margin - footer_size
-
-    parts = [
-        f"[0:v]split=2[bg][fg]",
-        (
-            f"[bg]scale={w}:{h}:force_original_aspect_ratio=increase,"
-            f"crop={w}:{h},gblur=sigma={sigma}[bg2]"
-        ),
-        f"[fg]scale={w}:-2[fg2]",
-        f"[bg2][fg2]overlay=(W-w)/2:(H-h)/2[base]",
-        (
-            f"[base]drawtext=fontfile={font}:fontsize={badge_size}:fontcolor=white:"
-            f"borderw=2:bordercolor=black@0.85:x=(w-text_w)/2:y={badge_y}:"
-            f"text='{_escape_drawtext(badge)}'[b1]"
-        ),
-        (
-            f"[b1]drawtext=fontfile={font}:fontsize={title_size}:fontcolor=white:"
-            f"borderw=3:bordercolor=black@0.9:x=(w-text_w)/2:y={title_y}:"
-            f"line_spacing=6:text='{_escape_drawtext(title_wrapped)}'[b2]"
-        ),
-        (
-            f"[b2]drawtext=fontfile={font_reg}:fontsize={footer_size}:fontcolor=white@0.9:"
-            f"borderw=2:bordercolor=black@0.8:x=(w-text_w)/2:y={footer_y}:"
-            f"text='{_escape_drawtext(footer)}'[over]"
-        ),
-    ]
-    if ass_path:
-        # Escape path for filtergraph
-        ass_esc = ass_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-        fontsdir = str(Path(font).parent).replace("\\", "/").replace(":", "\\:")
-        parts.append(f"[over]ass={ass_esc}:fontsdir={fontsdir}[vout]")
-    else:
-        parts.append("[over]null[vout]")
-    return ";".join(parts)
+    ass_esc = ass_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+    fontsdir = str(Path(font).parent).replace("\\", "/").replace(":", "\\:")
+    return ";".join(
+        [
+            "[0:v]split=2[bg][fg]",
+            (
+                f"[bg]scale={w}:{h}:force_original_aspect_ratio=increase,"
+                f"crop={w}:{h},gblur=sigma={sigma}[bg2]"
+            ),
+            f"[fg]scale={w}:-2[fg2]",
+            "[bg2][fg2]overlay=(W-w)/2:(H-h)/2[base]",
+            f"[base]ass={ass_esc}:fontsdir={fontsdir}[vout]",
+        ]
+    )
 
 
 def build_ffmpeg_vertical_cmd(
@@ -168,14 +275,9 @@ def build_ffmpeg_vertical_cmd(
     input_path: str,
     output_path: str,
     cfg: dict[str, Any],
-    badge: str,
-    title: str,
-    footer: str,
-    ass_path: str | None,
+    ass_path: str,
 ) -> list[str]:
-    fc = build_vertical_filter_complex(
-        cfg, badge=badge, title=title, footer=footer, ass_path=ass_path
-    )
+    fc = build_vertical_filter_complex(cfg, ass_path=ass_path)
     preset = str(cfg.get("video_preset") or "veryfast")
     crf = int(cfg.get("crf") or 23)
     audio_br = str(cfg.get("audio_bitrate") or "128k")
@@ -234,3 +336,8 @@ def which_ffmpeg() -> str | None:
 
 def project_clips_config_path() -> Path:
     return PROJECT_ROOT / "config" / "clips.yaml"
+
+
+# Re-export for callers that previously used wrap_title
+def wrap_title(title: str, *, max_chars: int = 34, max_lines: int = 3) -> str:
+    return "\\N".join(wrap_title_lines(title, max_chars=max_chars, max_lines=max_lines))
