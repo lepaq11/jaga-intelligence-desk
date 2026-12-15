@@ -15,6 +15,7 @@ import sys
 from datetime import datetime, timezone
 from typing import Any
 
+from ai_config import load_gemini_model
 from common import CONFIG_DIR, connect_db, resolve_db_path, setup_logging
 from people_config import (
     claim_assigns_former_jaga_role,
@@ -41,7 +42,7 @@ GEMINI_API_KEY_MISSING_MSG = (
 DEFAULT_LIMIT = 5
 DEFAULT_MIN_SCORE = 5
 GUI_PER_VIDEO_MIN_SCORE = 2
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = load_gemini_model()
 DEFAULT_GEMINI_TEMPERATURE = 0.2
 MAX_CLAIMS_PER_SEGMENT = 2
 MAX_QUOTE_CHARS = 1200

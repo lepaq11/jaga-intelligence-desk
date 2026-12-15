@@ -11,6 +11,7 @@ import sys
 from datetime import datetime, timezone
 from typing import Any
 
+from ai_config import load_gemini_model
 from common import CONFIG_DIR, connect_db, setup_logging
 
 PROMPT_TEMPLATE_PATH = CONFIG_DIR / "prompts" / "article_draft.md"
@@ -20,7 +21,7 @@ logger = setup_logging("create_article_draft")
 GEMINI_API_KEY_MISSING_MSG = (
     "GEMINI_API_KEY is not set. Export it before using --provider gemini."
 )
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = load_gemini_model()
 DEFAULT_GEMINI_TEMPERATURE = 0.3
 DUPLICATE_MESSAGE = "Draft with the same claim set/title/angle already exists."
 

@@ -1,0 +1,4 @@
+# Shared Gemini settings (single source of truth for model name).
+# Override per-run via CLI --model where available.
+
+gemini_model: gemini-3.5-flash-lite

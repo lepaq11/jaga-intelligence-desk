@@ -741,6 +741,9 @@ def api_segments(
                    sc.cleaned_text AS cleaned_text,
                    sc.status AS cleanup_status,
                    sc.summary_status AS summary_status,
+                   sc.summary_reason AS summary_reason,
+                   sc.reason AS cleanup_reason,
+                   sc.attempts AS cleanup_attempts,
                    sc.corrections_json AS corrections_json,
                    sc.key_sentences_json AS key_sentences_json
             FROM transcript_segments s
@@ -754,7 +757,7 @@ def api_segments(
         ).fetchall()
     except sqlite3.Error as exc:
         # Older DBs without segment_cleanups: fall back without cleanup columns.
-        if "segment_cleanups" in str(exc):
+        if "segment_cleanups" in str(exc) or "cleanup_reason" in str(exc) or "no such column" in str(exc).lower():
             try:
                 rows = conn.execute(
                     f"""
@@ -793,12 +796,18 @@ def api_segments(
         cleaned_text = None
         cleanup_status = None
         summary_status = None
+        summary_reason = None
+        cleanup_reason = None
+        cleanup_attempts = None
         corrections: list[Any] = []
         key_sentences: list[str] = []
         try:
             cleaned_text = r["cleaned_text"]
             cleanup_status = r["cleanup_status"]
             summary_status = r["summary_status"]
+            summary_reason = r["summary_reason"]
+            cleanup_reason = r["cleanup_reason"]
+            cleanup_attempts = r["cleanup_attempts"]
             raw_corr = r["corrections_json"]
             raw_keys = r["key_sentences_json"]
             if raw_corr:
@@ -846,7 +855,10 @@ def api_segments(
                 "text": text,
                 "cleaned_text": cleaned_text,
                 "cleanup_status": cleanup_status,
+                "cleanup_reason": cleanup_reason,
+                "cleanup_attempts": cleanup_attempts,
                 "summary_status": summary_status,
+                "summary_reason": summary_reason,
                 "corrections": corrections,
                 "key_sentences": key_sentences,
                 "word_count": r["word_count"],
@@ -2514,9 +2526,6 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
               <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
               Kopiuj cytat + link
             </button>
-            <button id="btnCopyOrig" class="hidden text-xs inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 hover:bg-zinc-800 px-2.5 py-1.5" title="Skopiuj oryginalną transkrypcję">
-              Oryginał
-            </button>
           </div>
         </div>
         <p id="iText" class="text-sm leading-relaxed text-zinc-200 whitespace-pre-wrap max-h-64 overflow-y-auto"></p>
@@ -2525,6 +2534,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
           <div class="mt-2 space-y-2">
             <div id="iTerms" class="flex flex-wrap gap-1.5"></div>
             <p id="iReason" class="hidden text-xs text-zinc-400 whitespace-pre-wrap"></p>
+            <p id="iCleanupReason" class="hidden text-xs text-zinc-400 whitespace-pre-wrap font-mono"></p>
             <div id="iCorrectionsWrap" class="hidden">
               <div class="text-[11px] uppercase tracking-wide text-zinc-500 mb-1">Poprawki nazw</div>
               <ul id="iCorrections" class="text-xs text-zinc-300 space-y-0.5 font-mono"></ul>
@@ -3263,6 +3273,9 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     const cleaned = (s.cleaned_text && s.cleanup_status === 'ok')
       ? '<span class="rounded-md border border-jaga-yellow/30 bg-jaga-yellow/10 text-yellow-100 px-1.5 py-0.5 text-[11px]">✦ oczyszczony AI</span>'
       : '';
+    const cleanupFail = (s.cleanup_status === 'error' || s.cleanup_status === 'failed_validation')
+      ? '<span class="rounded-md border border-zinc-700 bg-zinc-900/80 text-zinc-500 px-1.5 py-0.5 text-[11px]" title="' + esc(s.cleanup_reason || s.cleanup_status) + '">AI: nie oczyszczono</span>'
+      : '';
     const active = state.selected && state.selected.segment_id === s.segment_id ? 'active' : '';
     const dim = s.is_archive ? 'opacity-70' : '';
     const range = s.time_range_label || fmtRangeLabel(s.start_seconds, s.end_seconds);
@@ -3272,7 +3285,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
         channelBadge(s.channel_name) +
         '<span class="text-zinc-400">' + esc(dateLabel(s)) + '</span>' +
         '<span class="font-mono rounded-md bg-zinc-800/80 text-zinc-200 px-2 py-0.5">' + esc(range) + '</span>' +
-        rel + jaga + cleaned + chip +
+        rel + jaga + cleaned + cleanupFail + chip +
       '</div>' +
       '<div class="mt-1.5 text-[13px] text-zinc-400 truncate flex items-center gap-2">' + archiveBadge(s.is_archive) + '<span class="truncate">' + esc(s.title) + '</span></div>' +
       '<div class="mt-2 text-sm leading-relaxed text-zinc-200 clamp4 space-y-0.5">' + body + '</div>' +
@@ -3325,7 +3338,6 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     el('iText').innerHTML = highlightTerms(displayTextForSegment(s, preferCleaned), hitTerms);
     el('iCleanBadge').classList.toggle('hidden', !hasClean);
     el('iTextMode').classList.toggle('hidden', !hasClean);
-    el('btnCopyOrig').classList.toggle('hidden', !hasClean);
     if (hasClean) {
       el('iTextMode').querySelectorAll('[data-text-mode]').forEach((b) => {
         const on = b.dataset.textMode === (preferCleaned ? 'cleaned' : 'original');
@@ -3360,6 +3372,26 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     } else {
       corrWrap.classList.add('hidden');
       corrList.innerHTML = '';
+    }
+    const cuEl = el('iCleanupReason');
+    const cuParts = [];
+    if (s.cleanup_status && s.cleanup_status !== 'ok') {
+      cuParts.push('Cleanup: ' + s.cleanup_status + (s.cleanup_reason ? (' — ' + s.cleanup_reason) : ''));
+    } else if (s.cleanup_reason && String(s.cleanup_reason).indexOf('summary:') >= 0) {
+      cuParts.push('Cleanup: ' + s.cleanup_reason);
+    }
+    if (s.summary_status === 'failed_validation') {
+      cuParts.push('Skrót: failed_validation' + (s.summary_reason ? (' — ' + s.summary_reason) : ''));
+    }
+    if (s.cleanup_attempts != null && Number(s.cleanup_attempts) > 0 && s.cleanup_status && s.cleanup_status !== 'ok') {
+      cuParts.push('Próby: ' + s.cleanup_attempts);
+    }
+    if (cuParts.length) {
+      cuEl.textContent = cuParts.join('\n');
+      cuEl.classList.remove('hidden');
+    } else {
+      cuEl.textContent = '';
+      cuEl.classList.add('hidden');
     }
   }
   function selectSegment(s) {
@@ -3724,10 +3756,6 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       body = s.text || '';
     }
     await copyText(buildQuotePayload(body, { edited }), 'Skopiowano cytat + link.');
-  });
-  el('btnCopyOrig').addEventListener('click', async () => {
-    const s = state.selected; if (!s) return;
-    await copyText(buildQuotePayload(s.text || '', { edited: false }), 'Skopiowano oryginał + link.');
   });
   el('iTextMode').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-text-mode]');

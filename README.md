@@ -397,15 +397,16 @@ Po segmentacji panel może wywołać `scripts/clean_segments.py`, które redaguj
 transkrypcję (interpunkcja, oczywiste błędy ASR, skrót „Najważniejsze”) **bez
 zmiany oryginału** w `transcript_segments`.
 
-- Kwalifikacja: segment musi mieć ≥ `min_mentions` (domyślnie **2**) wystąpień
-  terminów z `config/watch_terms.yaml` + etykiet z `config/people.yaml`
-  (fold + granica słowa — ta sama logika co podświetlanie w panelu).
-- Konfiguracja: [`config/cleanup.yaml`](config/cleanup.yaml) (`enabled`, `model`,
-  `max_segments_per_stream`, `prompt_version`). Prompt: `config/prompts/clean_segment.md`.
-- Wynik w tabeli `segment_cleanups` (`cleaned_text`, `corrections_json`,
-  `key_sentences_json`, `status` / `summary_status`). Walidacja w kodzie odrzuca
-  zbyt krótki/długi tekst, zgubione mocne terminy Jagi, wymyślone nazwiska i
-  skróty nieobecne w `cleaned_text`.
+- Kwalifikacja: tylko `is_jaga_related=1`, ≥ `min_mentions` (domyślnie **2**)
+  niednachodzących wzmianek (`watch_terms` + osoby `current`; longest-match).
+- Konfiguracja: [`config/cleanup.yaml`](config/cleanup.yaml) (`enabled`,
+  `max_segments_per_stream`, `prompt_version`, `requests_per_minute`, `max_retries`).
+  Model: [`config/ai.yaml`](config/ai.yaml) (`gemini_model`). Prompt: `config/prompts/clean_segment.md`.
+- Wynik w `segment_cleanups` (`cleaned_text`, `corrections_json`, `key_sentences_json`,
+  `status` / `summary_status`, **`reason`**, **`attempts`**). Przy `error`/`failed_validation`
+  panel pokazuje znacznik z tooltipem powodu.
+- Limity darmowego planu: odstęp wg `requests_per_minute`, retry 429/503 (do `max_retries`);
+  dzienny limit → `daily_quota` i przerwanie streamu; 404 modelu → czytelny komunikat.
 - **Koszt:** liczba wywołań Gemini ≈ liczba kwalifikujących się segmentów
   (cap: `max_segments_per_stream`). Brak `GEMINI_API_KEY` → krok `skipped`, stream
   nie jest błędem.
