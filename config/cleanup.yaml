@@ -1,9 +1,11 @@
 # AI cleanup of transcript segments (Gemini).
 # Only segments with enough keyword mentions are sent to the model.
+# Model name: config/ai.yaml (gemini_model) — do not hardcode in scripts.
 
 enabled: true
 min_mentions: 2
-model: gemini-3.5-flash-lite
 temperature: 0.2
 max_segments_per_stream: 40
-prompt_version: "1"
+prompt_version: "2"
+requests_per_minute: 8
+max_retries: 3

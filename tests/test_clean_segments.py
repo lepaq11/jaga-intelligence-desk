@@ -17,14 +17,17 @@ sys.path.insert(0, str(ROOT))
 
 from common import DB_PATH_ENV, create_test_database  # noqa: E402
 from clean_segments import (  # noqa: E402
+    GeminiAPIError,
     clean_segments_for_video,
     count_keyword_mentions,
+    dedupe_rolling_captions,
     ensure_segment_cleanups_table,
     filter_key_sentences,
     input_hash_for_text,
     process_segment_cleanup,
     segment_qualifies,
     select_cleanup_candidates,
+    should_skip_existing,
     upsert_cleanup,
     validate_cleanup_result,
 )
@@ -38,6 +41,25 @@ class FakeProvider:
     def generate(self, prompt: str) -> str:
         self.calls += 1
         return json.dumps(self.payload, ensure_ascii=False)
+
+
+class SequenceProvider:
+    """Raise listed errors, then return payload."""
+
+    def __init__(self, errors: list[BaseException], payload: dict):
+        self.errors = list(errors)
+        self.payload = payload
+        self.calls = 0
+
+    def generate(self, prompt: str) -> str:
+        self.calls += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        return json.dumps(self.payload, ensure_ascii=False)
+
+
+def _noop_sleep(_seconds: float) -> None:
+    return None
 
 
 def _seed_video_with_segments(
@@ -445,3 +467,230 @@ def test_api_segments_returns_cleaned_text(tmp_db, monkeypatch):
         assert item.get("cleaned_text")
         assert item.get("cleanup_status") == "ok"
         assert item.get("key_sentences")
+
+
+def test_dedupe_rolling_jagiellonia_twice():
+    assert (
+        dedupe_rolling_captions("Jagiellonia Jagiellonia punktuje")
+        == "Jagiellonia punktuje"
+    )
+
+
+def test_retry_429_then_success(monkeypatch):
+    original = (
+        "Jagiellonia w Białymstoku gra jutro. Transfer to tylko plotka według komentatorów."
+    )
+    cleaned = original
+    provider = SequenceProvider(
+        [
+            GeminiAPIError("429 RESOURCE_EXHAUSTED", retryable=True, retry_after=0.01),
+            GeminiAPIError("429 RESOURCE_EXHAUSTED", retryable=True, retry_after=0.01),
+        ],
+        {
+            "cleaned_text": cleaned,
+            "corrections": [],
+            "key_sentences": ["Jagiellonia w Białymstoku gra jutro."],
+        },
+    )
+    result = process_segment_cleanup(
+        original_text=original,
+        provider=provider,
+        model="fake",
+        prompt_version="2",
+        max_retries=3,
+        sleep_fn=_noop_sleep,
+    )
+    assert result["status"] == "ok"
+    assert result["attempts"] == 3
+    assert provider.calls == 3
+
+
+def test_daily_quota_aborts_remaining(monkeypatch):
+    db = create_test_database()
+    monkeypatch.setenv(DB_PATH_ENV, str(db))
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    ensure_segment_cleanups_table(conn)
+    texts = [
+        "Jagiellonia Jaga Białystok transfer jeden",
+        "Jagiellonia Jaga Białystok transfer dwa",
+        "Jagiellonia Jaga Białystok transfer trzy",
+    ]
+    vid = _seed_video_with_segments(conn, texts, video_id="quota1")
+    provider = SequenceProvider(
+        [GeminiAPIError("daily_quota", daily_quota=True)],
+        {"cleaned_text": "x", "corrections": [], "key_sentences": []},
+    )
+    stats = clean_segments_for_video(
+        conn,
+        vid,
+        provider=provider,
+        sleep_fn=_noop_sleep,
+        config={
+            "enabled": True,
+            "min_mentions": 2,
+            "model": "fake",
+            "prompt_version": "2",
+            "max_segments_per_stream": 10,
+            "temperature": 0.2,
+            "requests_per_minute": 60,
+            "max_retries": 3,
+        },
+    )
+    assert stats["error"] >= 1
+    assert "daily_quota" in (stats.get("reasons") or {})
+    rows = conn.execute(
+        "SELECT status, reason FROM segment_cleanups ORDER BY segment_id"
+    ).fetchall()
+    assert len(rows) >= 2
+    assert all(r["reason"] == "daily_quota" for r in rows)
+    assert provider.calls == 1
+    conn.close()
+
+
+def test_model_404_aborts_with_message(monkeypatch):
+    db = create_test_database()
+    monkeypatch.setenv(DB_PATH_ENV, str(db))
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    ensure_segment_cleanups_table(conn)
+    text = "Jagiellonia w Białymstoku i kolejny transfer."
+    vid = _seed_video_with_segments(conn, [text], video_id="nf404")
+    provider = SequenceProvider(
+        [GeminiAPIError("404 NOT_FOUND model=gemini-x", model_not_found=True)],
+        {"cleaned_text": text, "corrections": [], "key_sentences": []},
+    )
+    stats = clean_segments_for_video(
+        conn,
+        vid,
+        provider=provider,
+        sleep_fn=_noop_sleep,
+        config={
+            "enabled": True,
+            "min_mentions": 2,
+            "model": "gemini-x",
+            "prompt_version": "2",
+            "max_segments_per_stream": 10,
+            "temperature": 0.2,
+            "requests_per_minute": 60,
+            "max_retries": 3,
+        },
+    )
+    assert stats["error"] >= 1
+    assert "niedostępny" in str(stats.get("warning") or stats.get("reason") or "")
+    conn.close()
+
+
+def test_error_retried_failed_validation_not(monkeypatch):
+    db = create_test_database()
+    monkeypatch.setenv(DB_PATH_ENV, str(db))
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    ensure_segment_cleanups_table(conn)
+    original = (
+        "Jagiellonia w Białymstoku. Kucharski mówił o budżecie i oknie transferowym."
+    )
+    vid = _seed_video_with_segments(conn, [original], video_id="retryerr")
+    sid = conn.execute("SELECT segment_id FROM transcript_segments LIMIT 1").fetchone()[0]
+    ih = input_hash_for_text(original)
+    upsert_cleanup(
+        conn,
+        segment_id=int(sid),
+        cleaned_text=None,
+        corrections=[],
+        key_sentences=[],
+        model="fake",
+        prompt_version="2",
+        input_hash=ih,
+        status="error",
+        summary_status=None,
+        reason="429 RESOURCE_EXHAUSTED",
+        attempts=1,
+    )
+    conn.commit()
+    assert should_skip_existing(
+        {"input_hash": ih, "prompt_version": "2", "status": "error"},
+        input_hash=ih,
+        prompt_version="2",
+        force=False,
+    ) is False
+    assert should_skip_existing(
+        {"input_hash": ih, "prompt_version": "2", "status": "failed_validation"},
+        input_hash=ih,
+        prompt_version="2",
+        force=False,
+    ) is True
+
+    provider = FakeProvider(
+        {
+            "cleaned_text": original,
+            "corrections": [],
+            "key_sentences": ["Jagiellonia w Białymstoku."],
+        }
+    )
+    stats = clean_segments_for_video(
+        conn,
+        vid,
+        provider=provider,
+        sleep_fn=_noop_sleep,
+        config={
+            "enabled": True,
+            "min_mentions": 2,
+            "model": "fake",
+            "prompt_version": "2",
+            "max_segments_per_stream": 10,
+            "temperature": 0.2,
+            "requests_per_minute": 60,
+            "max_retries": 3,
+        },
+    )
+    assert stats["ok"] >= 1
+    assert provider.calls >= 1
+    row = conn.execute(
+        "SELECT status, attempts FROM segment_cleanups WHERE segment_id = ?",
+        (sid,),
+    ).fetchone()
+    assert row["status"] == "ok"
+    assert int(row["attempts"]) >= 2  # previous 1 + new attempt(s)
+    conn.close()
+
+
+def test_validation_reasons_persisted(monkeypatch):
+    db = create_test_database()
+    monkeypatch.setenv(DB_PATH_ENV, str(db))
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    ensure_segment_cleanups_table(conn)
+    # Too short cleaned text relative to a long jaga segment
+    original = ("Jagiellonia Białystok transfer " * 15).strip()
+    vid = _seed_video_with_segments(conn, [original], video_id="valreason")
+    provider = FakeProvider(
+        {
+            "cleaned_text": "Jagiellonia",
+            "corrections": [],
+            "key_sentences": [],
+        }
+    )
+    stats = clean_segments_for_video(
+        conn,
+        vid,
+        provider=provider,
+        sleep_fn=_noop_sleep,
+        config={
+            "enabled": True,
+            "min_mentions": 2,
+            "model": "fake",
+            "prompt_version": "2",
+            "max_segments_per_stream": 10,
+            "temperature": 0.2,
+            "requests_per_minute": 60,
+            "max_retries": 1,
+        },
+    )
+    assert stats["failed_validation"] >= 1
+    row = conn.execute(
+        "SELECT status, reason FROM segment_cleanups LIMIT 1"
+    ).fetchone()
+    assert row["status"] == "failed_validation"
+    assert str(row["reason"]).startswith("too_short")
+    conn.close()

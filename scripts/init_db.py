@@ -137,7 +137,7 @@ def migrate_claims_columns(conn: sqlite3.Connection) -> None:
 
 
 def migrate_segment_cleanups_table(conn: sqlite3.Connection) -> None:
-    """Ensure segment_cleanups exists with key_sentences columns (idempotent)."""
+    """Ensure segment_cleanups exists with key_sentences/reason columns (idempotent)."""
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS segment_cleanups (
@@ -150,6 +150,9 @@ def migrate_segment_cleanups_table(conn: sqlite3.Connection) -> None:
             input_hash         TEXT,
             status             TEXT NOT NULL DEFAULT 'ok',
             summary_status     TEXT,
+            summary_reason     TEXT,
+            reason             TEXT,
+            attempts           INTEGER NOT NULL DEFAULT 0,
             created_at         TEXT NOT NULL,
             FOREIGN KEY (segment_id) REFERENCES transcript_segments(segment_id)
         );
@@ -159,14 +162,33 @@ def migrate_segment_cleanups_table(conn: sqlite3.Connection) -> None:
         ON segment_cleanups(input_hash, prompt_version);
         """
     )
-    columns = _table_columns(conn, "segment_cleanups")
-    if columns and "key_sentences_json" not in columns:
-        conn.execute("ALTER TABLE segment_cleanups ADD COLUMN key_sentences_json TEXT")
-        logger.info("Migration applied: added segment_cleanups.key_sentences_json")
-    columns = _table_columns(conn, "segment_cleanups")
-    if columns and "summary_status" not in columns:
-        conn.execute("ALTER TABLE segment_cleanups ADD COLUMN summary_status TEXT")
-        logger.info("Migration applied: added segment_cleanups.summary_status")
+    for col, ddl, label in (
+        (
+            "key_sentences_json",
+            "ALTER TABLE segment_cleanups ADD COLUMN key_sentences_json TEXT",
+            "key_sentences_json",
+        ),
+        (
+            "summary_status",
+            "ALTER TABLE segment_cleanups ADD COLUMN summary_status TEXT",
+            "summary_status",
+        ),
+        (
+            "summary_reason",
+            "ALTER TABLE segment_cleanups ADD COLUMN summary_reason TEXT",
+            "summary_reason",
+        ),
+        ("reason", "ALTER TABLE segment_cleanups ADD COLUMN reason TEXT", "reason"),
+        (
+            "attempts",
+            "ALTER TABLE segment_cleanups ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+            "attempts",
+        ),
+    ):
+        columns = _table_columns(conn, "segment_cleanups")
+        if columns and col not in columns:
+            conn.execute(ddl)
+            logger.info("Migration applied: added segment_cleanups.%s", label)
     conn.commit()
     logger.info("Migration checked: segment_cleanups")
 

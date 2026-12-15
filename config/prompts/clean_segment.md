@@ -12,6 +12,7 @@ WOLNO:
 - dodać interpunkcję i wielkie litery,
 - podzielić na zdania i akapity,
 - usunąć wtrącenia (no, wiesz, yyy, eee) i oczywiste powtórzenia rolling captions,
+- usunąć powtórzenia słów/fraz wynikające z napisów (np. „Jagiellonia Jagiellonia punktuje” → „Jagiellonia punktuje”),
 - usunąć znaczniki „>>” — przy zmianie mówcy zacznij nowy akapit od „—”,
 - poprawić oczywiste błędy rozpoznawania mowy i pisownię nazwisk/klubów według listy osób powyżej.
 
