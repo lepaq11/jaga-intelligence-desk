@@ -40,6 +40,7 @@ jaga-intelligence-desk/
     channels.yaml        # konfiguracja kanałów YouTube
     watch_terms.yaml     # słowa kluczowe do przyszłej analizy transkrypcji
     digest.yaml          # godziny skanu/skrótu, min. materiałów
+    clips.yaml           # klip pionowy 9:16 (rozdzielczość, font, CRF…)
     prompts/             # szablony promptów Gemini
   deploy/
     jaga-scan.service/.timer    # 20:00 + 22:00 Europe/Warsaw
@@ -65,6 +66,8 @@ jaga-intelligence-desk/
     build_digest.py       # dzienny skrót „Co mówiono o Jadze”
     pipeline.py           # wspólne kroki pipeline + workflow_jobs + flock
     scan_and_process_new.py  # skan + przetwórz (systemd timer)
+    caption_align.py      # czasy napisów do klipu 9:16
+    vertical_clip.py      # filtr ffmpeg 9:16 + ASS
     extract_claims.py     # ekstrakcja claims (mock + Gemini provider)
     show_claims.py        # podgląd claims w terminalu
     export_claims.py      # eksport claims do CSV / Markdown
@@ -464,6 +467,23 @@ systemctl list-timers 'jaga-*'
   (licznik `videos.process_attempts`).
 - `jaga-digest.timer` — `OnCalendar=*-*-* 23:00:00 Europe/Warsaw`, `Persistent=true`
   (po starcie serwera dogoni pominięty przebieg).
+
+### 7d. Klip pionowy 9:16 z napisami (panel Mikrus)
+
+Obok „Wytnij i pobierz MP4” jest **Pionowy z napisami**: ta sama kolejka ciężkich zadań
+(yt-dlp `--download-sections` + ffmpeg), wyjście **720×1280** z rozmytym tłem, paskiem
+(kanał · data + tytuł) i stopką, oraz wypalonymi napisami ASS.
+
+- Konfiguracja: [`config/clips.yaml`](config/clips.yaml) (rozdzielczość, CRF, preset, font,
+  limity napisów, `max_vertical_seconds: 90`).
+- Czasy napisów: `scripts/caption_align.py` — słowa z `transcript_cues` + dopasowanie
+  `cleaned_text` (`fold_polish` + `SequenceMatcher`); poniżej progu → fallback z cues
+  (`dedupe_rolling_captions`). Terminy o Jadze na żółto (jak podświetlenie w panelu).
+- **Font z polskimi znakami** (DejaVu):  
+  `sudo apt-get install -y fonts-dejavu-core`  
+  Ścieżki w `config/clips.yaml` (`font_file` / `font_file_bold`).
+- Przed renderem: podgląd tytułu i linii napisów (edycja tekstu, bez zmiany czasów).
+  Gotowy plik w kolejce klipów z oznaczeniem **9:16**.
 
 **Disambiguation nazwisk:** pojedyncze nazwiska w `watch_terms.yaml` (np. *Szymański*,
 *Kucharski*, nazwiska zawodników) mogą dawać false positives — inny piłkarz / reprezentacja

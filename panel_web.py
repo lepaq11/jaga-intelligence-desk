@@ -902,6 +902,20 @@ class ClipRequest(BaseModel):
     start_seconds: float
     end_seconds: float
     title_hint: str | None = None
+    # Vertical 9:16 with burned-in captions
+    kind: str | None = None  # "landscape" | "vertical"
+    banner_title: str | None = None
+    captions: list[dict[str, Any]] | None = None
+    channel_label: str | None = None
+    date_label: str | None = None
+    segment_id: int | None = None
+
+
+class VerticalPreviewRequest(BaseModel):
+    video_id: str
+    start_seconds: float
+    end_seconds: float
+    segment_id: int | None = None
 
 
 _clip_queue: queue.Queue[str] = queue.Queue()
@@ -1016,6 +1030,20 @@ def ensure_clip_jobs_table() -> None:
             "CREATE INDEX IF NOT EXISTS idx_panel_clip_jobs_status "
             "ON panel_clip_jobs(status)"
         )
+        cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(panel_clip_jobs)").fetchall()
+        }
+        migrations = [
+            ("clip_kind", "ALTER TABLE panel_clip_jobs ADD COLUMN clip_kind TEXT DEFAULT 'landscape'"),
+            ("banner_title", "ALTER TABLE panel_clip_jobs ADD COLUMN banner_title TEXT"),
+            ("captions_json", "ALTER TABLE panel_clip_jobs ADD COLUMN captions_json TEXT"),
+            ("channel_label", "ALTER TABLE panel_clip_jobs ADD COLUMN channel_label TEXT"),
+            ("date_label", "ALTER TABLE panel_clip_jobs ADD COLUMN date_label TEXT"),
+            ("segment_id", "ALTER TABLE panel_clip_jobs ADD COLUMN segment_id INTEGER"),
+        ]
+        for name, ddl in migrations:
+            if name not in cols:
+                conn.execute(ddl)
         conn.commit()
     finally:
         conn.close()
@@ -1130,7 +1158,15 @@ def _expire_stale_clip_jobs() -> None:
     _sweep_old_tmp()
 
 
-def _validate_clip_request(req: ClipRequest) -> tuple[str, float, float] | JSONResponse:
+def _clips_cfg() -> dict[str, Any]:
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+    from vertical_clip import load_clips_config
+
+    return load_clips_config()
+
+
+def _validate_clip_request(req: ClipRequest) -> tuple[str, float, float, str] | JSONResponse:
     video_id = (req.video_id or "").strip()
     if not VIDEO_ID_RE.match(video_id):
         return _err("Nieprawidłowy video_id (oczekiwano 11 znaków ID YouTube).", 400)
@@ -1144,11 +1180,18 @@ def _validate_clip_request(req: ClipRequest) -> tuple[str, float, float] | JSONR
         return _err("Czas 'Od' nie może być ujemny.", 400)
     if end <= start:
         return _err("Czas 'Do' musi być późniejszy niż 'Od'.", 400)
-    if end - start > MAX_CLIP_SECONDS:
-        return _err(f"Klip może mieć maksymalnie {MAX_CLIP_SECONDS} s (5 min).", 400)
+    kind = (req.kind or "landscape").strip().lower()
+    if kind not in ("landscape", "vertical"):
+        return _err("Nieznany kind klipu (landscape|vertical).", 400)
+    max_sec = MAX_CLIP_SECONDS
+    if kind == "vertical":
+        max_sec = int(_clips_cfg().get("max_vertical_seconds") or 90)
+    if end - start > max_sec:
+        label = f"{max_sec} s" if kind == "vertical" else f"{MAX_CLIP_SECONDS} s (5 min)"
+        return _err(f"Klip może mieć maksymalnie {label}.", 400)
     if start > 24 * 3600:
         return _err("Czas 'Od' jest poza zakresem.", 400)
-    return video_id, start, end
+    return video_id, start, end, kind
 
 
 def _job_public(job: dict[str, Any]) -> dict[str, Any]:
@@ -1164,6 +1207,7 @@ def _job_public(job: dict[str, Any]) -> dict[str, Any]:
         "filename": job.get("filename"),
         "error": job.get("error_message"),
         "error_message": job.get("error_message"),
+        "clip_kind": job.get("clip_kind") or "landscape",
         "download_url": None,
         "preview_url": None,
         "file_size": None,
@@ -1304,13 +1348,30 @@ def _process_clip_job(job_id: str) -> None:
     if not job or job["status"] != "queued":
         return
     _update_job(job_id, status="running", error_message=None)
+    kind = (job.get("clip_kind") or "landscape").strip().lower()
     with _heavy_lock:
         tmp_dir, file_path, filename_or_err = _cut_clip_to_tmp(
             job["video_id"],
             float(job["start_seconds"]),
             float(job["end_seconds"]),
-            job.get("title_hint"),
+            job.get("title_hint") or job.get("banner_title"),
         )
+        if tmp_dir and file_path and kind == "vertical":
+            vert_path, vert_name = _render_vertical_from_cut(
+                cut_path=file_path, tmpdir=tmp_dir, job=job
+            )
+            if not vert_path:
+                _cleanup(tmp_dir)
+                tmp_dir, file_path, filename_or_err = None, None, vert_name
+            else:
+                # Drop intermediate cut to save disk; keep vertical output.
+                try:
+                    if Path(file_path).resolve() != Path(vert_path).resolve():
+                        Path(file_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                file_path = vert_path
+                filename_or_err = vert_name
     finished = _utc_now()
     if not tmp_dir or not file_path:
         _update_job(
@@ -1387,13 +1448,287 @@ def _on_startup() -> None:
         print(f"[jaga-panel] UWAGA: nie udało się wystartować clip workera: {exc}", file=sys.stderr)
 
 
+def _load_highlight_terms() -> list[str]:
+    terms: list[str] = []
+    path = PROJECT_ROOT / "config" / "watch_terms.yaml"
+    if path.is_file():
+        try:
+            import yaml
+
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            for key in ("strong_terms", "terms", "watch_terms"):
+                for t in data.get(key) or []:
+                    s = str(t).strip()
+                    if s and s not in terms:
+                        terms.append(s)
+        except Exception:
+            pass
+    for fallback in ("Jagiellonia", "Jaga", "Białystok"):
+        if fallback not in terms:
+            terms.append(fallback)
+    return terms
+
+
+def _fetch_cues_for_window(
+    video_id: str, start: float, end: float
+) -> list[dict[str, Any]]:
+    conn = db()
+    try:
+        rows = conn.execute(
+            """
+            SELECT start_seconds, end_seconds, text
+            FROM transcript_cues
+            WHERE video_id = ?
+              AND end_seconds >= ? AND start_seconds <= ?
+            ORDER BY start_seconds ASC
+            """,
+            (video_id, start - 0.5, end + 0.5),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def _segment_cleanup_bundle(segment_id: int | None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "cleaned_text": "",
+        "key_sentences": [],
+        "channel_name": "",
+        "upload_date_fmt": "",
+        "title": "",
+    }
+    if not segment_id:
+        return out
+    conn = db()
+    try:
+        row = conn.execute(
+            """
+            SELECT s.text, s.video_id, v.channel_name, v.title, v.upload_date,
+                   sc.cleaned_text, sc.status AS cleanup_status,
+                   sc.summary_status, sc.key_sentences_json
+            FROM transcript_segments s
+            JOIN videos v ON v.video_id = s.video_id
+            LEFT JOIN segment_cleanups sc ON sc.segment_id = s.segment_id
+            WHERE s.segment_id = ?
+            """,
+            (int(segment_id),),
+        ).fetchone()
+        if not row:
+            return out
+        out["channel_name"] = row["channel_name"] or ""
+        out["title"] = row["title"] or ""
+        meta = transmission_date_meta(row["upload_date"])
+        out["upload_date_fmt"] = meta.get("upload_date_fmt") or ""
+        if (row["cleanup_status"] or "") == "ok" and row["cleaned_text"]:
+            out["cleaned_text"] = row["cleaned_text"]
+        if (row["summary_status"] or "") == "ok" and row["key_sentences_json"]:
+            try:
+                parsed = json.loads(row["key_sentences_json"] or "[]")
+                if isinstance(parsed, list):
+                    out["key_sentences"] = [str(x).strip() for x in parsed if str(x).strip()]
+            except (TypeError, ValueError):
+                pass
+        return out
+    finally:
+        conn.close()
+
+
+def _build_vertical_preview_payload(
+    *,
+    video_id: str,
+    start: float,
+    end: float,
+    segment_id: int | None,
+) -> dict[str, Any]:
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+    from caption_align import build_caption_lines, default_banner_title
+    from vertical_clip import load_clips_config
+
+    cfg = load_clips_config()
+    bundle = _segment_cleanup_bundle(segment_id)
+    cues = _fetch_cues_for_window(video_id, start, end)
+    lines, source = build_caption_lines(
+        cues=cues,
+        clip_start=start,
+        clip_end=end,
+        cleaned_text=bundle.get("cleaned_text") or None,
+        max_chars=int(cfg.get("caption_max_chars") or 32),
+        max_lines=int(cfg.get("caption_max_lines") or 2),
+        min_seconds=float(cfg.get("caption_min_seconds") or 1.0),
+        max_seconds=float(cfg.get("caption_max_seconds") or 4.0),
+        match_threshold=float(cfg.get("caption_match_threshold") or 0.70),
+    )
+    channel = bundle.get("channel_name") or ""
+    if not channel:
+        conn = db()
+        try:
+            row = conn.execute(
+                "SELECT channel_name, title, upload_date FROM videos WHERE video_id = ?",
+                (video_id,),
+            ).fetchone()
+            if row:
+                channel = row["channel_name"] or ""
+                if not bundle.get("upload_date_fmt"):
+                    bundle["upload_date_fmt"] = transmission_date_meta(row["upload_date"]).get(
+                        "upload_date_fmt"
+                    ) or ""
+                if not bundle.get("title"):
+                    bundle["title"] = row["title"] or ""
+        finally:
+            conn.close()
+    date_label = bundle.get("upload_date_fmt") or ""
+    banner = default_banner_title(
+        bundle.get("key_sentences") or [],
+        fallback=(bundle.get("title") or "Jagiellonia"),
+    )
+    return {
+        "video_id": video_id,
+        "start_seconds": start,
+        "end_seconds": end,
+        "segment_id": segment_id,
+        "banner_title": banner,
+        "channel_label": channel,
+        "date_label": date_label,
+        "badge": " · ".join(p for p in (channel, date_label) if p),
+        "footer": f"źródło: {channel or 'YouTube'} · YouTube",
+        "captions": [c.to_dict() for c in lines],
+        "caption_source": source,
+        "max_vertical_seconds": int(cfg.get("max_vertical_seconds") or 90),
+        "duration": end - start,
+    }
+
+
+def _render_vertical_from_cut(
+    *,
+    cut_path: str,
+    tmpdir: str,
+    job: dict[str, Any],
+) -> tuple[str, str] | tuple[None, str]:
+    """Take landscape cut MP4 → 9:16 with overlays+ASS. Returns (out_path, filename) or error."""
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+    from caption_align import render_ass
+    from vertical_clip import (
+        build_ffmpeg_vertical_cmd,
+        dicts_to_captions,
+        load_clips_config,
+        resolve_font_file,
+    )
+
+    ffmpeg = _find_tool("ffmpeg")
+    if not ffmpeg:
+        return None, "Brak ffmpeg na serwerze. Zainstaluj: apt-get install -y ffmpeg"
+
+    cfg = load_clips_config()
+    font = resolve_font_file(cfg, bold=True)
+    if not Path(font).is_file():
+        return None, (
+            "Brak czcionki z polskimi znakami. "
+            "Zainstaluj: apt-get install -y fonts-dejavu-core "
+            f"(szukano: {font})"
+        )
+
+    captions_raw = []
+    try:
+        captions_raw = json.loads(job.get("captions_json") or "[]")
+    except (TypeError, ValueError):
+        captions_raw = []
+    captions = dicts_to_captions(captions_raw)
+    channel = job.get("channel_label") or ""
+    date_label = job.get("date_label") or ""
+    badge = " · ".join(p for p in (channel, date_label) if p) or "JagaUpdates"
+    title = (job.get("banner_title") or job.get("title_hint") or "Jagiellonia").strip()
+    footer = f"źródło: {channel or 'YouTube'} · YouTube"
+
+    ass_path = os.path.join(tmpdir, "captions.ass")
+    ass_body = render_ass(
+        captions,
+        width=int(cfg["width"]),
+        height=int(cfg["height"]),
+        font_name=str(cfg.get("font_name") or "DejaVu Sans"),
+        font_size=int(cfg.get("caption_font_size") or 48),
+        margin_v=int(cfg.get("caption_margin_v") or 220),
+        outline=int(cfg.get("caption_outline") or 4),
+        primary_color=str(cfg.get("caption_primary_color") or "&H00FFFFFF"),
+        outline_color=str(cfg.get("caption_outline_color") or "&H00000000"),
+        highlight_color=str(cfg.get("caption_highlight_color") or "&H0000FFFF"),
+        highlight_terms=_load_highlight_terms(),
+        find_spans=find_term_spans,
+    )
+    Path(ass_path).write_text(ass_body, encoding="utf-8")
+
+    out_path = os.path.join(tmpdir, "vertical.mp4")
+    cmd = build_ffmpeg_vertical_cmd(
+        ffmpeg=ffmpeg,
+        input_path=cut_path,
+        output_path=out_path,
+        cfg=cfg,
+        badge=badge,
+        title=title,
+        footer=footer,
+        ass_path=ass_path,
+    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=tmpdir,
+            env=_tool_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=CLIP_TIMEOUT,
+            text=True,
+            errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        return None, "Przekroczono czas renderu klipu pionowego."
+    if proc.returncode != 0 or not Path(out_path).is_file():
+        err = (proc.stderr or "")[-800:]
+        return None, f"ffmpeg nie zrenderował klipu 9:16. {err}"
+
+    start = float(job["start_seconds"])
+    end = float(job["end_seconds"])
+    name = (
+        f"jaga_v_{job['video_id']}_"
+        f"{fmt_time(start).replace(':', '-')}_{fmt_time(end).replace(':', '-')}"
+    )
+    if title:
+        name = f"{_slug(title, 'klip')}_{name}"
+    return out_path, f"{name}.mp4"
+
+
+@app.post("/api/clip/vertical-preview")
+def api_clip_vertical_preview(req: VerticalPreviewRequest):
+    """Build editable banner title + caption lines for vertical clip."""
+    video_id = (req.video_id or "").strip()
+    if not VIDEO_ID_RE.match(video_id):
+        return _err("Nieprawidłowy video_id.", 400)
+    start, end = float(req.start_seconds), float(req.end_seconds)
+    if end <= start:
+        return _err("Czas 'Do' musi być późniejszy niż 'Od'.", 400)
+    cfg = _clips_cfg()
+    max_sec = int(cfg.get("max_vertical_seconds") or 90)
+    if end - start > max_sec:
+        return _err(f"Klip pionowy może mieć maksymalnie {max_sec} s.", 400)
+    try:
+        payload = _build_vertical_preview_payload(
+            video_id=video_id,
+            start=start,
+            end=end,
+            segment_id=req.segment_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _err(f"Nie udało się przygotować napisów: {exc}", 500)
+    return JSONResponse(payload)
+
+
 @app.post("/api/clip")
 def api_clip_create(req: ClipRequest):
     """Enqueue an async clip job; client polls GET /api/clip/{job_id}."""
     validated = _validate_clip_request(req)
     if isinstance(validated, JSONResponse):
         return validated
-    video_id, start, end = validated
+    video_id, start, end, kind = validated
 
     try:
         _ensure_clip_worker()
@@ -1408,16 +1743,34 @@ def api_clip_create(req: ClipRequest):
 
     job_id = uuid.uuid4().hex
     now = _utc_now()
+    captions_json = None
+    if kind == "vertical":
+        captions_json = json.dumps(req.captions or [], ensure_ascii=False)
     conn = db_rw()
     try:
         conn.execute(
             """
             INSERT INTO panel_clip_jobs (
                 job_id, video_id, start_seconds, end_seconds, title_hint,
-                status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)
+                status, created_at, updated_at,
+                clip_kind, banner_title, captions_json, channel_label, date_label, segment_id
+            ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (job_id, video_id, start, end, req.title_hint, now, now),
+            (
+                job_id,
+                video_id,
+                start,
+                end,
+                req.title_hint or req.banner_title,
+                now,
+                now,
+                kind,
+                req.banner_title,
+                captions_json,
+                req.channel_label,
+                req.date_label,
+                req.segment_id,
+            ),
         )
         conn.commit()
     except sqlite3.Error as exc:
@@ -1429,7 +1782,7 @@ def api_clip_create(req: ClipRequest):
     job = _job_row(job_id)
     body = _job_public(job or {"job_id": job_id, "status": "queued", "video_id": video_id,
                                "start_seconds": start, "end_seconds": end,
-                               "created_at": now, "updated_at": now})
+                               "created_at": now, "updated_at": now, "clip_kind": kind})
     body["poll_url"] = f"/api/clip/{job_id}"
     return JSONResponse(body, status_code=202)
 
@@ -2696,6 +3049,10 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
           <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0 4-4m-4 4-4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
           <span>Wytnij i pobierz MP4</span>
         </button>
+        <button id="btnCutVertical" type="button" class="mt-2 w-full rounded-xl border border-zinc-600 hover:bg-zinc-800 text-zinc-100 font-medium py-2.5 text-sm disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2">
+          <span>Pionowy z napisami</span>
+          <span class="text-[10px] uppercase tracking-wide text-zinc-400">9:16</span>
+        </button>
         <div id="cutProgress" class="hidden mt-2">
           <div class="h-1 rounded-full bg-zinc-800 overflow-hidden"><div class="h-full w-1/3 bg-jaga-yellow/80 animate-pulse rounded-full"></div></div>
           <div id="cutProgressLabel" class="mt-1.5 text-[11px] text-zinc-500 text-center">Klip w kolejce na Mikrusie…</div>
@@ -2745,6 +3102,29 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       <button id="cCut" class="flex-1 rounded-xl bg-jaga-yellow text-zinc-950 font-semibold py-2.5 text-sm hover:bg-yellow-300 disabled:opacity-60 inline-flex items-center justify-center gap-2"><span>Wytnij i pobierz MP4</span></button>
     </div>
     <div id="cDownload" class="hidden mt-3"></div>
+  </div>
+</div>
+
+<div id="verticalModal" class="fixed inset-0 z-50 hidden">
+  <div id="verticalModalBg" class="absolute inset-0 bg-black/70 backdrop-blur-sm"></div>
+  <div class="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-[calc(100%-2rem)] max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl border border-zinc-800 bg-ink-900 p-5 shadow-2xl">
+    <div class="flex items-center justify-between mb-3 gap-2">
+      <h3 class="font-semibold">Pionowy klip 9:16 z napisami</h3>
+      <button id="verticalModalClose" type="button" class="rounded-lg border border-zinc-700 px-2 py-1 text-xs hover:bg-zinc-800">✕</button>
+    </div>
+    <p id="verticalMeta" class="text-xs text-zinc-500 mb-3"></p>
+    <label class="block text-[11px] uppercase tracking-wide text-zinc-500 mb-1">Tytuł na pasku (maks. 2 linie)</label>
+    <textarea id="verticalTitle" rows="2" class="w-full rounded-lg bg-ink-950 border border-zinc-800 focus:border-jaga-yellow/60 outline-none px-3 py-2 text-sm resize-y"></textarea>
+    <div class="mt-4 flex items-center justify-between gap-2">
+      <div class="text-[11px] uppercase tracking-wide text-zinc-500">Napisy (edytuj tekst, czasy stałe)</div>
+      <div id="verticalCapSource" class="text-[11px] text-zinc-500"></div>
+    </div>
+    <div id="verticalCaptions" class="mt-2 space-y-2 max-h-[40vh] overflow-y-auto"></div>
+    <div id="verticalWarn" class="hidden mt-2 text-xs text-red-400"></div>
+    <div class="mt-4 flex gap-2">
+      <button id="verticalCancel" type="button" class="flex-1 rounded-xl border border-zinc-700 hover:bg-zinc-800 py-2.5 text-sm">Anuluj</button>
+      <button id="verticalRender" type="button" class="flex-1 rounded-xl bg-jaga-yellow text-zinc-950 font-semibold py-2.5 text-sm hover:bg-yellow-300 disabled:opacity-60">Renderuj</button>
+    </div>
   </div>
 </div>
 
@@ -3799,6 +4179,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     el('durBadge').className = 'ml-auto font-mono text-xs rounded-md px-2 py-0.5 ' + (msg ? 'bg-red-950 text-red-300' : 'bg-zinc-800 text-zinc-300');
     warn.textContent = msg; warn.classList.toggle('hidden', !msg);
     el('btnCut').disabled = !!msg || !state.selected;
+    if (el('btnCutVertical')) el('btnCutVertical').disabled = !!msg || !state.selected;
     return !msg;
   }
   document.querySelectorAll('.nudge').forEach((btn) => btn.addEventListener('click', () => {
@@ -3946,9 +4327,13 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
       } else if (job.status === 'error') {
         actions = '<div class="mt-1.5 text-xs text-red-400">' + esc(job.error_message || job.error || 'Błąd wycinania') + '</div>';
       }
+      const kindBadge = (job.clip_kind === 'vertical')
+        ? '<span class="rounded-md border border-zinc-600 bg-zinc-900 text-zinc-300 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide">9:16</span>'
+        : '';
       return '<div class="px-4 py-3" data-clip-job="' + esc(jid) + '">' +
         '<div class="flex flex-wrap items-center gap-2">' +
           '<span class="rounded-md border px-2 py-0.5 text-[11px] font-medium ' + clipStatusClass(job.status) + '">' + esc(clipStatusLabel(job.status)) + '</span>' +
+          kindBadge +
           '<span class="font-mono text-xs text-zinc-300">' + esc(fmtClipRange(job)) + '</span>' +
           '<span class="text-[11px] text-zinc-500 truncate">YT ' + esc(job.video_id || '') + '</span>' +
           '<span class="ml-auto text-[11px] text-zinc-600">' + esc((job.created_at || '').replace('T', ' ').slice(0, 19)) + '</span>' +
@@ -4079,6 +4464,142 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     const [a, b] = cutValues();
     downloadClip(state.selected.video_id, a, b, state.selected.channel_name, el('btnCut'), el('cutProgress'));
   });
+
+  // ---------- vertical 9:16 ----------
+  let verticalPreview = null;
+  function closeVerticalModal() {
+    el('verticalModal').classList.add('hidden');
+    verticalPreview = null;
+  }
+  function openVerticalModal() { el('verticalModal').classList.remove('hidden'); }
+  function fmtCapTime(sec) {
+    sec = Math.max(0, Number(sec) || 0);
+    const m = Math.floor(sec / 60), s = (sec % 60);
+    return m + ':' + (s < 10 ? '0' : '') + s.toFixed(1);
+  }
+  function renderVerticalCaptionEditors(captions) {
+    const box = el('verticalCaptions');
+    if (!captions || !captions.length) {
+      box.innerHTML = '<div class="text-xs text-zinc-500 rounded-lg border border-dashed border-zinc-800 p-3">Brak napisów w wybranym zakresie — klip powstanie bez napisów.</div>';
+      return;
+    }
+    box.innerHTML = captions.map((c, idx) => {
+      const text = String(c.text || '').replace(/\\N/g, '\n');
+      return '<div class="rounded-lg border border-zinc-800 bg-ink-950/60 p-2.5" data-cap-idx="' + idx + '">' +
+        '<div class="flex items-center justify-between gap-2 mb-1">' +
+          '<span class="font-mono text-[11px] text-zinc-400">' + esc(fmtCapTime(c.start)) + ' – ' + esc(fmtCapTime(c.end)) + '</span>' +
+        '</div>' +
+        '<textarea data-cap-text="' + idx + '" rows="2" class="w-full rounded-md bg-ink-950 border border-zinc-800 focus:border-jaga-yellow/50 outline-none px-2 py-1.5 text-sm resize-y">' + esc(text) + '</textarea>' +
+      '</div>';
+    }).join('');
+  }
+  function collectVerticalCaptions() {
+    const base = (verticalPreview && verticalPreview.captions) || [];
+    return base.map((c, idx) => {
+      const ta = document.querySelector('textarea[data-cap-text="' + idx + '"]');
+      const text = ta ? ta.value : (c.text || '');
+      return { text: text, start: c.start, end: c.end };
+    }).filter((c) => String(c.text || '').trim());
+  }
+  async function openVerticalPreviewFlow() {
+    if (!state.selected || !updateDur()) return;
+    const [a, b] = cutValues();
+    const s = state.selected;
+    el('verticalWarn').classList.add('hidden');
+    el('verticalWarn').textContent = '';
+    el('verticalTitle').value = '';
+    el('verticalCaptions').innerHTML = '<div class="text-xs text-zinc-500">Przygotowuję napisy…</div>';
+    el('verticalMeta').textContent = '';
+    el('verticalCapSource').textContent = '';
+    openVerticalModal();
+    try {
+      const r = await api('/api/clip/vertical-preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          video_id: s.video_id,
+          start_seconds: a,
+          end_seconds: b,
+          segment_id: s.segment_id || null,
+        }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || ('Błąd ' + r.status));
+      verticalPreview = d;
+      el('verticalTitle').value = d.banner_title || '';
+      el('verticalMeta').textContent = (d.badge || '') + ' · ' + fmtDuration(d.duration || (b - a)) +
+        ' · maks. ' + (d.max_vertical_seconds || 90) + ' s';
+      el('verticalCapSource').textContent = d.caption_source === 'cleaned' ? 'z oczyszczonego tekstu' : 'z oryginalnych napisów';
+      renderVerticalCaptionEditors(d.captions || []);
+    } catch (e) {
+      el('verticalWarn').textContent = e.message || 'Błąd';
+      el('verticalWarn').classList.remove('hidden');
+    }
+  }
+  async function renderVerticalClip() {
+    if (!state.selected || !verticalPreview) return;
+    const [a, b] = cutValues();
+    const title = (el('verticalTitle').value || '').trim();
+    const captions = collectVerticalCaptions();
+    const btn = el('verticalRender');
+    const progress = el('cutProgress');
+    btn.disabled = true;
+    closeVerticalModal();
+    const label = btn; // progress on cutter
+    const cutBtn = el('btnCutVertical');
+    const span = cutBtn.querySelector('span');
+    const orig = span ? span.textContent : 'Pionowy z napisami';
+    cutBtn.disabled = true;
+    if (span) span.textContent = 'Kolejka…';
+    if (progress) { progress.classList.remove('hidden'); setCutProgress('Pionowy klip w kolejce…'); }
+    const dlBox = el('cutDownload');
+    if (dlBox) { dlBox.classList.add('hidden'); dlBox.innerHTML = ''; }
+    try {
+      const r = await api('/api/clip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          video_id: state.selected.video_id,
+          start_seconds: a,
+          end_seconds: b,
+          kind: 'vertical',
+          title_hint: title || state.selected.channel_name,
+          banner_title: title,
+          captions: captions,
+          channel_label: verticalPreview.channel_label || state.selected.channel_name,
+          date_label: verticalPreview.date_label || '',
+          segment_id: state.selected.segment_id || null,
+        }),
+      });
+      const created = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(created.error || ('Błąd ' + r.status));
+      if (!created.job_id) throw new Error('Brak job_id');
+      if (span) span.textContent = 'W kolejce…';
+      loadClips(true);
+      const job = await pollClipJob(created.job_id, (j) => {
+        if (j.status === 'queued') { if (span) span.textContent = 'W kolejce…'; setCutProgress('Czeka w kolejce (9:16)…'); }
+        else if (j.status === 'running') { if (span) span.textContent = 'Render…'; setCutProgress('Wycinanie + napisy 9:16 (dłużej niż zwykły klip).'); }
+      });
+      setCutProgress('Klip 9:16 gotowy.');
+      showClipDownloadLink(job, dlBox);
+      loadClips(true);
+      toast('Klip pionowy gotowy — oznaczony 9:16 w kolejce.');
+    } catch (e) {
+      toast('Nie udało się wyrenderować klipu 9:16: ' + e.message, 'err', 6000);
+      loadClips(true);
+    } finally {
+      btn.disabled = false;
+      if (span) span.textContent = orig;
+      cutBtn.disabled = false;
+      if (progress) progress.classList.add('hidden');
+      updateDur();
+    }
+  }
+  el('btnCutVertical').addEventListener('click', () => openVerticalPreviewFlow());
+  el('verticalModalClose').addEventListener('click', closeVerticalModal);
+  el('verticalCancel').addEventListener('click', closeVerticalModal);
+  el('verticalModalBg').addEventListener('click', closeVerticalModal);
+  el('verticalRender').addEventListener('click', () => renderVerticalClip());
 
   // ---------- copy ----------
   async function copyText(text, okMsg) {
@@ -4460,7 +4981,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     if (goto && goto.dataset.digestGoto) loadDigest(goto.dataset.digestGoto);
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') { closeModal(); closeDrawer(); }
+    if (e.key === 'Escape') { closeModal(); closeVerticalModal(); closeDrawer(); }
     if (e.key === '/' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) {
       e.preventDefault();
       (state.tab === 'streams' ? el('streamSearch') : el('search')).focus();
