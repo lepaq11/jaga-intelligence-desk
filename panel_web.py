@@ -4538,6 +4538,9 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     const [a, b] = cutValues();
     const title = (el('verticalTitle').value || '').trim();
     const captions = collectVerticalCaptions();
+    const channelLabel = verticalPreview.channel_label || state.selected.channel_name;
+    const dateLabel = verticalPreview.date_label || '';
+    const segmentId = state.selected.segment_id || null;
     const btn = el('verticalRender');
     const progress = el('cutProgress');
     btn.disabled = true;
@@ -4563,9 +4566,9 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
           title_hint: title || state.selected.channel_name,
           banner_title: title,
           captions: captions,
-          channel_label: verticalPreview.channel_label || state.selected.channel_name,
-          date_label: verticalPreview.date_label || '',
-          segment_id: state.selected.segment_id || null,
+          channel_label: channelLabel,
+          date_label: dateLabel,
+          segment_id: segmentId,
         }),
       });
       const created = await r.json().catch(() => ({}));
