@@ -4159,7 +4159,7 @@ tailwind.config = { darkMode: 'class', theme: { extend: {
     openDrawer();
   }
   function loadPlayer(videoId, start) {
-    el('player').src = 'https://www.youtube.com/embed/' + encodeURIComponent(videoId) + '?start=' + Math.max(0, start | 0) + '&autoplay=0&rel=0';
+    el('player').src = 'https://www.youtube.com/embed/' + encodeURIComponent(videoId) + '?start=' + Math.max(0, start | 0) + '&autoplay=1&rel=0';
   }
 
   // ---------- cutter ----------
